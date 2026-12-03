@@ -2,6 +2,7 @@
 use arc_core::projection::Projector;
 pub mod config;
 pub mod es_stack;
+pub mod session;
 pub use es_stack::SharedStack;
 
 /// A read-model projector plus the view (table) it maintains. Applications

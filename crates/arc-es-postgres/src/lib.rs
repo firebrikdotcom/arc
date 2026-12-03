@@ -19,8 +19,11 @@ use uuid::Uuid;
 pub use arc_core::{Deserialize, Serialize};
 
 pub mod read_model_store;
+mod schema_lock;
+pub mod session;
 mod sqlx;
 pub use read_model_store::PostgresReadModelStore;
+pub use session::PostgresSessionStore;
 
 /// DDL for the append-only event log. Idempotent.
 const EVENTS_SCHEMA: &str = r#"

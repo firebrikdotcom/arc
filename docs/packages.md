@@ -43,7 +43,7 @@ Generated applications use published crates; they do not depend on an Arc reposi
 | `arc-ffi` | Async native adapter runtime and shared core registry (see [Native Adapters](ffi.md)) |
 | `arc-web` | Actix runtime, server builder, middleware, and application wiring |
 | `arc-es-sqlite` | SQLite event, read-model, snapshot, and session stores |
-| `arc-es-postgres` | Optional Postgres stores |
+| `arc-es-postgres` | Optional Postgres event, read-model, snapshot, and session stores |
 | `arc-es-nats` | Optional NATS JetStream event publishing for Arc's distributed topology |
 | `arc-auth-core` | Identity and authorization contracts |
 | `arc-auth-db` | SQLite identity and role provider |

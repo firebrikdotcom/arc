@@ -4,6 +4,23 @@
 
 ### Changed
 
+- `arc-es-postgres` now provides a `PostgresSessionStore` for the JWT
+  revocation registry (`jwt_sessions`), and `arc-stack` selects it through the
+  new `build_session_store(driver, database_url)` whenever `DATABASE_DRIVER` is
+  `postgres`. Previously `arc-web` always built `SqliteSessionStore`, so a
+  Postgres deployment still opened a local SQLite file
+  (`SESSION_DATABASE_URL`, default `database/sessions.sqlite`) even when the
+  application was configured for Postgres. Now `DATABASE_DRIVER=postgres`
+  keeps the event store, read models, and JWT sessions in the same Postgres
+  database and opens no SQLite file. The registry table and indexes match the
+  SQLite schema, `PostgresSessionStore::with_pool` shares an application's
+  `PgPool`, and `initialize_schema` is idempotent. SQLite deployments are
+  unchanged: the registry still lives in `DATABASE_URL`. The Postgres
+  `jwt_sessions` schema initialization is serialized with a transaction-scoped
+  advisory lock, so concurrent application instances starting against one
+  database cannot race on its `CREATE TABLE IF NOT EXISTS`
+  (`pg_type_typname_nsp_index`).
+
 - `arc-es-postgres` now uses `sqlx-core` and `sqlx-postgres` **0.9** (0.9.0 in
   `Cargo.lock`) instead of 0.8.6, so its `PgPool`, `PgConnection` and
   `Transaction` types are the same ones the `sqlx` 0.9 facade re-exports. An
@@ -21,6 +38,24 @@
   that were pinned to Rust 1.90 (`Dockerfile`,
   `tests/durable-audit/Dockerfile`, `tests/security/compose.yml`) now use
   `rust:1.94-slim-bookworm`. CI's stable/nightly matrix already satisfies this.
+
+### Removed
+
+- `arc_web::helpers::config::session_store_url`,
+  `DEFAULT_SESSION_DATABASE_URL`, and the `SESSION_DATABASE_URL` environment
+  variable are removed. `DATABASE_DRIVER=postgres` no longer opens a SQLite
+  session sidecar, so there is no setting for one. Existing Postgres
+  deployments lose the old SQLite registry: every outstanding JWT fails
+  validation with 401 `Session revoked` until the user signs in again, because
+  the new Postgres registry starts empty. SQLite deployments keep the registry
+  in `DATABASE_URL` and are unaffected.
+
+### Breaking
+
+- `PgPool`, `PgConnection`, and `Transaction` are now the types from sqlx 0.9.
+  Code that passes a sqlx 0.8 pool to `PostgresEventStore::with_pool`,
+  `PostgresReadModelStore::with_pool`, or `PostgresSessionStore::with_pool`
+  no longer compiles; use the `sqlx` 0.9 facade or the matching split crates.
 
 ### Fixed
 

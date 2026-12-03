@@ -25,3 +25,4 @@ serde_json.workspace = true
 uuid.workspace = true
 diesel = { workspace = true, features = ["sqlite"] }
 libsqlite3-sys.workspace = true
+serial_test.workspace = true
