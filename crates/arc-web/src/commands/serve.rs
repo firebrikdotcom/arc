@@ -22,10 +22,8 @@ use arc_core::command_bus::{CommandBus, SnapshotPolicy};
 use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
 use arc_core::projection::{ProjectionEngine, ProjectionEngineHandler};
-use arc_core::session::SessionStore;
 #[cfg(feature = "nats")]
 use arc_es_nats::NatsEventBus;
-use arc_es_sqlite::SqliteSessionStore;
 use std::sync::Arc;
 
 type RoutesFn = dyn Fn(&mut ServiceConfig) + Send + Sync + 'static;
@@ -284,19 +282,12 @@ pub(crate) async fn run(
         crate::helpers::access_log_config::build_access_logger(|key| env::var(key).ok()).await?;
     let access_logger_data = web::Data::from(access_logger);
 
-    // Server-side JWT session registry. SQLite-only today; under a non-SQLite
-    // primary driver it keeps its own local SQLite database.
-    let session_db_url = crate::helpers::config::session_store_url(driver);
-    if !driver.is_file_backed() {
-        warn!(
-            session_db_url = session_db_url,
-            "JWT session registry is SQLite-backed; Postgres session store is not yet implemented"
-        );
-    }
-    let session_store_impl = SqliteSessionStore::new(&session_db_url)
-        .await
-        .expect("Failed to init session store");
-    let session_store: Arc<dyn SessionStore> = Arc::new(session_store_impl);
+    // The JWT registry follows the configured driver: a PostgreSQL primary
+    // stores sessions in that same database and never opens a SQLite file.
+    let session_store =
+        arc_stack::session::build_session_store(driver, &crate::helpers::config::database_url())
+            .await
+            .map_err(io::Error::other)?;
     let session_store_data = web::Data::from(session_store);
 
     HttpServer::new(move || {

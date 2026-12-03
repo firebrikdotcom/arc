@@ -43,6 +43,12 @@ Implementations:
 - `SqliteSessionStore` — durable, in `arc-es-sqlite`. Indexed on
   `actor_id` (powers `revoke_all_for_actor`) and `expires_at_us` (powers
   `prune_expired`). PK on `jti` covers `is_valid` / `revoke`.
+- `PostgresSessionStore` — durable, in `arc-es-postgres`, with the same
+  table and indexes. `with_pool` shares the application's `PgPool`.
+
+The server chooses from `DATABASE_DRIVER`: SQLite stores the registry in
+`DATABASE_URL`; PostgreSQL stores it in that same Postgres database.
+`DATABASE_DRIVER=postgres` never opens a SQLite file.
 
 ## Failure semantics
 
@@ -93,8 +99,8 @@ once existing tokens have churned out.
 - **Cache layer**: not implemented yet. Per-process LRU is the obvious
   next step — every request hits the store today; the in-memory variant
   is fast enough for single-node, the SQLite variant fast enough for
-  ~1k req/s. Bigger deployments add caching alongside Step 5's Postgres
-  store.
+  ~1k req/s. The PostgreSQL variant removes the former SQLite sidecar from
+  Postgres deployments.
 
 ## Strict middleware wiring
 

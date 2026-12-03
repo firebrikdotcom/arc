@@ -3,10 +3,6 @@ use std::env;
 /// Default database file path used when DATABASE_URL is not set
 pub const DEFAULT_DATABASE_URL: &str = "database/database.sqlite";
 
-/// Default SQLite file backing the JWT session-revocation registry when the
-/// primary driver is not SQLite.
-pub const DEFAULT_SESSION_DATABASE_URL: &str = "database/sessions.sqlite";
-
 /// Default database connection pool size
 pub const DEFAULT_POOL_LIMIT: u32 = 10;
 
@@ -18,18 +14,6 @@ pub use arc_stack::config::{event_integrity_key, event_integrity_key_id, Databas
 /// Get the database URL from environment or use default
 pub fn database_url() -> String {
     env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string())
-}
-
-/// SQLite URL backing the JWT session-revocation registry. The registry is
-/// SQLite-only today; under a non-SQLite primary driver it keeps its own local
-/// SQLite database (overridable via `SESSION_DATABASE_URL`) so session
-/// revocation still functions.
-pub fn session_store_url(driver: DatabaseDriver) -> String {
-    match driver {
-        DatabaseDriver::Sqlite => database_url(),
-        DatabaseDriver::Postgres => env::var("SESSION_DATABASE_URL")
-            .unwrap_or_else(|_| DEFAULT_SESSION_DATABASE_URL.to_string()),
-    }
 }
 
 /// Number of new events between best-effort aggregate snapshots.

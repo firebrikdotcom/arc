@@ -29,6 +29,9 @@ The `initialize_schema()` method is called during application startup (in `build
 - `snapshots`: The aggregate snapshots table.
 - `users_view`: The default projection table for users.
 
+The JWT session-revocation registry (`jwt_sessions`) is also created in
+PostgreSQL, so a Postgres deployment does not open any SQLite file.
+
 This "self-healing" schema boundary ensures that the database is always ready for use without requiring manual migration steps during initial setup or testing.
 
 ### Event payload representation for origin validation

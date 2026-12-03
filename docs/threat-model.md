@@ -48,7 +48,7 @@ compromise exceeds the protection offered by application-level HMACs.
 | Boundary | Data and authority crossing it | Required trust decision |
 |---|---|---|
 | Browser/API → edge → Arc | Forms, cookies, bearer tokens, forwarded IP headers | Authenticate each route; authorize each object/action; constrain proxy headers, request sizes and origins |
-| Arc → persistence | Commands, events, snapshots, identity and session writes | Least-privilege DB access; protect backups and the separate SQLite session DB used with Postgres |
+| Arc → persistence | Commands, events, snapshots, identity and session writes | Least-privilege DB access; protect backups; the configured database holds the JWT session registry (Postgres when `DATABASE_DRIVER=postgres`, SQLite otherwise) |
 | Arc → NATS → Benthos | Full serialized events | Authenticate broker clients, encrypt transport and scope subject permissions; message shape is not proof of origin |
 | Benthos → Arc projection endpoint / external handler | Event body and delivery credentials | Treat handlers as separate principals; restrict destinations and prevent projection forgery |
 | Plugins/templates → application runtime | Routes, shared state, setup hooks, generated authorization | Plugins execute trusted in-process code; generated applications need their own security review |

@@ -203,8 +203,9 @@ impl ArcAppBuilder {
     /// and the variable; use [`Self::register_aggregate`] for a NATS deployment.
     ///
     /// The stack and `DATABASE_URL`/`DATABASE_DRIVER` must name the same
-    /// database: the server's health check and its SQLite session store still
-    /// read those variables, not the database the stack was built on.
+    /// database: the server's health check and its driver-selected session
+    /// store still read those variables, not the database the stack was built
+    /// on. PostgreSQL uses a Postgres session store; it never opens SQLite.
     pub fn register_aggregate_with_stack<A: Aggregate + 'static>(
         mut self,
         stack: helpers::es_stack::SharedStack<A>,
