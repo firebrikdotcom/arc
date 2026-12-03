@@ -21,6 +21,8 @@ members = [
 [workspace.package]
 version = "0.9.6"
 edition = "2021"
+# sqlx 0.9 requires Rust 1.94.
+rust-version = "1.94"
 authors = ["Savio Resende <savio@savioresende.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/firebrikdotcom/arc"
@@ -52,13 +54,14 @@ diesel_migrations = "2.2.0"
 # bound and keeps the 0.30 line resolvable for applications that also use sqlx-sqlite 0.8;
 # Arc's own lockfile stays on a release patched for RUSTSEC-2026-0459 (>= 0.39).
 libsqlite3-sys = { version = ">=0.30.1, <0.41.0", features = ["bundled"] }
-# Postgres driver, taken from the two crates the `sqlx` 0.8 facade re-exports rather than
+# Postgres driver, taken from the two crates the `sqlx` 0.9 facade re-exports rather than
 # from the facade itself: the facade keeps its optional MySQL and SQLite drivers in
-# Cargo.lock even when they are disabled, and sqlx-sqlite 0.8 pins a vulnerable
-# libsqlite3-sys. The features below are what the facade's `runtime-tokio`, `tls-rustls`
-# and `json` enable. The types are the very ones `sqlx::PgPool` and friends name.
-sqlx-core = { version = "0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json"] }
-sqlx-postgres = { version = "0.8.6", default-features = false, features = ["json"] }
+# Cargo.lock even when they are disabled. The features below are what the facade's
+# `runtime-tokio`, `tls-rustls-ring-webpki` and `json` enable. The types are the very
+# ones `sqlx::PgPool` and friends name, so pools and transactions are shareable with
+# applications (such as laravel-rust) that depend on the sqlx 0.9 facade.
+sqlx-core = { version = "0.9.0", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json"] }
+sqlx-postgres = { version = "0.9.0", default-features = false, features = ["json"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

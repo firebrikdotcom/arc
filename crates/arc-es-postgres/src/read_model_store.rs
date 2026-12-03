@@ -37,6 +37,7 @@ use arc_core::read_model_store::{
 };
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::AssertSqlSafe;
 use sqlx::Row as _;
 
 /// DDL for the `users_view` projection table. Idempotent.
@@ -141,7 +142,7 @@ impl ReadModelStore for PostgresReadModelStore {
             table = op.table
         );
 
-        sqlx::query(&sql)
+        sqlx::query(AssertSqlSafe(sql))
             .bind(&op.key)
             .bind(version)
             .bind(&op.row)
@@ -153,7 +154,7 @@ impl ReadModelStore for PostgresReadModelStore {
 
     async fn delete(&self, table: &str, key: &str) -> ReadModelResult<()> {
         check_ident("table name", table)?;
-        sqlx::query(&format!("DELETE FROM {table} WHERE id = $1"))
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id = $1")))
             .bind(key)
             .execute(&self.pool)
             .await
@@ -163,7 +164,7 @@ impl ReadModelStore for PostgresReadModelStore {
 
     async fn get(&self, table: &str, key: &str) -> ReadModelResult<Option<Row>> {
         check_ident("table name", table)?;
-        let row = sqlx::query(&format!("SELECT data FROM {table} WHERE data -> '_arc_deleted' IS DISTINCT FROM 'true'::jsonb AND id = $1 LIMIT 1"))
+        let row = sqlx::query(AssertSqlSafe(format!("SELECT data FROM {table} WHERE data -> '_arc_deleted' IS DISTINCT FROM 'true'::jsonb AND id = $1 LIMIT 1")))
             .bind(key)
             .fetch_optional(&self.pool)
             .await
@@ -189,9 +190,9 @@ impl ReadModelStore for PostgresReadModelStore {
         check_ident("field name", field)?;
         let needle = find_by_text(value)?;
 
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT data FROM {table} WHERE data -> '_arc_deleted' IS DISTINCT FROM 'true'::jsonb AND data ->> $1 IS NOT DISTINCT FROM $2"
-        ))
+        )))
         .bind(field)
         .bind(needle)
         .fetch_all(&self.pool)
@@ -208,9 +209,9 @@ impl ReadModelStore for PostgresReadModelStore {
 
     async fn list(&self, table: &str) -> ReadModelResult<Vec<Row>> {
         check_ident("table name", table)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT data FROM {table} WHERE data -> '_arc_deleted' IS DISTINCT FROM 'true'::jsonb"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| ReadModelError::query_failed(e.to_string()))?;
@@ -239,7 +240,7 @@ impl ReadModelStore for PostgresReadModelStore {
                 "COALESCE(data ->> 'name', '') COLLATE \"C\" DESC, id COLLATE \"C\" ASC"
             }
         };
-        let rows = sqlx::query(&format!("SELECT data FROM {table} WHERE data -> '_arc_deleted' IS DISTINCT FROM 'true'::jsonb AND strpos(translate(COALESCE(data ->> 'name', ''), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), $1) > 0 ORDER BY {order} LIMIT $2 OFFSET $3"))
+        let rows = sqlx::query(AssertSqlSafe(format!("SELECT data FROM {table} WHERE data -> '_arc_deleted' IS DISTINCT FROM 'true'::jsonb AND strpos(translate(COALESCE(data ->> 'name', ''), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), $1) > 0 ORDER BY {order} LIMIT $2 OFFSET $3")))
             .bind(query.filter.to_ascii_lowercase()).bind(query.limit as i64 + 1).bind(query.offset as i64)
             .fetch_all(&self.pool).await.map_err(|e| ReadModelError::query_failed(e.to_string()))?;
         let rows = rows
@@ -254,7 +255,7 @@ impl ReadModelStore for PostgresReadModelStore {
 
     async fn truncate(&self, table: &str) -> ReadModelResult<()> {
         check_ident("table name", table)?;
-        sqlx::query(&format!("DELETE FROM {table}"))
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}")))
             .execute(&self.pool)
             .await
             .map_err(|e| ReadModelError::schema_failed(e.to_string()))?;

@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+### Changed
+
+- `arc-es-postgres` now uses `sqlx-core` and `sqlx-postgres` **0.9** (0.9.0 in
+  `Cargo.lock`) instead of 0.8.6, so its `PgPool`, `PgConnection` and
+  `Transaction` types are the same ones the `sqlx` 0.9 facade re-exports. An
+  application that depends on `sqlx` 0.9 (or a framework that does, such as
+  laravel-rust 0.1.x) can pass its pool to
+  `PostgresEventStore::with_pool`/`PostgresReadModelStore::with_pool` and share
+  a transaction with Arc without a second sqlx version in the graph. The
+  dependency stays split across the two driver crates, with no `sqlx` facade
+  and no `sqlx-sqlite` in `Cargo.lock`; the `libsqlite3-sys` range and the
+  Diesel/SQLite stack are unchanged. The `PostgresEventStore` public API is
+  unchanged: constructors, `pool()`, `initialize_schema()`, the `EventStore`
+  methods and `with_write_guard`/`WriteGuard` keep their signatures.
+- **MSRV is now Rust 1.94**, required by sqlx 0.9. `Cargo.toml` declares
+  `rust-version = "1.94"` and `arc-es-postgres` inherits it; the build images
+  that were pinned to Rust 1.90 (`Dockerfile`,
+  `tests/durable-audit/Dockerfile`, `tests/security/compose.yml`) now use
+  `rust:1.94-slim-bookworm`. CI's stable/nightly matrix already satisfies this.
+
+### Fixed
+
+- Internal compile fixes for sqlx 0.9, with no behavior change. (1) `query`,
+  `query_scalar` and `raw_sql` now take `impl SqlSafeStr`
+  and no longer accept `&String`/`&str` built with `format!`; every dynamic
+  statement (table names already validated by `check_ident`, allow-listed
+  `CollectionOrder` fragments, test-only schema/table constants) is wrapped in
+  `sqlx_core::sql_str::AssertSqlSafe`. Static SQL string literals are unchanged.
+  (2) The `Database::Arguments` and `Database::Statement` associated types lost
+  their `'q` lifetime parameter (the `Query<'q, DB, A>` and
+  `QueryScalar<'q, DB, O, A>` structs keep it), and `Execute::sql` now returns
+  `SqlStr`; this is transparent here because the shim re-exports the types and
+  no query type or `Execute` impl is named explicitly. (3)
+  `Connection`/`TransactionManager` return `impl Future` instead of
+  `BoxFuture`; call sites are unchanged.
+
+### Security
+
+- `Cargo.lock` keeps one sqlx version: `cargo tree -i sqlx-core` shows only
+  0.9.x. The Postgres driver still brings in neither the `sqlx` facade nor
+  `sqlx-sqlite`, and `libsqlite3-sys` stays at 0.40.0 through Diesel's range.
+
 ### Added
 
 - `arc-auth-db` supports PostgreSQL behind its new `postgres` cargo feature.
