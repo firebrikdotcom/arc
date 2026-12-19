@@ -150,8 +150,14 @@ impl Dialect for SqliteConnection {
         self.immediate_transaction(f)
     }
     fn install_schema(&mut self) -> QueryResult<()> {
-        self.batch_execute(IDENTITY_ROLES_MIGRATION)?;
-        self.batch_execute(BROWSER_SESSIONS_MIGRATION)
+        // Take the write lock before the DDL reads the schema. In rollback
+        // journal mode a statement that holds a read lock and then needs the
+        // write lock fails at once with `database is locked` (SQLite skips
+        // the busy handler to avoid a deadlock); `BEGIN IMMEDIATE` waits.
+        self.immediate_transaction(|c| {
+            c.batch_execute(IDENTITY_ROLES_MIGRATION)?;
+            c.batch_execute(BROWSER_SESSIONS_MIGRATION)
+        })
     }
     fn serialize_bootstrap(&mut self) -> QueryResult<()> {
         Ok(())
@@ -1124,6 +1130,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn sqlite_concurrent_bootstraps_create_one_admin() {
         let db = sqlite_path("bootstrap-race");
         exercise_concurrent_bootstrap(&db.0).await;
@@ -1254,6 +1261,7 @@ mod postgres_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn postgres_concurrent_bootstraps_create_one_admin() {
         let Some(schema) = Schema::create() else {
             return;
