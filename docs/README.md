@@ -2,8 +2,8 @@
 
 Arc is a Rust framework for building event-sourced Actix Web applications.
 
-All fourteen Arc packages are published at **0.9.6**, including the security and
-reliability fixes and the PostgreSQL write guard described in [Published Packages](packages.md).
+All fourteen Arc packages are published at **0.10.0**, including one-backend apps (`arc new --database`), PostgreSQL support in `arc-auth-db`
+and the security and reliability fixes described in [Published Packages](packages.md).
 
 Start here:
 
