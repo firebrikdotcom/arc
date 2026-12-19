@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["DatabaseDriver"],"fn":["event_integrity_key","event_integrity_key_id"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SQLITE_DATABASE_URL"],"enum":["DatabaseDriver"],"fn":["event_integrity_key","event_integrity_key_id","normalize_database_url"],"struct":["DatabaseConfig"]};

@@ -43,6 +43,16 @@ Implementations:
 - `SqliteSessionStore` — durable, in `arc-es-sqlite`. Indexed on
   `actor_id` (powers `revoke_all_for_actor`) and `expires_at_us` (powers
   `prune_expired`). PK on `jti` covers `is_valid` / `revoke`.
+- `PostgresSessionStore` - durable, in `arc-es-postgres`, with the same
+  semantics, columns and indexes. `initialize_schema()` creates
+  `jwt_sessions` idempotently (serialized by an advisory lock).
+
+`ArcAppBuilder::serve` picks the store from the application's resolved
+backend: SQLite applications use `SqliteSessionStore` on `DATABASE_URL`,
+PostgreSQL applications use `PostgresSessionStore` in the same PostgreSQL
+database. There is no separate session database: the former
+`SESSION_DATABASE_URL` / `database/sessions.sqlite` fallback has been removed
+([ADR 0005](architecture-decisions/0005-single-database-backend-per-app.md)).
 
 ## Failure semantics
 
@@ -61,7 +71,9 @@ Revocation is a security control — when the store can't prove a token is
 
 ## Schema
 
-Migration `2026-04-26-000002_create_jwt_sessions`:
+SQLite migration `2026-04-26-000002_create_jwt_sessions` (generated
+applications: `00000000000000_arc_base`); PostgreSQL creates the same table
+with `CREATE ... IF NOT EXISTS` at startup:
 
 ```sql
 CREATE TABLE jwt_sessions (
@@ -93,7 +105,7 @@ once existing tokens have churned out.
 - **Cache layer**: not implemented yet. Per-process LRU is the obvious
   next step — every request hits the store today; the in-memory variant
   is fast enough for single-node, the SQLite variant fast enough for
-  ~1k req/s. Bigger deployments add caching alongside Step 5's Postgres
+  ~1k req/s. Bigger deployments add caching alongside the Postgres
   store.
 
 ## Strict middleware wiring
