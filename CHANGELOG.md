@@ -34,9 +34,8 @@
   `query_scalar` and `raw_sql` now take `impl SqlSafeStr`
   and no longer accept `&String`/`&str` built with `format!`; every dynamic
   statement (table names already validated by `check_ident`, allow-listed
-  `CollectionOrder` fragments, the `jwt_sessions` schema statements, the
-  `arc-stack` Postgres health and schema checks, test-only schema/table
-  constants) is wrapped in `sqlx_core::sql_str::AssertSqlSafe`. Static SQL
+  `CollectionOrder` fragments, and test-only schema setup and teardown in
+  `arc-es-postgres` and `arc-stack`) is wrapped in `sqlx_core::sql_str::AssertSqlSafe`. Static SQL
   string literals are unchanged.
   (2) The `Database::Arguments` and `Database::Statement` associated types lost
   their `'q` lifetime parameter (the `Query<'q, DB, A>` and
