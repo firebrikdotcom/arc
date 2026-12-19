@@ -35,58 +35,27 @@ pub const POSTGRES_IDENTITY_ROLES_MIGRATION: &str =
 pub const POSTGRES_BROWSER_SESSIONS_MIGRATION: &str =
     include_str!("../migrations/postgres/90000000000001_browser_sessions/up.sql");
 
+/// Applied to every SQLite connection: wait up to 5 s for a lock held by
+/// another connection.
+const SQLITE_BUSY_TIMEOUT: &str = "PRAGMA busy_timeout = 5000";
+
 /// Serializes concurrent Postgres schema setup (arbitrary, stable key).
 #[cfg(feature = "postgres")]
 const POSTGRES_SETUP_LOCK: i64 = 0x6172_635f_6175_7468; // "arc_auth"
+/// Serializes the Postgres first-administrator bootstrap (arbitrary, stable key).
+#[cfg(feature = "postgres")]
+const POSTGRES_BOOTSTRAP_LOCK: i64 = 0x6172_635f_6164_6d6e; // "arc_admn"
 
-/// Storage backend selected from a database URL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Sqlite,
-    Postgres,
-}
-impl Backend {
-    fn from_url(url: &str) -> Self {
-        let url = url.trim_start();
-        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-        match scheme.map(str::to_ascii_lowercase).as_deref() {
-            Some("postgres" | "postgresql") => Backend::Postgres,
-            _ => Backend::Sqlite,
-        }
-    }
-    fn as_str(self) -> &'static str {
-        match self {
-            Backend::Sqlite => "sqlite",
-            Backend::Postgres => "postgres",
-        }
-    }
-}
+/// Storage backend selected from a database URL by Arc's shared resolver
+/// (`arc_stack::config`, ADR 0005).
+use arc_web::helpers::config::{DatabaseConfig, DatabaseDriver as Backend};
 
-/// Checks that `DATABASE_DRIVER` (when set) agrees with the URL's backend.
-fn check_driver(driver: Option<&str>, backend: Backend) -> io::Result<()> {
-    let Some(driver) = driver else {
-        return Ok(());
-    };
-    let named = match driver.trim().to_ascii_lowercase().as_str() {
-        "" | "sqlite" => Backend::Sqlite,
-        "postgres" | "postgresql" | "pg" => Backend::Postgres,
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("arc-auth-db supports DATABASE_DRIVER=sqlite or postgres, not `{other}`"),
-            ))
-        }
-    };
-    if named != backend {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "DATABASE_DRIVER={driver} does not match the {} database URL given to arc-auth-db",
-                backend.as_str()
-            ),
-        ));
-    }
-    Ok(())
+/// Checks that `DATABASE_DRIVER` (when set and non-empty) is known and agrees
+/// with the URL's backend, using the same rule as the rest of Arc. Cargo
+/// features are not checked here, so a PostgreSQL URL without this crate's
+/// `postgres` feature reports this crate's own feature message.
+fn check_driver(driver: Option<&str>, url: &str) -> io::Result<Backend> {
+    DatabaseConfig::classify(driver, url)
 }
 
 /// Connection to whichever backend the URL names.
@@ -97,14 +66,22 @@ enum AnyConnection {
 }
 impl AnyConnection {
     fn establish(url: &str) -> Result<Self, String> {
-        match Backend::from_url(url) {
-            Backend::Sqlite => SqliteConnection::establish(url)
-                .map(Self::Sqlite)
-                .map_err(|e| e.to_string()),
+        match Backend::from_url(url).map_err(|e| e.to_string())? {
+            Backend::Sqlite => {
+                let mut c = SqliteConnection::establish(url).map_err(|e| e.to_string())?;
+                // Wait for a concurrent writer (another login, setup or
+                // request) instead of failing at once with `database is
+                // locked`.
+                c.batch_execute(SQLITE_BUSY_TIMEOUT)
+                    .map_err(|e| e.to_string())?;
+                Ok(Self::Sqlite(c))
+            }
             #[cfg(feature = "postgres")]
-            Backend::Postgres => diesel::PgConnection::establish(url)
-                .map(Self::Postgres)
-                .map_err(|e| e.to_string()),
+            Backend::Postgres => diesel::PgConnection::establish(
+                &arc_web::helpers::config::normalize_database_url(url),
+            )
+            .map(Self::Postgres)
+            .map_err(|e| e.to_string()),
             #[cfg(not(feature = "postgres"))]
             Backend::Postgres => Err(
                 "PostgreSQL database URLs require arc-auth-db's `postgres` cargo feature".into(),
@@ -116,6 +93,25 @@ impl AnyConnection {
             Self::Sqlite(c) => c.install_schema(),
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => c.install_schema(),
+        }
+    }
+    fn has_users(&mut self) -> Result<bool, AuthError> {
+        match self {
+            Self::Sqlite(c) => sqlite_ops::has_users(c),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(c) => postgres_ops::has_users(c),
+        }
+    }
+    fn bootstrap_admin(
+        &mut self,
+        name: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<bool, AuthError> {
+        match self {
+            Self::Sqlite(c) => sqlite_ops::bootstrap_admin(c, name, email, password),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(c) => postgres_ops::bootstrap_admin(c, name, email, password),
         }
     }
     #[cfg(test)]
@@ -139,6 +135,10 @@ trait Dialect: Connection + Sized {
         E: From<diesel::result::Error>;
     /// Idempotently create the identity and browser-session tables.
     fn install_schema(&mut self) -> QueryResult<()>;
+    /// Inside a [`Self::write_transaction`], serialize the first-administrator
+    /// bootstrap against concurrent setups. SQLite's `BEGIN IMMEDIATE` already
+    /// does; PostgreSQL takes a transaction-level advisory lock.
+    fn serialize_bootstrap(&mut self) -> QueryResult<()>;
 }
 impl Dialect for SqliteConnection {
     const POSTGRES: bool = false;
@@ -150,8 +150,17 @@ impl Dialect for SqliteConnection {
         self.immediate_transaction(f)
     }
     fn install_schema(&mut self) -> QueryResult<()> {
-        self.batch_execute(IDENTITY_ROLES_MIGRATION)?;
-        self.batch_execute(BROWSER_SESSIONS_MIGRATION)
+        // One `BEGIN IMMEDIATE` transaction takes the write lock once,
+        // waiting through the busy timeout, and commits the DDL as one unit
+        // instead of one autocommit commit per statement, so overlapping
+        // setups do not exhaust the busy timeout.
+        self.immediate_transaction(|c| {
+            c.batch_execute(IDENTITY_ROLES_MIGRATION)?;
+            c.batch_execute(BROWSER_SESSIONS_MIGRATION)
+        })
+    }
+    fn serialize_bootstrap(&mut self) -> QueryResult<()> {
+        Ok(())
     }
 }
 #[cfg(feature = "postgres")]
@@ -172,6 +181,12 @@ impl Dialect for diesel::PgConnection {
             c.batch_execute(POSTGRES_IDENTITY_ROLES_MIGRATION)?;
             c.batch_execute(POSTGRES_BROWSER_SESSIONS_MIGRATION)
         })
+    }
+    fn serialize_bootstrap(&mut self) -> QueryResult<()> {
+        sql_query("SELECT pg_advisory_xact_lock($1)")
+            .bind::<diesel::sql_types::BigInt, _>(POSTGRES_BOOTSTRAP_LOCK)
+            .execute(self)
+            .map(|_| ())
     }
 }
 
@@ -316,8 +331,12 @@ macro_rules! identity_ops {
                     ACTIVE_USER_BY_EMAIL_POSTGRES,
                 ))
                 .bind::<diesel::sql_types::Text, _>(email.trim())
-                .get_result::<UserRow>(c)
-                .optional()
+                // `load` steps the statement to its end, so SQLite releases
+                // its read lock now rather than when the cached statement is
+                // next reset; a lock kept through the Argon2 check would block
+                // every concurrent writer.
+                .load::<UserRow>(c)
+                .map(|rows| rows.into_iter().next())
             }
             fn verify(row: &UserRow, password: &str) -> Result<(), AuthError> {
                 let parsed = PasswordHash::new(&row.password_hash)
@@ -360,9 +379,23 @@ macro_rules! identity_ops {
                 password: &str,
                 ttl_seconds: u32,
             ) -> Result<(Identity, String), AuthError> {
+                // The Argon2 check is slow; run it before taking the write
+                // lock so concurrent logins do not queue behind it.
+                let verified = active_user_by_email(c, email)
+                    .map_err(store_error)?
+                    .ok_or(AuthError::InvalidCredentials)?;
+                verify(&verified, password)?;
                 c.write_transaction::<_, BrowserStoreError, _>(|c| {
-                    let row = active_user_by_email(c, email)?.ok_or(AuthError::InvalidCredentials)?;
-                    verify(&row, password)?;
+                    // Re-read under the lock: the user must still be active
+                    // with the password just verified.
+                    let row = sql_query(same::<C>(
+                        "SELECT id,name,email,password_hash,active FROM users WHERE id = ? AND active = 1",
+                    ))
+                    .bind::<diesel::sql_types::Text, _>(&verified.id)
+                    .get_result::<UserRow>(c)
+                    .optional()?
+                    .filter(|row| row.password_hash == verified.password_hash)
+                    .ok_or(AuthError::InvalidCredentials)?;
                     let user = identity(c, row)?;
                     let id = Uuid::new_v4().to_string();
                     sql_query(same::<C>("DELETE FROM browser_sessions WHERE expires_at <= ?"))
@@ -451,11 +484,13 @@ macro_rules! identity_ops {
                 })
             }
             pub(super) fn has_users(c: &mut C) -> Result<bool, AuthError> {
+                // `load`, not `get_result`: step to the end so SQLite drops
+                // the read lock before setup goes on to hash a password.
                 Ok(sql_query("SELECT COUNT(*) AS count FROM users")
-                    .get_result::<Count>(c)
+                    .load::<Count>(c)
                     .map_err(store_error)?
-                    .count
-                    > 0)
+                    .first()
+                    .is_some_and(|row| row.count > 0))
             }
             pub(super) fn create_user(
                 c: &mut C,
@@ -467,17 +502,8 @@ macro_rules! identity_ops {
                 let email = validate(name, email)?;
                 let id = Uuid::new_v4().to_string();
                 let password_hash = hash(password)?;
-                let now = now_us();
                 c.transaction::<_, diesel::result::Error, _>(|c| {
-                    sql_query(same::<C>("INSERT INTO users (id,name,email,password_hash,active,created_at,updated_at) VALUES (?,?,?,?,1,?,?)"))
-                        .bind::<diesel::sql_types::Text, _>(&id)
-                        .bind::<diesel::sql_types::Text, _>(name.trim())
-                        .bind::<diesel::sql_types::Text, _>(&email)
-                        .bind::<diesel::sql_types::Text, _>(&password_hash)
-                        .bind::<diesel::sql_types::BigInt, _>(now)
-                        .bind::<diesel::sql_types::BigInt, _>(now)
-                        .execute(c)?;
-                    assign_roles(c, &id, assigned)
+                    insert_user(c, &id, name, &email, &password_hash, assigned)
                 })
                 .map_err(|e| {
                     if matches!(
@@ -493,6 +519,48 @@ macro_rules! identity_ops {
                     }
                 })?;
                 get(c, &id)?.ok_or(AuthError::NotFound)
+            }
+            fn insert_user(
+                c: &mut C,
+                id: &str,
+                name: &str,
+                email: &str,
+                password_hash: &str,
+                assigned: &[String],
+            ) -> diesel::QueryResult<()> {
+                let now = now_us();
+                sql_query(same::<C>("INSERT INTO users (id,name,email,password_hash,active,created_at,updated_at) VALUES (?,?,?,?,1,?,?)"))
+                    .bind::<diesel::sql_types::Text, _>(id)
+                    .bind::<diesel::sql_types::Text, _>(name.trim())
+                    .bind::<diesel::sql_types::Text, _>(email)
+                    .bind::<diesel::sql_types::Text, _>(password_hash)
+                    .bind::<diesel::sql_types::BigInt, _>(now)
+                    .bind::<diesel::sql_types::BigInt, _>(now)
+                    .execute(c)?;
+                assign_roles(c, id, assigned)
+            }
+            /// Create the first administrator unless any user exists, as one
+            /// serialized write: SQLite `BEGIN IMMEDIATE` (waiting through
+            /// the busy timeout) or a PostgreSQL advisory transaction lock.
+            /// Returns whether this call created it.
+            pub(super) fn bootstrap_admin(
+                c: &mut C,
+                name: &str,
+                email: &str,
+                password: &str,
+            ) -> Result<bool, AuthError> {
+                let email = validate(name, email)?;
+                let password_hash = hash(password)?;
+                let id = Uuid::new_v4().to_string();
+                c.write_transaction::<_, BrowserStoreError, _>(|c| {
+                    c.serialize_bootstrap()?;
+                    if has_users(c)? {
+                        return Ok(false);
+                    }
+                    insert_user(c, &id, name, &email, &password_hash, &["admin".into()])?;
+                    Ok(true)
+                })
+                .map_err(|e| e.0)
             }
             pub(super) fn update_profile(
                 c: &mut C,
@@ -705,8 +773,10 @@ impl ArcPlugin for DbIdentityPlugin {
         builder.register_data(self.store.clone())
     }
     async fn setup(&self, context: &PluginSetupContext<'_>) -> io::Result<()> {
-        let backend = Backend::from_url(context.database_url);
-        check_driver(std::env::var("DATABASE_DRIVER").ok().as_deref(), backend)?;
+        let backend = check_driver(
+            std::env::var("DATABASE_DRIVER").ok().as_deref(),
+            context.database_url,
+        )?;
         let mut c = AnyConnection::establish(context.database_url).map_err(|e| {
             let kind = if cfg!(feature = "postgres") || backend == Backend::Sqlite {
                 io::ErrorKind::Other
@@ -716,16 +786,18 @@ impl ArcPlugin for DbIdentityPlugin {
             io::Error::new(kind, e)
         })?;
         c.install_schema().map_err(io::Error::other)?;
-        if !self.store.has_users().await.map_err(io::Error::other)? {
-            let name = bootstrap_value("ARC_SETUP_ADMIN_NAME", "Administrator name", false)?;
-            let email = bootstrap_value("ARC_SETUP_ADMIN_EMAIL", "Administrator email", false)?;
-            let password =
-                bootstrap_value("ARC_SETUP_ADMIN_PASSWORD", "Administrator password", true)?;
-            self.store
-                .create_user(&name, &email, &password, &["admin".into()])
-                .await
-                .map_err(io::Error::other)?;
+        if c.has_users().map_err(io::Error::other)? {
+            return Ok(());
         }
+        // Read the values (environment or terminal prompt) before any lock is
+        // taken, so a waiting prompt never blocks another setup.
+        let name = bootstrap_value("ARC_SETUP_ADMIN_NAME", "Administrator name", false)?;
+        let email = bootstrap_value("ARC_SETUP_ADMIN_EMAIL", "Administrator email", false)?;
+        let password = bootstrap_value("ARC_SETUP_ADMIN_PASSWORD", "Administrator password", true)?;
+        // Exactly one concurrent setup creates the administrator; the others
+        // find a user under the lock and stop.
+        c.bootstrap_admin(&name, &email, &password)
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }
@@ -779,25 +851,42 @@ mod tests {
 
     #[test]
     fn backend_follows_url_scheme_and_driver_must_agree() {
+        let sqlite = "database/database.sqlite";
+        let pg = "postgres://u@h/db";
+        assert_eq!(Backend::from_url(sqlite).unwrap(), Backend::Sqlite);
         assert_eq!(
-            Backend::from_url("database/database.sqlite"),
+            Backend::from_url("file:app.db?mode=rwc").unwrap(),
             Backend::Sqlite
         );
-        assert_eq!(Backend::from_url("file:app.db?mode=rwc"), Backend::Sqlite);
-        assert_eq!(Backend::from_url("postgres://u@h/db"), Backend::Postgres);
-        assert_eq!(Backend::from_url("PostgreSQL://u@h/db"), Backend::Postgres);
-        assert!(check_driver(None, Backend::Postgres).is_ok());
-        assert!(check_driver(Some("sqlite"), Backend::Sqlite).is_ok());
-        assert!(check_driver(Some("postgres"), Backend::Postgres).is_ok());
-        assert!(check_driver(Some("pg"), Backend::Postgres).is_ok());
-        assert!(check_driver(Some("postgres"), Backend::Sqlite).is_err());
-        assert!(check_driver(Some("sqlite"), Backend::Postgres).is_err());
+        assert_eq!(Backend::from_url(pg).unwrap(), Backend::Postgres);
         assert_eq!(
-            check_driver(Some("mysql"), Backend::Sqlite)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
+            Backend::from_url("PostgreSQL://u@h/db").unwrap(),
+            Backend::Postgres
         );
+        assert_eq!(check_driver(None, pg).unwrap(), Backend::Postgres);
+        assert_eq!(check_driver(Some(""), pg).unwrap(), Backend::Postgres);
+        assert_eq!(
+            check_driver(Some("sqlite"), sqlite).unwrap(),
+            Backend::Sqlite
+        );
+        assert_eq!(
+            check_driver(Some("postgres"), pg).unwrap(),
+            Backend::Postgres
+        );
+        assert_eq!(check_driver(Some("pg"), pg).unwrap(), Backend::Postgres);
+        let error = check_driver(Some("postgres"), sqlite).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "DATABASE_DRIVER=postgres does not match DATABASE_URL, which names a sqlite database; set both to the same backend"
+        );
+        assert!(check_driver(Some("sqlite"), pg).is_err());
+        for (driver, url) in [(Some("mysql"), sqlite), (None, "mysql://u@h/db")] {
+            assert_eq!(
+                check_driver(driver, url).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
     }
 
     #[test]
@@ -1010,6 +1099,64 @@ mod tests {
         assert_eq!(store.get("missing").await.unwrap(), None);
     }
 
+    /// Overlapping first-administrator bootstraps that each name a different
+    /// administrator: exactly one creates a user, the rest see it and stop.
+    pub(super) async fn exercise_concurrent_bootstrap(url: &str) {
+        AnyConnection::establish(url)
+            .unwrap()
+            .install_schema()
+            .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let runs: Vec<_> = (0..6)
+            .map(|n| {
+                let url = url.to_owned();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut c = AnyConnection::establish(&url).unwrap();
+                    barrier.wait();
+                    c.bootstrap_admin("Admin", &format!("admin{n}@example.test"), "pw")
+                })
+            })
+            .collect();
+        let created = runs
+            .into_iter()
+            .map(|run| run.join().unwrap().expect("bootstrap must not fail"))
+            .filter(|created| *created)
+            .count();
+        assert_eq!(created, 1);
+        let users = DbIdentityStore::new(url).list().await.unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].roles, vec!["admin".to_string()]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sqlite_concurrent_bootstraps_create_one_admin() {
+        let db = sqlite_path("bootstrap-race");
+        exercise_concurrent_bootstrap(&db.0).await;
+    }
+
+    #[test]
+    fn sqlite_connections_wait_for_a_busy_database() {
+        let db = sqlite_path("busy");
+        // Infallible without the `postgres` feature, two-armed with it.
+        #[allow(clippy::infallible_destructuring_match)]
+        let mut c = match AnyConnection::establish(&db.0).unwrap() {
+            AnyConnection::Sqlite(c) => c,
+            #[cfg(feature = "postgres")]
+            AnyConnection::Postgres(_) => panic!("expected SQLite"),
+        };
+        #[derive(QueryableByName)]
+        struct Timeout {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            timeout: i64,
+        }
+        let value = sql_query("PRAGMA busy_timeout")
+            .get_result::<Timeout>(&mut c)
+            .unwrap();
+        assert_eq!(value.timeout, 5000);
+    }
+
     fn sqlite_path(label: &str) -> RemoveFile {
         RemoveFile(
             std::env::temp_dir()
@@ -1111,6 +1258,15 @@ mod postgres_tests {
         let store = DbIdentityStore::new(&schema.url);
         store.connect().unwrap().install_schema().unwrap();
         super::tests::exercise_identity_management(&store).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn postgres_concurrent_bootstraps_create_one_admin() {
+        let Some(schema) = Schema::create() else {
+            return;
+        };
+        super::tests::exercise_concurrent_bootstrap(&schema.url).await;
     }
 
     #[tokio::test]

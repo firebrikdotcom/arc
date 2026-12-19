@@ -228,6 +228,19 @@ make migrate
 
 Arc's SQLite read-model store expects the standard `id`, `version`, and JSON `data` columns.
 
+In an application created with `arc new --database postgres`, the generator writes the PostgreSQL
+variant instead, which `PostgresReadModelStore` requires:
+
+```sql
+CREATE TABLE IF NOT EXISTS products_view (
+    id TEXT PRIMARY KEY NOT NULL,
+    version BIGINT NOT NULL,
+    data JSONB NOT NULL
+);
+```
+
+The generator reads the backend from `Cargo.toml` (arc-web's `postgres` feature).
+
 ## 5. Review the generated registration
 
 The generator adds imports for `ProductAggregate`, `ProductProjector`, and `PRODUCT_VIEW`, then
@@ -397,6 +410,9 @@ Inspect the current projected rows:
 sqlite3 -json database/database.sqlite \
   "SELECT id, version, json(data) AS data FROM products_view;" | jq
 ```
+
+In a PostgreSQL application use `psql "$DATABASE_URL"` with the same tables (`events`,
+`products_view`).
 
 ## Generated input limits
 

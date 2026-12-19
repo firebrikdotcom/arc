@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.6"
+version = "0.10.0"
 edition = "2021"
 authors = ["Savio Resende <savio@savioresende.com>"]
 license = "MIT OR Apache-2.0"
@@ -32,7 +32,10 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 async-trait = "0.1"
 thiserror = "1.0"
-async-nats = "0.50"
+# Default features minus `nkeys`: Arc connects with a URL and never uses NKey/JWT
+# credentials, and `nkeys` pulls curve25519-dalek 4 (RUSTSEC-2026-0620), which
+# no async-nats release has moved past.
+async-nats = { version = "0.50", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "ring", "jetstream", "crypto", "object-store", "kv", "websockets", "nuid"] }
 
 # Web framework
 actix-web = "4"

@@ -24,7 +24,7 @@ adapter.
 
 It uses Actix Web, Tera, SQLite or Postgres, NATS JetStream, and Benthos. Browser routes use cookie sessions; API routes use JWT bearer authentication.
 
-Version **0.9.5** is published across all fourteen Arc crates; see the
+Version **0.9.6** is published across all fourteen Arc crates; see the
 [package guide](docs/packages.md) and [changelog](CHANGELOG.md).
 
 ## Quality checks
@@ -69,6 +69,10 @@ arc new my-app --ui
 ```
 
 The generated application owns its migrations, `.env.example`, Makefile, routes, and domain skeleton. `make setup` creates `.env` with a random local secret, creates SQLite, and runs migrations. It is safe to run again and does not replace an existing secret.
+
+The application stores everything in SQLite by default. `arc new my-app --database postgres`
+makes it entirely PostgreSQL instead (with `compose.yaml` and `make db-up` for development); the
+backend is fixed at creation. See [Configuration](docs/configuration.md#database-selection).
 
 Generate a complete event-sourced resource from the application root:
 

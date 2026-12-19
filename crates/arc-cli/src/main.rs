@@ -9,7 +9,7 @@ mod resource;
 mod scaffold;
 
 use resource::{create_resource, NewResource};
-use scaffold::{create_project, NewProject};
+use scaffold::{create_project, Database, NewProject, DATABASE_VALUE_ERROR};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1)) {
@@ -35,7 +35,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 .next()
                 .filter(|name| !name.starts_with('-'))
                 .ok_or_else(|| {
-                    "usage: arc new <name> [--ui] [--api] [--android] [--arc-path PATH] [--no-git]"
+                    "usage: arc new <name> [--ui] [--api] [--database sqlite|postgres] [--android] [--arc-path PATH] [--no-git]"
                         .to_string()
                 })?;
             let mut ui = false;
@@ -43,6 +43,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             let mut git = true;
             let mut android = false;
             let mut arc_path = None;
+            let mut database = None;
 
             while let Some(argument) = args.next() {
                 match argument.as_str() {
@@ -50,6 +51,10 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     "--api" => api = true,
                     "--no-git" => git = false,
                     "--android" => android = true,
+                    "--database" => {
+                        let value = args.next().ok_or(DATABASE_VALUE_ERROR)?;
+                        database = Some(Database::parse(&value)?);
+                    }
                     "--arc-path" => {
                         let path = args
                             .next()
@@ -61,6 +66,9 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 }
             }
 
+            if android && database.is_some() {
+                return Err("--database applies to web applications; Android projects store data on the device with SQLite".into());
+            }
             if android && (ui || api) {
                 return Err("--android cannot be combined with --ui or --api".into());
             }
@@ -79,12 +87,16 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 ui,
                 api,
                 git,
+                database: database.unwrap_or_default(),
             };
             let path = create_project(&project)?;
             println!();
             println!("Created {} at {}", project.name, path.display());
             println!();
             println!("  cd {}", project.name);
+            if project.database == Database::Postgres {
+                println!("  make db-up");
+            }
             println!("  make setup");
             println!("  make dev");
             Ok(())
@@ -302,7 +314,8 @@ fn print_help() {
         "Arc application generator
 
 Usage:
-  arc new <name> [--ui] [--api] [--android] [--arc-path PATH] [--no-git]
+  arc new <name> [--ui] [--api] [--database sqlite|postgres] [--no-git]
+  arc new <name> --android [--arc-path PATH] [--no-git]
   arc plugin add <name>
   arc plugin migrate-auth-ui
   arc doctor --android
@@ -313,6 +326,7 @@ Usage:
 Options:
   --android  Create an FFI-only Compose Android application
   --arc-path PATH  Build against a local Arc checkout instead of crates.io (or ARC_PATH)
+  --database sqlite|postgres  Store all application data in SQLite (default) or PostgreSQL
   --ui       Add Tera views and browser assets
   --no-git   Do not initialize a Git repository
   -h, --help Show help
@@ -375,10 +389,14 @@ fn print_new_help() {
         "Create a self-contained Arc application
 
 Usage:
-  arc new <name> [--ui] [--api] [--android] [--arc-path PATH] [--no-git]
+  arc new <name> [--ui] [--api] [--database sqlite|postgres] [--no-git]
+  arc new <name> --android [--arc-path PATH] [--no-git]
 
 Options:
-  --android  Create an FFI-only Compose Android application
+  --database sqlite|postgres
+             Store all application data in one SQLite file (default) or one
+             PostgreSQL database; the choice is fixed when the app is created
+  --android  Create an FFI-only Compose Android application (SQLite on the device)
   --arc-path PATH  Build against a local Arc checkout instead of crates.io (or ARC_PATH)
   --ui       Add Tera views and browser assets
   --api      Add a public JSON endpoint
@@ -432,6 +450,34 @@ mod android_options_tests {
             );
         }
     }
+    #[test]
+    fn database_option_is_validated_before_writes() {
+        let cwd = std::env::current_dir().unwrap();
+        for args in [
+            vec!["new", "db-untouched", "--database"],
+            vec!["new", "db-untouched", "--database", "mysql"],
+            vec!["new", "db-untouched", "--database", "Postgres"],
+            vec!["new", "db-untouched", "--database", "pg"],
+            vec!["new", "db-untouched", "--database", ""],
+        ] {
+            assert_eq!(
+                invoke(&args).unwrap_err(),
+                "--database requires `sqlite` or `postgres`",
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec!["new", "db-untouched", "--android", "--database", "sqlite"],
+            vec!["new", "db-untouched", "--database", "postgres", "--android"],
+        ] {
+            assert_eq!(
+                invoke(&args).unwrap_err(),
+                "--database applies to web applications; Android projects store data on the device with SQLite"
+            );
+        }
+        assert!(!cwd.join("db-untouched").exists());
+    }
+
     #[test]
     fn help_precedes_new_android_validation_and_execution() {
         for flag in ["--help", "-h"] {

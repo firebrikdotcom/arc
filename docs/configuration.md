@@ -1,6 +1,6 @@
 # Configuration
 
-`make setup` copies `.env.example` to `.env`, generates a local secret, creates SQLite, and runs migrations.
+`make setup` copies `.env.example` to `.env`, generates a local secret, creates the database (SQLite by default), and runs migrations.
 
 ## Generated variables
 
@@ -19,6 +19,48 @@ RUST_LOG=my_app=info,arc_web=info,actix_web=info
 ```
 
 The `generate-me` placeholders appear only in `.env.example`; `make setup` replaces them in `.env`.
+
+An application created with `arc new <name> --database postgres` writes instead:
+
+```dotenv
+DATABASE_DRIVER=postgres
+DATABASE_URL=postgres://arc:arc@127.0.0.1:5433/my_app
+```
+
+## Database selection
+
+The backend is chosen once, by `arc new --database sqlite|postgres` (default `sqlite`), and baked
+into the application: `src/main.rs` declares `const DATABASE: DatabaseDriver` and passes it to
+`ArcApp::builder().database(DATABASE)`, and a PostgreSQL application enables arc-web's `postgres`
+feature in `Cargo.toml`. At runtime one shared resolver
+(`arc_web::helpers::config::DatabaseConfig`) decides, in this order:
+
+1. `DATABASE_URL` decides the backend: `postgres://` or `postgresql://` (any case) is PostgreSQL; a
+   path, `:memory:` or a `file:` URL is SQLite; any other `scheme://` (including `sqlite://`) is an error.
+2. `DATABASE_DRIVER` is optional. When set and non-empty it must be `sqlite`, `postgres`,
+   `postgresql` or `pg`, and must name the same backend as the URL.
+3. With `DATABASE_URL` unset, SQLite's `database/database.sqlite` is used, unless the driver says
+   PostgreSQL or the application was created with `--database postgres`; PostgreSQL is never
+   inferred from nothing.
+4. The backend must equal the one the application was created with.
+5. A PostgreSQL URL in a binary built without arc-web's `postgres` feature is an error.
+
+Every disagreement stops `setup`, `migrate` and `serve` (and `arc console`) with a non-zero exit
+before any connection, migration or listener is opened, for example:
+
+```text
+DATABASE_DRIVER=postgres does not match DATABASE_URL, which names a sqlite database; set both to the same backend
+this application was created with --database postgres, but DATABASE_URL names a sqlite database
+```
+
+See [Troubleshooting](troubleshooting.md#database-backend-errors) for every message and
+[ADR 0005](architecture-decisions/0005-single-database-backend-per-app.md) for the decision.
+
+A PostgreSQL application keeps everything in that one database, including the JWT
+session-revocation registry (`jwt_sessions`). `SESSION_DATABASE_URL` and the separate
+`database/sessions.sqlite` it used to default to have been removed. The opt-in durable access-log
+journal (`ACCESS_LOG_DRIVER=sqlite`, off by default) is still SQLite only; a PostgreSQL application
+logs a startup warning when it is enabled.
 
 ## Authentication configuration
 
@@ -64,7 +106,7 @@ Do not expose a development server publicly.
 
 The generated application owns:
 
-- `DATABASE_URL`
+- `DATABASE_URL` (and the backend it was created with)
 - every migration under `migrations/`
 - its read-model tables
 - its schema evolution

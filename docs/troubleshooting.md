@@ -38,6 +38,28 @@ or, if `.env` already exists:
 make migrate
 ```
 
+## Database backend errors
+
+An application is entirely SQLite or entirely PostgreSQL, fixed by `arc new --database`
+([Configuration](configuration.md#database-selection)). `setup`, `migrate`, `serve` and
+`arc console` check `DATABASE_URL` and `DATABASE_DRIVER` before opening anything and exit non-zero
+with one of these messages:
+
+| Message | Fix |
+|---|---|
+| ``unsupported DATABASE_DRIVER `mysql`; expected sqlite or postgres`` | Set `DATABASE_DRIVER` to `sqlite` or `postgres`, or remove it. |
+| ``unsupported DATABASE_URL scheme `mysql`; expected a SQLite path or a postgres:// URL`` | Use a SQLite path or a `postgres://` URL. |
+| ``unsupported DATABASE_URL: libpq key-value connection strings (`host=... dbname=...`) are not supported; ...`` | Rewrite the key-value string as a URL, for example `postgres://user:password@host:5432/dbname`. |
+| `DATABASE_DRIVER=postgres does not match DATABASE_URL, which names a sqlite database; set both to the same backend` (or the reverse) | Make `DATABASE_DRIVER` agree with `DATABASE_URL`, or remove `DATABASE_DRIVER`. |
+| `DATABASE_DRIVER=postgres requires DATABASE_URL` | Set `DATABASE_URL` to the PostgreSQL URL. |
+| `this application was created with --database postgres, but DATABASE_URL names a sqlite database` | Point `DATABASE_URL` at PostgreSQL; the application cannot switch backends. |
+| `this application was created with --database postgres, but DATABASE_URL is not set` (`setup`, `migrate`, `arc console`) or ``missing DATABASE_URL; run `make setup` first`` (generated `serve`, which checks for the variable before resolving) | Set `DATABASE_URL` in `.env`; `make setup` writes it from `.env.example`. |
+| `this application was created with --database sqlite, but DATABASE_URL names a postgres database` | Point `DATABASE_URL` at the SQLite file, or create a new application with `--database postgres`. |
+| ``DATABASE_URL is a PostgreSQL URL, but this binary was built without the `postgres` cargo feature; ...`` | Enable arc-web's `postgres` feature, or create the application with `--database postgres`. |
+
+A PostgreSQL application that fails to build with a linker error for `pq` needs the libpq client
+library (`libpq-dev`, `postgresql-libs` or Homebrew `libpq`).
+
 ## A projector fails with “no such table”
 
 Every SQLite read model needs an application migration:
@@ -50,7 +72,8 @@ CREATE TABLE products_view (
 );
 ```
 
-Add the migration, then run `make migrate`.
+PostgreSQL applications use `CREATE TABLE IF NOT EXISTS ... data JSONB NOT NULL` (the generator
+writes it). Add the migration, then run `make migrate`.
 
 ## The application exits without serving
 
@@ -58,7 +81,8 @@ The generated entry point reports the cause. Check:
 
 1. `make setup` completed.
 2. `.env` contains `APP_URL`, `DATABASE_URL`, and `SECRET_KEY`.
-3. `DATABASE_URL` is writable.
+3. `DATABASE_URL` is writable (SQLite) or reachable (PostgreSQL: `make db-up`), and names the
+   backend the application was created with.
 4. `APP_PORT` is free.
 
 ## Authentication examples are missing

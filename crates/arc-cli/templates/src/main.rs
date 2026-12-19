@@ -1,6 +1,7 @@
 use std::{env, fs, path::Path};
 
 use anyhow::{bail, Context};
+use arc_web::helpers::config::{DatabaseConfig, DatabaseDriver};
 use arc_web::{ArcApp, ArcAppBuilder, PluginSetupContext};
 use diesel::prelude::*;
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
@@ -18,6 +19,11 @@ mod routes;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
 
+/// The database backend chosen with `arc new --database`. The application
+/// refuses a DATABASE_URL or DATABASE_DRIVER naming another backend; Cargo.toml
+/// must agree (arc-web's `postgres` feature for PostgreSQL).
+const DATABASE: DatabaseDriver = DatabaseDriver::{{database-variant}};
+
 #[actix_web::main]
 async fn main() -> anyhow::Result<()> {
     let command = env::args().nth(1).unwrap_or_else(|| "serve".to_string());
@@ -28,12 +34,13 @@ async fn main() -> anyhow::Result<()> {
     init_logging();
     match command.as_str() {
         "setup" => {
-            migrate()?;
-            setup_plugins().await?;
+            let database = database()?;
+            migrate(&database)?;
+            setup_plugins(&database).await?;
             println!("Setup complete. Run `make dev`.");
             Ok(())
         }
-        "migrate" => migrate(),
+        "migrate" => migrate(&database()?),
         "serve" => serve().await,
         other => bail!("unknown command `{other}`; expected setup, migrate, or serve"),
     }
@@ -41,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
 
 fn builder() -> ArcAppBuilder {
     ArcApp::builder()
+        .database(DATABASE)
         .register_aggregate::<AppAggregate>()
         // {{ui-host-registration}}
         // arc:resource-registrations
@@ -48,12 +56,16 @@ fn builder() -> ArcAppBuilder {
         .register_routes(routes::config)
 }
 
-async fn setup_plugins() -> anyhow::Result<()> {
-    let database_url =
-        env::var("DATABASE_URL").unwrap_or_else(|_| "database/database.sqlite".into());
+/// `DATABASE_URL` and `DATABASE_DRIVER`, checked against [`DATABASE`] before
+/// anything is opened.
+fn database() -> anyhow::Result<DatabaseConfig> {
+    Ok(DatabaseConfig::from_env_pinned(Some(DATABASE))?)
+}
+
+async fn setup_plugins(database: &DatabaseConfig) -> anyhow::Result<()> {
     builder()
         .setup_plugins(&PluginSetupContext {
-            database_url: &database_url,
+            database_url: &database.url,
             project_root: Path::new("."),
         })
         .await?;
@@ -82,12 +94,8 @@ fn prepare_env() -> anyhow::Result<()> {
     }
     Ok(())
 }
-fn migrate() -> anyhow::Result<()> {
-    let url = env::var("DATABASE_URL").unwrap_or_else(|_| "database/database.sqlite".into());
-    if let Some(parent) = Path::new(&url).parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut connection = SqliteConnection::establish(&url)?;
+fn migrate(database: &DatabaseConfig) -> anyhow::Result<()> {
+    // {{migrate-connection}}
     connection
         .run_pending_migrations(MIGRATIONS)
         .map_err(|e| anyhow::anyhow!("migration failed: {e}"))?;

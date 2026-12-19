@@ -10,121 +10,217 @@ pub struct NewProject {
     pub ui: bool,
     pub api: bool,
     pub git: bool,
+    pub database: Database,
+}
+
+/// The one database backend of a generated web application (ADR 0005).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Database {
+    #[default]
+    Sqlite,
+    Postgres,
+}
+
+impl Database {
+    /// Parse the `arc new --database` value: exactly `sqlite` or `postgres`.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "sqlite" => Ok(Database::Sqlite),
+            "postgres" => Ok(Database::Postgres),
+            _ => Err(DATABASE_VALUE_ERROR.to_string()),
+        }
+    }
+
+    /// The backend a generated application's `Cargo.toml` records: arc-web's
+    /// `postgres` feature marks a PostgreSQL application, anything else is
+    /// SQLite.
+    pub fn of_manifest(manifest: &str) -> Self {
+        let Ok(manifest) = manifest.parse::<toml::Table>() else {
+            return Database::Sqlite;
+        };
+        let postgres = manifest
+            .get("dependencies")
+            .and_then(|dependencies| dependencies.get("arc-web"))
+            .and_then(|arc_web| arc_web.get("features"))
+            .and_then(toml::Value::as_array)
+            .is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|feature| feature.as_str() == Some("postgres"))
+            });
+        if postgres {
+            Database::Postgres
+        } else {
+            Database::Sqlite
+        }
+    }
+
+    fn variant(self) -> &'static str {
+        match self {
+            Database::Sqlite => "Sqlite",
+            Database::Postgres => "Postgres",
+        }
+    }
+}
+
+/// `arc new --database` without `sqlite` or `postgres`.
+pub const DATABASE_VALUE_ERROR: &str = "--database requires `sqlite` or `postgres`";
+
+/// Which generated applications receive a template file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Only {
+    All,
+    Ui,
+    Sqlite,
+    Postgres,
 }
 
 struct TemplateFile {
     path: &'static str,
     contents: &'static str,
-    ui_only: bool,
+    only: Only,
 }
 
 const FILES: &[TemplateFile] = &[
     TemplateFile {
         path: "Cargo.toml",
         contents: include_str!("../templates/Cargo.toml.tpl"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: "Makefile",
         contents: include_str!("../templates/Makefile"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: ".env.example",
         contents: include_str!("../templates/env.example.tpl"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: ".gitignore",
         contents: include_str!("../templates/gitignore.tpl"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: "README.md",
         contents: include_str!("../templates/README.md.tpl"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: "src/main.rs",
         contents: include_str!("../templates/src/main.rs"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: "src/domain.rs",
         contents: include_str!("../templates/src/domain.rs"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: "src/routes.rs",
         contents: include_str!("../templates/src/routes.rs.tpl"),
-        ui_only: false,
+        only: Only::All,
     },
     TemplateFile {
         path: "src/ui.rs",
         contents: include_str!("../templates/src/ui.rs"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/home.html",
         contents: include_str!("../templates/resources/views/home.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/layouts/public.html",
         contents: include_str!("../templates/resources/views/layouts/public.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/layouts/admin.html",
         contents: include_str!("../templates/resources/views/layouts/admin.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/components/ui.html",
         contents: include_str!("../templates/resources/views/components/ui.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/admin/dashboard.html",
         contents: include_str!("../templates/resources/views/admin/dashboard.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/errors/403.html",
         contents: include_str!("../templates/resources/views/errors/403.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/errors/404.html",
         contents: include_str!("../templates/resources/views/errors/404.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "resources/views/errors/500.html",
         contents: include_str!("../templates/resources/views/errors/500.html"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "public/styles.css",
         contents: include_str!("../templates/public/styles.css"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "public/workbench.js",
         contents: include_str!("../templates/public/workbench.js"),
-        ui_only: true,
+        only: Only::Ui,
     },
     TemplateFile {
         path: "migrations/00000000000000_arc_base/up.sql",
         contents: include_str!("../templates/migrations/arc_base/up.sql"),
-        ui_only: false,
+        only: Only::Sqlite,
     },
     TemplateFile {
         path: "migrations/00000000000000_arc_base/down.sql",
         contents: include_str!("../templates/migrations/arc_base/down.sql"),
-        ui_only: false,
+        only: Only::Sqlite,
+    },
+    TemplateFile {
+        path: "migrations/00000000000000_users_view/up.sql",
+        contents: include_str!("../templates/migrations/postgres_users_view/up.sql"),
+        only: Only::Postgres,
+    },
+    TemplateFile {
+        path: "migrations/00000000000000_users_view/down.sql",
+        contents: include_str!("../templates/migrations/postgres_users_view/down.sql"),
+        only: Only::Postgres,
+    },
+    TemplateFile {
+        path: "compose.yaml",
+        contents: include_str!("../templates/compose.yaml.tpl"),
+        only: Only::Postgres,
     },
 ];
+
+/// Makefile targets added to PostgreSQL applications.
+const POSTGRES_MAKE_TARGETS: &str = "
+# Development PostgreSQL from compose.yaml (requires Docker).
+db-up:
+\tdocker compose up -d --wait postgres
+
+db-down:
+\tdocker compose down
+";
+
+const POSTGRES_README: &str =
+    "This application stores everything in PostgreSQL (`arc new --database postgres`).
+Building it needs the libpq client library (for example `libpq-dev` or `postgresql-libs`).
+`make db-up` starts the development database from `compose.yaml` (Docker) on port 5433,
+matching `DATABASE_URL` in `.env.example`; point `DATABASE_URL` at your own server otherwise.
+
+";
 
 pub fn create_project(project: &NewProject) -> Result<PathBuf, String> {
     validate_name(&project.name)?;
@@ -154,7 +250,13 @@ pub fn create_project(project: &NewProject) -> Result<PathBuf, String> {
 
 fn write_project(project: &NewProject, root: &Path) -> Result<(), String> {
     for file in FILES {
-        if file.ui_only && !project.ui {
+        let wanted = match file.only {
+            Only::All => true,
+            Only::Ui => project.ui,
+            Only::Sqlite => project.database == Database::Sqlite,
+            Only::Postgres => project.database == Database::Postgres,
+        };
+        if !wanted {
             continue;
         }
         let path = root.join(file.path);
@@ -162,7 +264,11 @@ fn write_project(project: &NewProject, root: &Path) -> Result<(), String> {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("could not create `{}`: {error}", parent.display()))?;
         }
-        let contents = render(file.contents, project);
+        let mut contents = render(file.contents, project);
+        if file.path == "Makefile" && project.database == Database::Postgres {
+            contents = contents.replacen(".PHONY: setup", ".PHONY: db-up db-down setup", 1);
+            contents.push_str(POSTGRES_MAKE_TARGETS);
+        }
         fs::write(&path, contents)
             .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
     }
@@ -171,7 +277,9 @@ fn write_project(project: &NewProject, root: &Path) -> Result<(), String> {
 
 fn render(template: &str, project: &NewProject) -> String {
     let _api_requested = project.api;
-    let rendered = template
+    let crate_name = project.name.replace('-', "_");
+    let rendered = render_database(template, project.database, &crate_name);
+    let rendered = rendered
         .replace("{{project-name}}", &project.name)
         .replace("{{crate-name}}", &project.name.replace('-', "_"))
         .replace("{{arc-version}}", ARC_VERSION)
@@ -180,8 +288,8 @@ fn render(template: &str, project: &NewProject) -> String {
             if project.ui { "mod ui;\n" } else { "" },
         )
         .replace(
-            "        // {{ui-host-registration}}",
-            if project.ui { "        // arc:ui-host-registration\n        .register_ui_host(ui::host())\n        .register_ui(ui::contribution())" } else { "" },
+            "        // {{ui-host-registration}}\n",
+            if project.ui { "        // arc:ui-host-registration\n        .register_ui_host(ui::host())\n        .register_ui(ui::contribution())\n" } else { "" },
         )
         .replace(
             "{{ui-routes}}",
@@ -201,8 +309,46 @@ fn render(template: &str, project: &NewProject) -> String {
             .replace(
                 &format!("arc-web = \"{ARC_VERSION}\""),
                 &format!("arc-web = {{ path = \"{root}/crates/arc-web\" }}"),
+            )
+            .replace(
+                &format!("arc-web = {{ version = \"{ARC_VERSION}\", features"),
+                &format!("arc-web = {{ path = \"{root}/crates/arc-web\", features"),
             ),
         Err(_) => rendered,
+    }
+}
+
+/// Backend-specific text of the generated application.
+fn render_database(template: &str, database: Database, crate_name: &str) -> String {
+    let rendered = template.replace("{{database-variant}}", database.variant());
+    match database {
+        Database::Sqlite => rendered
+            .replace(
+                "    // {{migrate-connection}}",
+                "    if let Some(parent) = database.sqlite_path().as_deref().and_then(Path::parent) {\n        fs::create_dir_all(parent)?;\n    }\n    let mut connection = SqliteConnection::establish(&database.url)?;",
+            )
+            .replace("{{database-section}}", "")
+            .replace("{{database-setup-steps}}", ""),
+        Database::Postgres => rendered
+            .replace(
+                "    // {{migrate-connection}}",
+                "    let mut connection = PgConnection::establish(&database.url)?;",
+            )
+            .replace(
+                "arc-web = \"{{arc-version}}\"",
+                "arc-web = { version = \"{{arc-version}}\", features = [\"postgres\"] }",
+            )
+            .replace(
+                "diesel = { version = \"2.2\", features = [\"sqlite\", \"r2d2\"] }",
+                "diesel = { version = \"2.2\", features = [\"postgres\", \"r2d2\"] }",
+            )
+            .replace("DATABASE_DRIVER=sqlite", "DATABASE_DRIVER=postgres")
+            .replace(
+                "DATABASE_URL=database/database.sqlite",
+                &format!("DATABASE_URL=postgres://arc:arc@127.0.0.1:5433/{crate_name}"),
+            )
+            .replace("{{database-section}}", POSTGRES_README)
+            .replace("{{database-setup-steps}}", "make db-up\n"),
     }
 }
 
@@ -327,6 +473,7 @@ mod tests {
             destination: destination.clone(),
             ui: false,
             git: false,
+            database: crate::scaffold::Database::Sqlite,
         };
         let root = create_project(&project).unwrap();
         assert!(root.join("src/main.rs").is_file());
@@ -334,6 +481,16 @@ mod tests {
             .join("migrations/00000000000000_arc_base/up.sql")
             .is_file());
         assert!(!root.join("src/ui.rs").exists());
+        // No line is left behind for the UI host, so `cargo fmt --check`
+        // passes on a fresh project.
+        let main = fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(!main.contains("ui-host-registration"));
+        assert!(
+            main.contains(
+                "        .register_aggregate::<AppAggregate>()\n        // arc:resource-registrations\n"
+            ),
+            "{main}"
+        );
         assert!(fs::read_to_string(root.join("Cargo.toml"))
             .unwrap()
             .contains(&format!("arc-web = \"{ARC_VERSION}\"")));
@@ -349,6 +506,7 @@ mod tests {
             destination: destination.clone(),
             ui: true,
             git: false,
+            database: crate::scaffold::Database::Sqlite,
         };
         let root = create_project(&project).unwrap();
         assert!(root.join("src/ui.rs").is_file());
@@ -359,6 +517,10 @@ mod tests {
         assert!(!root.join("resources/views/auth/signin.html").exists());
         assert!(!root.join("src/domain/user/aggregate.rs").exists());
         assert!(!root.join("resources/views/admin/settings.html").exists());
+        let main = fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(main.contains(
+            "        .register_ui(ui::contribution())\n        // arc:resource-registrations\n"
+        ));
         let routes = fs::read_to_string(root.join("src/routes.rs")).unwrap();
         assert!(routes.contains("crate::ui::config"));
         assert!(routes.contains("fn api_config(_cfg: &mut web::ServiceConfig)"));
@@ -398,6 +560,118 @@ mod tests {
         fs::remove_dir_all(destination).unwrap();
     }
 
+    fn read(root: &Path, path: &str) -> String {
+        fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    fn project(name: &str, destination: &Path, database: Database) -> NewProject {
+        NewProject {
+            api: false,
+            name: name.to_string(),
+            destination: destination.to_path_buf(),
+            ui: true,
+            git: false,
+            database,
+        }
+    }
+
+    #[test]
+    fn database_values_and_manifest_marker() {
+        assert_eq!(Database::default(), Database::Sqlite);
+        assert_eq!(Database::parse("sqlite").unwrap(), Database::Sqlite);
+        assert_eq!(Database::parse("postgres").unwrap(), Database::Postgres);
+        for value in ["", "pg", "postgresql", "SQLite", "mysql"] {
+            assert_eq!(Database::parse(value).unwrap_err(), DATABASE_VALUE_ERROR);
+        }
+        assert_eq!(
+            Database::of_manifest("[dependencies]\narc-web = \"0.10.0\"\n"),
+            Database::Sqlite
+        );
+        assert_eq!(
+            Database::of_manifest(
+                "[dependencies]\narc-web = { version = \"0.10.0\", features = [\"postgres\"] }\n"
+            ),
+            Database::Postgres
+        );
+        assert_eq!(
+            Database::of_manifest(
+                "[dependencies]\narc-web = { path = \"/x/crates/arc-web\", features = [\"nats\", \"postgres\"] }\n"
+            ),
+            Database::Postgres
+        );
+        assert_eq!(Database::of_manifest("not toml ["), Database::Sqlite);
+    }
+
+    #[test]
+    fn sqlite_is_the_default_backend_and_pins_main() {
+        let destination = temp_root();
+        let root =
+            create_project(&project("hello-sqlite", &destination, Database::default())).unwrap();
+        let manifest = read(&root, "Cargo.toml");
+        assert!(manifest.contains(&format!("arc-web = \"{ARC_VERSION}\"")));
+        assert!(manifest.contains("features = [\"sqlite\", \"r2d2\"]"));
+        assert_eq!(Database::of_manifest(&manifest), Database::Sqlite);
+        let env = read(&root, ".env.example");
+        assert!(env.contains("DATABASE_DRIVER=sqlite\nDATABASE_URL=database/database.sqlite\n"));
+        let main = read(&root, "src/main.rs");
+        assert!(main.contains("const DATABASE: DatabaseDriver = DatabaseDriver::Sqlite;"));
+        assert!(main.contains(".database(DATABASE)"));
+        assert!(main.contains("SqliteConnection::establish(&database.url)"));
+        assert!(!main.contains("{{"));
+        assert!(root
+            .join("migrations/00000000000000_arc_base/up.sql")
+            .is_file());
+        assert!(!root.join("migrations/00000000000000_users_view").exists());
+        assert!(!root.join("compose.yaml").exists());
+        assert!(!read(&root, "Makefile").contains("db-up"));
+        let readme = read(&root, "README.md");
+        assert!(readme.contains("```sh\nmake setup\nmake dev\n```"));
+        assert!(!readme.contains("{{"));
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn postgres_backend_writes_the_postgres_variant() {
+        let destination = temp_root();
+        let root = create_project(&project("hello-pg", &destination, Database::Postgres)).unwrap();
+        let manifest = read(&root, "Cargo.toml");
+        assert!(manifest.contains(&format!(
+            "arc-web = {{ version = \"{ARC_VERSION}\", features = [\"postgres\"] }}"
+        )));
+        assert!(manifest
+            .contains("diesel = { version = \"2.2\", features = [\"postgres\", \"r2d2\"] }"));
+        assert!(!manifest.contains("sqlite"));
+        assert_eq!(Database::of_manifest(&manifest), Database::Postgres);
+        let env = read(&root, ".env.example");
+        assert!(env.contains(
+            "DATABASE_DRIVER=postgres\nDATABASE_URL=postgres://arc:arc@127.0.0.1:5433/hello_pg\n"
+        ));
+        assert!(!env.contains("sqlite"));
+        let main = read(&root, "src/main.rs");
+        assert!(main.contains("const DATABASE: DatabaseDriver = DatabaseDriver::Postgres;"));
+        assert!(main.contains(".database(DATABASE)"));
+        assert!(main.contains("PgConnection::establish(&database.url)"));
+        assert!(!main.contains("Sqlite") && !main.contains("database.sqlite"));
+        assert!(!main.contains("{{"));
+        assert!(!root.join("migrations/00000000000000_arc_base").exists());
+        let users_view = read(&root, "migrations/00000000000000_users_view/up.sql");
+        assert!(users_view.contains("CREATE TABLE IF NOT EXISTS users_view"));
+        assert!(users_view.contains("data    JSONB"));
+        let compose = read(&root, "compose.yaml");
+        assert!(compose.contains("image: postgres:16-alpine"));
+        assert!(compose.contains("container_name: hello_pg-postgres"));
+        assert!(compose.contains("\"127.0.0.1:5433:5432\""));
+        assert!(compose.contains("POSTGRES_DB: hello_pg"));
+        let makefile = read(&root, "Makefile");
+        assert!(makefile.contains(".PHONY: db-up db-down setup"));
+        assert!(makefile.contains("db-up:\n\tdocker compose up -d --wait postgres"));
+        assert!(makefile.contains("db-down:\n\tdocker compose down"));
+        let readme = read(&root, "README.md");
+        assert!(readme.contains("libpq"));
+        assert!(readme.contains("make db-up\nmake setup"));
+        fs::remove_dir_all(destination).unwrap();
+    }
+
     #[test]
     fn refuses_to_overwrite_existing_destination() {
         let destination = temp_root();
@@ -408,6 +682,7 @@ mod tests {
             destination: destination.clone(),
             ui: false,
             git: false,
+            database: crate::scaffold::Database::Sqlite,
         };
         assert!(create_project(&project)
             .unwrap_err()

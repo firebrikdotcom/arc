@@ -69,6 +69,7 @@ pub fn add_plugin(root: PathBuf, requested: &str) -> Result<(), String> {
     if !main.contains(IMPORT) || !main.contains(REGISTER) {
         return Err("generated application lacks Arc plugin markers".into());
     }
+    let database = crate::scaffold::Database::of_manifest(&manifest);
     for capability in capabilities {
         let crate_name = capability.replace('-', "_");
         let package = format!("arc-{capability}");
@@ -76,18 +77,38 @@ pub fn add_plugin(root: PathBuf, requested: &str) -> Result<(), String> {
             .lines()
             .any(|line| line.starts_with(&format!("{package} =")))
         {
-            let dependency = dependency(&package);
+            let dependency = dependency(&package, database);
             manifest = manifest.replace(
                 "[dependencies]\n",
                 &format!("[dependencies]\n{dependency}\n"),
             );
         }
         let (import, registration, registration_marker) = match *capability {
-            "auth-db" => ("use arc_auth_db::DbIdentityPlugin;", ".register_plugin(DbIdentityPlugin::new(std::env::var(\"DATABASE_URL\").unwrap_or_else(|_| \"database/database.sqlite\".into())))", ".register_plugin(DbIdentityPlugin::new("),
-            "auth-session" => ("use arc_auth_session::SessionAuthPlugin;", ".register_plugin(SessionAuthPlugin)", ".register_plugin(SessionAuthPlugin)"),
-            "auth-admin" => ("use arc_auth_admin::AuthAdminPlugin;", ".register_plugin(AuthAdminPlugin)", ".register_plugin(AuthAdminPlugin)"),
-            "auth-jwt" => ("use arc_auth_jwt::JwtAuthPlugin;", ".register_plugin(JwtAuthPlugin)", ".register_plugin(JwtAuthPlugin)"),
-            "auth-rbac" => ("use arc_auth_rbac::RbacPlugin;", ".register_plugin(RbacPlugin)", ".register_plugin(RbacPlugin)"),
+            "auth-db" => (
+                "use arc_auth_db::DbIdentityPlugin;",
+                ".register_plugin(DbIdentityPlugin::new(arc_web::helpers::config::database_url()))",
+                ".register_plugin(DbIdentityPlugin::new(",
+            ),
+            "auth-session" => (
+                "use arc_auth_session::SessionAuthPlugin;",
+                ".register_plugin(SessionAuthPlugin)",
+                ".register_plugin(SessionAuthPlugin)",
+            ),
+            "auth-admin" => (
+                "use arc_auth_admin::AuthAdminPlugin;",
+                ".register_plugin(AuthAdminPlugin)",
+                ".register_plugin(AuthAdminPlugin)",
+            ),
+            "auth-jwt" => (
+                "use arc_auth_jwt::JwtAuthPlugin;",
+                ".register_plugin(JwtAuthPlugin)",
+                ".register_plugin(JwtAuthPlugin)",
+            ),
+            "auth-rbac" => (
+                "use arc_auth_rbac::RbacPlugin;",
+                ".register_plugin(RbacPlugin)",
+                ".register_plugin(RbacPlugin)",
+            ),
             _ => unreachable!(),
         };
         if !main.contains(import) {
@@ -199,11 +220,19 @@ fn protect_admin_dashboard(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn dependency(package: &str) -> String {
-    if let Ok(root) = std::env::var("ARC_CLI_TEST_LOCAL_ROOT") {
-        format!("{package} = {{ path = \"{root}/crates/{package}\" }}")
+/// The `[dependencies]` line for an Arc capability package. `arc-auth-db` in a
+/// PostgreSQL application enables its `postgres` feature.
+fn dependency(package: &str, database: crate::scaffold::Database) -> String {
+    let features = if package == "arc-auth-db" && database == crate::scaffold::Database::Postgres {
+        ", features = [\"postgres\"]"
     } else {
-        format!("{package} = \"{}\"", env!("CARGO_PKG_VERSION"))
+        ""
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    match std::env::var("ARC_CLI_TEST_LOCAL_ROOT") {
+        Ok(root) => format!("{package} = {{ path = \"{root}/crates/{package}\"{features} }}"),
+        Err(_) if features.is_empty() => format!("{package} = \"{version}\""),
+        Err(_) => format!("{package} = {{ version = \"{version}\"{features} }}"),
     }
 }
 
@@ -222,6 +251,7 @@ mod tests {
             ui: true,
             api: false,
             git: false,
+            database: crate::scaffold::Database::Sqlite,
         })
         .unwrap();
         add_plugin(root.clone(), "auth-db-session").unwrap();
@@ -247,6 +277,54 @@ mod tests {
         );
         assert_eq!(main.matches(".register_plugin(AuthAdminPlugin)").count(), 1);
         assert_eq!(main.matches(".register_plugin(RbacPlugin)").count(), 1);
+        assert!(main.split_whitespace().collect::<String>().contains(
+            ".register_plugin(DbIdentityPlugin::new(arc_web::helpers::config::database_url()"
+        ));
+        assert!(!main.contains("database/database.sqlite"));
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains(&format!("arc-auth-db = \"{}\"", env!("CARGO_PKG_VERSION"))));
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn auth_db_in_a_postgres_application_enables_the_postgres_feature() {
+        use crate::scaffold::Database;
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            dependency("arc-auth-db", Database::Postgres),
+            format!("arc-auth-db = {{ version = \"{version}\", features = [\"postgres\"] }}")
+        );
+        assert_eq!(
+            dependency("arc-auth-db", Database::Sqlite),
+            format!("arc-auth-db = \"{version}\"")
+        );
+        assert_eq!(
+            dependency("arc-auth-session", Database::Postgres),
+            format!("arc-auth-session = \"{version}\"")
+        );
+        let destination =
+            std::env::temp_dir().join(format!("arc-plugin-pg-test-{}", std::process::id()));
+        let root = create_project(&NewProject {
+            name: "pg-auth".into(),
+            destination: destination.clone(),
+            ui: true,
+            api: false,
+            git: false,
+            database: Database::Postgres,
+        })
+        .unwrap();
+        add_plugin(root.clone(), "auth-db-session").unwrap();
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains(&format!(
+            "arc-auth-db = {{ version = \"{version}\", features = [\"postgres\"] }}"
+        )));
+        assert_eq!(Database::of_manifest(&manifest), Database::Postgres);
+        let main = fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(main
+            .split_whitespace()
+            .collect::<String>()
+            .contains("DbIdentityPlugin::new(arc_web::helpers::config::database_url()"));
+        assert!(!main.contains("sqlite"));
         fs::remove_dir_all(destination).unwrap();
     }
 }
