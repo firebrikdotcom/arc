@@ -1,7 +1,6 @@
 # Published Packages
 
-The latest published package version is **0.9.6**. Source version **0.10.0** (prepared,
-not yet published) adds `arc new --database sqlite|postgres`, which makes a generated
+The latest published package version is **0.10.0**. Source version **0.10.0** adds `arc new --database sqlite|postgres`, which makes a generated
 application entirely SQLite or entirely PostgreSQL, PostgreSQL support in `arc-auth-db`
 (`postgres` feature) and a PostgreSQL JWT session store;
 0.9.6 adds the `arc console` write helpers `dispatch` and `dispatch_with`;
@@ -18,10 +17,10 @@ adds the headless `arc-stack` and native `arc-ffi` adapters, and adds native And
 scaffolding with `arc new <name> --android`. Install the latest published CLI from crates.io:
 
 ```bash
-cargo install arc-web-cli --version 0.9.6 --locked --force
+cargo install arc-web-cli --version 0.10.0 --locked --force
 ```
 
-All fourteen matching 0.9.6 packages are published to crates.io. `arc-stack` and
+All fourteen matching 0.10.0 packages are published to crates.io. `arc-stack` and
 `arc-ffi` first joined the lockstep package set in 0.9.0. Generated
 applications resolve the same framework and authentication-plugin versions.
 Version 0.8.11 gives the generated admin layout a collapsible navigation rail
@@ -66,8 +65,8 @@ The CLI writes normal Cargo dependencies:
 
 ```toml
 [dependencies]
-arc-core = "0.9.6"
-arc-web = "0.9.6"
+arc-core = "0.10.0"
+arc-web = "0.10.0"
 ```
 
 You may create the same application manually, but then you must also supply the environment bootstrap, migrations, aggregate, routes, and runtime entry point that the CLI normally generates.
