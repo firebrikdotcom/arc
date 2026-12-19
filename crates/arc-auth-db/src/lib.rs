@@ -150,10 +150,10 @@ impl Dialect for SqliteConnection {
         self.immediate_transaction(f)
     }
     fn install_schema(&mut self) -> QueryResult<()> {
-        // Take the write lock before the DDL reads the schema. In rollback
-        // journal mode a statement that holds a read lock and then needs the
-        // write lock fails at once with `database is locked` (SQLite skips
-        // the busy handler to avoid a deadlock); `BEGIN IMMEDIATE` waits.
+        // One `BEGIN IMMEDIATE` transaction takes the write lock once,
+        // waiting through the busy timeout, and commits the DDL as one unit
+        // instead of one autocommit commit per statement, so overlapping
+        // setups do not exhaust the busy timeout.
         self.immediate_transaction(|c| {
             c.batch_execute(IDENTITY_ROLES_MIGRATION)?;
             c.batch_execute(BROWSER_SESSIONS_MIGRATION)
