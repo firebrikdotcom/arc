@@ -38,55 +38,37 @@ pub const POSTGRES_BROWSER_SESSIONS_MIGRATION: &str =
 /// Serializes concurrent Postgres schema setup (arbitrary, stable key).
 #[cfg(feature = "postgres")]
 const POSTGRES_SETUP_LOCK: i64 = 0x6172_635f_6175_7468; // "arc_auth"
+/// Serializes the Postgres first-administrator bootstrap (arbitrary, stable key).
+#[cfg(feature = "postgres")]
+const POSTGRES_BOOTSTRAP_LOCK: i64 = 0x6172_635f_6164_6d6e; // "arc_admn"
 
-/// Storage backend selected from a database URL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Sqlite,
-    Postgres,
-}
-impl Backend {
-    fn from_url(url: &str) -> Self {
-        let url = url.trim_start();
-        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-        match scheme.map(str::to_ascii_lowercase).as_deref() {
-            Some("postgres" | "postgresql") => Backend::Postgres,
-            _ => Backend::Sqlite,
-        }
-    }
-    fn as_str(self) -> &'static str {
-        match self {
-            Backend::Sqlite => "sqlite",
-            Backend::Postgres => "postgres",
-        }
-    }
+/// Storage backend selected from a database URL by Arc's shared resolver
+/// (`arc_stack::config`, ADR 0005).
+use arc_web::helpers::config::{DatabaseConfig, DatabaseDriver as Backend};
+
+/// Checks that `DATABASE_DRIVER` (when set and non-empty) is known and agrees
+/// with the URL's backend, using the same rule as the rest of Arc. Cargo
+/// features are not checked here, so a PostgreSQL URL without this crate's
+/// `postgres` feature reports this crate's own feature message.
+fn check_driver(driver: Option<&str>, url: &str) -> io::Result<Backend> {
+    DatabaseConfig::classify(driver, url)
 }
 
-/// Checks that `DATABASE_DRIVER` (when set) agrees with the URL's backend.
-fn check_driver(driver: Option<&str>, backend: Backend) -> io::Result<()> {
-    let Some(driver) = driver else {
-        return Ok(());
-    };
-    let named = match driver.trim().to_ascii_lowercase().as_str() {
-        "" | "sqlite" => Backend::Sqlite,
-        "postgres" | "postgresql" | "pg" => Backend::Postgres,
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("arc-auth-db supports DATABASE_DRIVER=sqlite or postgres, not `{other}`"),
-            ))
+/// The URL handed to the database driver: a PostgreSQL scheme is lower-cased,
+/// since routing is case-insensitive but libpq accepts only `postgres://` and
+/// `postgresql://`.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn connection_url(url: &str) -> Cow<'_, str> {
+    let trimmed = url.trim_start();
+    match trimmed.split_once("://") {
+        Some((scheme, rest))
+            if matches!(Backend::from_url(url), Ok(Backend::Postgres))
+                && scheme.chars().any(|c| c.is_ascii_uppercase()) =>
+        {
+            Cow::Owned(format!("{}://{rest}", scheme.to_ascii_lowercase()))
         }
-    };
-    if named != backend {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "DATABASE_DRIVER={driver} does not match the {} database URL given to arc-auth-db",
-                backend.as_str()
-            ),
-        ));
+        _ => Cow::Borrowed(url),
     }
-    Ok(())
 }
 
 /// Connection to whichever backend the URL names.
@@ -97,12 +79,12 @@ enum AnyConnection {
 }
 impl AnyConnection {
     fn establish(url: &str) -> Result<Self, String> {
-        match Backend::from_url(url) {
+        match Backend::from_url(url).map_err(|e| e.to_string())? {
             Backend::Sqlite => SqliteConnection::establish(url)
                 .map(Self::Sqlite)
                 .map_err(|e| e.to_string()),
             #[cfg(feature = "postgres")]
-            Backend::Postgres => diesel::PgConnection::establish(url)
+            Backend::Postgres => diesel::PgConnection::establish(&connection_url(url))
                 .map(Self::Postgres)
                 .map_err(|e| e.to_string()),
             #[cfg(not(feature = "postgres"))]
@@ -116,6 +98,19 @@ impl AnyConnection {
             Self::Sqlite(c) => c.install_schema(),
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => c.install_schema(),
+        }
+    }
+    /// On PostgreSQL, take a session-level advisory lock that serializes the
+    /// first-administrator bootstrap across concurrent setups. It is held
+    /// until this connection is dropped. SQLite needs no lock here.
+    fn lock_bootstrap(&mut self) -> QueryResult<()> {
+        match self {
+            Self::Sqlite(_) => Ok(()),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(c) => sql_query("SELECT pg_advisory_lock($1)")
+                .bind::<diesel::sql_types::BigInt, _>(POSTGRES_BOOTSTRAP_LOCK)
+                .execute(c)
+                .map(|_| ()),
         }
     }
     #[cfg(test)]
@@ -705,8 +700,10 @@ impl ArcPlugin for DbIdentityPlugin {
         builder.register_data(self.store.clone())
     }
     async fn setup(&self, context: &PluginSetupContext<'_>) -> io::Result<()> {
-        let backend = Backend::from_url(context.database_url);
-        check_driver(std::env::var("DATABASE_DRIVER").ok().as_deref(), backend)?;
+        let backend = check_driver(
+            std::env::var("DATABASE_DRIVER").ok().as_deref(),
+            context.database_url,
+        )?;
         let mut c = AnyConnection::establish(context.database_url).map_err(|e| {
             let kind = if cfg!(feature = "postgres") || backend == Backend::Sqlite {
                 io::ErrorKind::Other
@@ -716,16 +713,28 @@ impl ArcPlugin for DbIdentityPlugin {
             io::Error::new(kind, e)
         })?;
         c.install_schema().map_err(io::Error::other)?;
+        // Held across the check and the insert below; released when `c` is
+        // dropped at the end of setup (or on any early return).
+        c.lock_bootstrap().map_err(io::Error::other)?;
         if !self.store.has_users().await.map_err(io::Error::other)? {
             let name = bootstrap_value("ARC_SETUP_ADMIN_NAME", "Administrator name", false)?;
             let email = bootstrap_value("ARC_SETUP_ADMIN_EMAIL", "Administrator email", false)?;
             let password =
                 bootstrap_value("ARC_SETUP_ADMIN_PASSWORD", "Administrator password", true)?;
-            self.store
+            if let Err(error) = self
+                .store
                 .create_user(&name, &email, &password, &["admin".into()])
                 .await
-                .map_err(io::Error::other)?;
+            {
+                // Another setup that does not take the bootstrap lock (for
+                // example SQLite, or an older Arc) may have created the first
+                // administrator meanwhile; then the bootstrap is done.
+                if !self.store.has_users().await.map_err(io::Error::other)? {
+                    return Err(io::Error::other(error));
+                }
+            }
         }
+        drop(c);
         Ok(())
     }
 }
@@ -779,25 +788,56 @@ mod tests {
 
     #[test]
     fn backend_follows_url_scheme_and_driver_must_agree() {
+        let sqlite = "database/database.sqlite";
+        let pg = "postgres://u@h/db";
+        assert_eq!(Backend::from_url(sqlite).unwrap(), Backend::Sqlite);
         assert_eq!(
-            Backend::from_url("database/database.sqlite"),
+            Backend::from_url("file:app.db?mode=rwc").unwrap(),
             Backend::Sqlite
         );
-        assert_eq!(Backend::from_url("file:app.db?mode=rwc"), Backend::Sqlite);
-        assert_eq!(Backend::from_url("postgres://u@h/db"), Backend::Postgres);
-        assert_eq!(Backend::from_url("PostgreSQL://u@h/db"), Backend::Postgres);
-        assert!(check_driver(None, Backend::Postgres).is_ok());
-        assert!(check_driver(Some("sqlite"), Backend::Sqlite).is_ok());
-        assert!(check_driver(Some("postgres"), Backend::Postgres).is_ok());
-        assert!(check_driver(Some("pg"), Backend::Postgres).is_ok());
-        assert!(check_driver(Some("postgres"), Backend::Sqlite).is_err());
-        assert!(check_driver(Some("sqlite"), Backend::Postgres).is_err());
+        assert_eq!(Backend::from_url(pg).unwrap(), Backend::Postgres);
         assert_eq!(
-            check_driver(Some("mysql"), Backend::Sqlite)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
+            Backend::from_url("PostgreSQL://u@h/db").unwrap(),
+            Backend::Postgres
         );
+        assert_eq!(check_driver(None, pg).unwrap(), Backend::Postgres);
+        assert_eq!(check_driver(Some(""), pg).unwrap(), Backend::Postgres);
+        assert_eq!(
+            check_driver(Some("sqlite"), sqlite).unwrap(),
+            Backend::Sqlite
+        );
+        assert_eq!(
+            check_driver(Some("postgres"), pg).unwrap(),
+            Backend::Postgres
+        );
+        assert_eq!(check_driver(Some("pg"), pg).unwrap(), Backend::Postgres);
+        let error = check_driver(Some("postgres"), sqlite).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "DATABASE_DRIVER=postgres does not match DATABASE_URL, which names a sqlite database; set both to the same backend"
+        );
+        assert!(check_driver(Some("sqlite"), pg).is_err());
+        for (driver, url) in [(Some("mysql"), sqlite), (None, "mysql://u@h/db")] {
+            assert_eq!(
+                check_driver(driver, url).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_scheme_is_lower_cased_for_the_driver() {
+        assert_eq!(connection_url("PostgreSQL://u@h/db"), "postgresql://u@h/db");
+        assert_eq!(connection_url("POSTGRES://u@h/db"), "postgres://u@h/db");
+        assert!(matches!(
+            connection_url("postgres://u@h/db"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            connection_url("Data/App.sqlite"),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

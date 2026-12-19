@@ -75,6 +75,7 @@ impl ArcApp {
             plugins: Vec::new(),
             ui_host: None,
             ui_contributions: Vec::new(),
+            database: None,
         }
     }
 }
@@ -129,6 +130,7 @@ pub struct ArcAppBuilder {
     plugins: Vec<Arc<dyn ArcPlugin>>,
     ui_host: Option<UiHost>,
     ui_contributions: Vec<UiContribution>,
+    database: Option<helpers::config::DatabaseDriver>,
 }
 
 /// Setup-time inputs shared by installed capability packages.
@@ -157,6 +159,30 @@ pub trait ArcPlugin: Send + Sync + 'static {
 }
 
 impl ArcAppBuilder {
+    /// Pin the database backend the application was created with
+    /// (`arc new --database sqlite|postgres` writes this call). [`Self::serve`]
+    /// and [`Self::setup_plugins`] then refuse a `DATABASE_URL` /
+    /// `DATABASE_DRIVER` that names another backend, before opening anything.
+    pub fn database(mut self, driver: helpers::config::DatabaseDriver) -> Self {
+        self.database = Some(driver);
+        self
+    }
+
+    /// Resolve `DATABASE_URL` / `DATABASE_DRIVER` (with `url` replacing
+    /// `DATABASE_URL` when given) and check the pinned backend, if any.
+    fn resolve_database(
+        &self,
+        url: Option<&str>,
+    ) -> std::io::Result<helpers::config::DatabaseConfig> {
+        let driver = env::var("DATABASE_DRIVER").ok();
+        let env_url = env::var("DATABASE_URL").ok();
+        helpers::config::DatabaseConfig::resolve_pinned(
+            driver.as_deref(),
+            url.or(env_url.as_deref()),
+            self.database,
+        )
+    }
+
     /// Register the application's sole browser UI host.
     pub fn register_ui_host(mut self, host: UiHost) -> Self {
         if self.ui_host.is_some() {
@@ -203,7 +229,7 @@ impl ArcAppBuilder {
     /// and the variable; use [`Self::register_aggregate`] for a NATS deployment.
     ///
     /// The stack and `DATABASE_URL`/`DATABASE_DRIVER` must name the same
-    /// database: the server's health check and its SQLite session store still
+    /// database: the server's health check and its JWT session store still
     /// read those variables, not the database the stack was built on.
     pub fn register_aggregate_with_stack<A: Aggregate + 'static>(
         mut self,
@@ -293,7 +319,12 @@ impl ArcAppBuilder {
     }
 
     /// Run setup hooks for every registered capability package in order.
+    ///
+    /// The database named by `context.database_url` and `DATABASE_DRIVER` is
+    /// validated first (including the backend pinned with [`Self::database`]);
+    /// a disagreement fails before any plugin opens a connection.
     pub async fn setup_plugins(&self, context: &PluginSetupContext<'_>) -> std::io::Result<()> {
+        self.resolve_database(Some(context.database_url))?;
         for plugin in &self.plugins {
             plugin.setup(context).await.map_err(|error| {
                 std::io::Error::new(
@@ -323,7 +354,12 @@ impl ArcAppBuilder {
 
     /// Boot the HTTP server with every registered aggregate and the
     /// application's routes.
+    ///
+    /// The database configuration is resolved first; a `DATABASE_DRIVER` that
+    /// disagrees with `DATABASE_URL`, or a backend other than the one pinned
+    /// with [`Self::database`], fails before any connection or listener.
     pub async fn serve(self, app_url: String, app_port: u16) -> std::io::Result<()> {
+        let database = self.resolve_database(None)?;
         if self.aggregates.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -338,6 +374,7 @@ impl ArcAppBuilder {
         }
         let ui_registry = self.build_ui_registry().map_err(std::io::Error::other)?;
         commands::serve::run(
+            database,
             app_url,
             app_port,
             self.aggregates,
@@ -349,12 +386,21 @@ impl ArcAppBuilder {
     }
 }
 
-/// Verifies database availability for the configured driver. For file-backed
-/// drivers (SQLite) this checks the `DATABASE_URL` file exists and exits with
-/// code 1 if missing. Connection-string drivers (Postgres) skip the check.
+/// Verifies database availability for the configured driver. The
+/// configuration is resolved first and an invalid one exits with code 1. For
+/// file-backed drivers (SQLite) this checks the `DATABASE_URL` file exists and
+/// exits with code 1 if missing. Connection-string drivers (Postgres) skip the
+/// filesystem check.
 pub fn check_database_health() {
     info!("Checking database health");
-    let driver = helpers::config::DatabaseDriver::from_env();
+    let config = match helpers::config::DatabaseConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            error!("{error}");
+            std::process::exit(1);
+        }
+    };
+    let driver = config.driver;
 
     if !driver.is_file_backed() {
         debug!(
@@ -364,13 +410,16 @@ pub fn check_database_health() {
         return;
     }
 
-    let database: String = helpers::config::database_url();
-    if !fs::exists(PathBuf::from(&database)).unwrap() {
-        error!("Database file not found at: {}", database);
+    // In-memory SQLite has no file to check.
+    let Some(database) = config.sqlite_path() else {
+        return;
+    };
+    if !fs::exists(&database).unwrap() {
+        error!("Database file not found at: {}", database.display());
         error!("Please run `cargo run migrate` to create the database");
         std::process::exit(1);
     }
-    debug!("Database file found at: {}", database);
+    debug!("Database file found at: {}", database.display());
 }
 
 /// Copies `.env.example` to `.env` when no `.env` file is present.
@@ -400,4 +449,110 @@ pub fn validate_environment() {
         std::process::exit(1);
     }
     debug!("All required environment variables present");
+}
+
+#[cfg(test)]
+mod database_pin_tests {
+    use super::*;
+    use helpers::config::DatabaseDriver;
+    use serial_test::serial;
+
+    struct EnvGuard;
+    impl EnvGuard {
+        fn set(driver: Option<&str>, url: Option<&str>) -> Self {
+            for (key, value) in [("DATABASE_DRIVER", driver), ("DATABASE_URL", url)] {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
+            EnvGuard
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            env::remove_var("DATABASE_DRIVER");
+            env::remove_var("DATABASE_URL");
+        }
+    }
+
+    fn context(url: &str) -> PluginSetupContext<'_> {
+        PluginSetupContext {
+            database_url: url,
+            project_root: Path::new("."),
+        }
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn setup_plugins_refuses_a_url_of_another_backend() {
+        let _env = EnvGuard::set(None, None);
+        let error = ArcApp::builder()
+            .database(DatabaseDriver::Postgres)
+            .setup_plugins(&context("database/database.sqlite"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "this application was created with --database postgres, but DATABASE_URL names a sqlite database"
+        );
+        let error = ArcApp::builder()
+            .database(DatabaseDriver::Sqlite)
+            .setup_plugins(&context("postgres://arc@127.0.0.1:1/arc"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this application was created with --database sqlite, but DATABASE_URL names a postgres database"
+        );
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn setup_plugins_refuses_a_disagreeing_driver_without_a_pin() {
+        let _env = EnvGuard::set(Some("postgres"), None);
+        let error = ArcApp::builder()
+            .setup_plugins(&context("app.sqlite"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error
+            .to_string()
+            .starts_with("DATABASE_DRIVER=postgres does not match"));
+        drop(_env);
+        let _env = EnvGuard::set(None, None);
+        ArcApp::builder()
+            .database(DatabaseDriver::Sqlite)
+            .setup_plugins(&context("app.sqlite"))
+            .await
+            .unwrap();
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn serve_refuses_a_pinned_mismatch_before_listening() {
+        let _env = EnvGuard::set(Some("sqlite"), Some("app-never-created.sqlite"));
+        let error = ArcApp::builder()
+            .database(DatabaseDriver::Postgres)
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this application was created with --database postgres, but DATABASE_URL names a sqlite database"
+        );
+        assert!(!Path::new("app-never-created.sqlite").exists());
+
+        let _env = EnvGuard::set(None, None);
+        let error = ArcApp::builder()
+            .database(DatabaseDriver::Postgres)
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this application was created with --database postgres, but DATABASE_URL is not set"
+        );
+    }
 }

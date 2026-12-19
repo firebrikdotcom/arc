@@ -2,11 +2,46 @@
 
 ## Overview
 
-Arc supports **Postgres** as an alternative storage backend for both events and read models. This is controlled via the `DATABASE_DRIVER` environment variable.
+Arc supports **Postgres** as an alternative storage backend. A generated
+application is entirely SQLite or entirely PostgreSQL, chosen once with
+`arc new --database` ([ADR 0005](architecture-decisions/0005-single-database-backend-per-app.md)).
+The backend follows `DATABASE_URL`; `DATABASE_DRIVER` is an optional assertion
+that must agree with it.
 
-## Configuration
+## Generated applications
 
-To enable Postgres support:
+```bash
+arc new my-app --ui --database postgres
+cd my-app
+make db-up      # development postgres:16-alpine from compose.yaml, port 5433
+make setup
+make dev
+```
+
+The application pins the backend (`const DATABASE` in `src/main.rs`, arc-web's
+`postgres` feature in `Cargo.toml`) and keeps everything in the one database:
+
+| Data | Table | Created by |
+|---|---|---|
+| Event log, publications, snapshots | `events`, `event_publications`, `snapshots` | arc-web at startup |
+| User read model | `users_view` | arc-web at startup and the generated migration |
+| Resource read models | `<name>_view` (`data JSONB`) | `arc generate resource` migration |
+| JWT session registry | `jwt_sessions` | arc-web at startup (`PostgresSessionStore`) |
+| Identities and roles (with `arc plugin add auth-db`) | `users`, `roles`, `user_roles`, `browser_sessions` | `DbIdentityPlugin` setup |
+
+No SQLite file is opened. Building needs the libpq client library, because the
+generated `migrate` command and `arc-auth-db` use Diesel's `postgres` driver.
+`arc plugin add auth-db` (and the `auth-db-session` / `auth-db-jwt` bundles)
+enables `arc-auth-db`'s `postgres` feature automatically in a PostgreSQL
+application.
+
+The application refuses a `DATABASE_URL` or `DATABASE_DRIVER` that names
+SQLite, before connecting. With `EVENT_INTEGRITY_KEY` set, PostgreSQL events
+are signed exactly like SQLite events.
+
+## Configuration of the framework repository
+
+To enable Postgres support in the repository app:
 
 1. **Build with the `postgres` feature**:
    ```bash
@@ -27,7 +62,11 @@ The `initialize_schema()` method is called during application startup (in `build
 
 - `events`: The append-only event log.
 - `snapshots`: The aggregate snapshots table.
+- `event_publications`: Durable publication queue entries.
 - `users_view`: The default projection table for users.
+
+`ArcAppBuilder::serve` also creates `jwt_sessions` (the JWT session-revocation
+registry) through `PostgresSessionStore::initialize_schema()`.
 
 This "self-healing" schema boundary ensures that the database is always ready for use without requiring manual migration steps during initial setup or testing.
 
@@ -89,8 +128,9 @@ ARC_POSTGRES_TEST_DATABASE_URL=postgres://arc:password@127.0.0.1:5433/arc_dev ca
 DATABASE_DRIVER=postgres DATABASE_URL=postgres://arc:password@127.0.0.1:5433/arc_dev cargo run -p arc --features postgres -- migrate
 ```
 
-For app startup checks, build with the `postgres` feature and set
-`DATABASE_DRIVER=postgres`. The app calls both event-store and read-model
+For app startup checks, build with the `postgres` feature and set a
+`postgres://` `DATABASE_URL` (`DATABASE_DRIVER=postgres` is optional and must
+agree). The app calls both event-store and read-model
 `initialize_schema()` during `build_stores`. Durable event consumption and
 routing in distributed mode run in Benthos (Redpanda Connect), not a Rust
 process — see
@@ -107,4 +147,5 @@ has the expected schema.
 - **Idempotent Upserts**: Read-model upserts use `ON CONFLICT (id) DO UPDATE ... WHERE version < EXCLUDED.version` to ensure that replay and out-of-order delivery converge to the correct state.
 - **Audit Metadata**: Audit fields (who, when, from where, why) are persisted inline on each event row.
 - **Integrity Metadata**: When `EVENT_INTEGRITY_KEY` is configured, signatures and key ids are persisted inline on each event row and verified on load/stream.
+- **Upgrading to 0.9.7 with `EVENT_INTEGRITY_KEY` set**: before 0.9.7 the stores built by `arc-stack` (and so every Arc application) ignored `EVENT_INTEGRITY_KEY` on PostgreSQL and wrote unsigned events. From 0.9.7 the key is honoured, so a PostgreSQL deployment that already sets the key over that unsigned history fails appends with `IntegrityError::BrokenAt`. Before upgrading, either unset `EVENT_INTEGRITY_KEY` (keep writing unsigned events) or begin signing on a fresh event log; unsigned history is never resealed.
 - **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first statement of every event-store write transaction (appends, publication acknowledgements, snapshot saves), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.

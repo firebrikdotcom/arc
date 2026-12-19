@@ -5,9 +5,9 @@
 //! aggregate. Applications supply `A` and their projectors; the runtime server
 //! (`commands::serve`) and CLI utilities drive the same wiring.
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 use crate::config;
-use crate::config::DatabaseDriver;
+use crate::config::{DatabaseConfig, DatabaseDriver};
 use crate::ProjectorReg;
 use arc_core::aggregate::Aggregate;
 use arc_core::command_bus::{CommandBus, SnapshotPolicy};
@@ -120,7 +120,17 @@ async fn build_sqlite_stores(_database_url: &str) -> Result<EsStores, Box<dyn st
 async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn std::error::Error>> {
     use arc_es_postgres::{PostgresEventStore, PostgresReadModelStore};
 
-    let event_store = PostgresEventStore::new(database_url).await?;
+    let event_store = match config::event_integrity_key() {
+        Some(key) => {
+            PostgresEventStore::new_with_integrity_key(
+                database_url,
+                key,
+                config::event_integrity_key_id(),
+            )
+            .await?
+        }
+        None => PostgresEventStore::new(database_url).await?,
+    };
     event_store.initialize_schema().await?;
 
     let read_model_store_impl = PostgresReadModelStore::new(database_url).await?;
@@ -144,24 +154,26 @@ async fn build_postgres_stores(
 /// Build the in-process stack for the configured driver, registering the
 /// supplied projectors against the in-process bus so writes drive their views
 /// synchronously. Used by CLI utilities (`migrate --seed`, `seed`) and tests.
+///
+/// The backend is resolved from `database_url` and the optional
+/// `DATABASE_DRIVER` assertion by [`DatabaseConfig::resolve`], so a driver that
+/// disagrees with the URL is an error.
 pub async fn build<A: Aggregate>(
     database_url: &str,
     projectors: Vec<ProjectorReg>,
     snapshot_policy: Option<SnapshotPolicy>,
 ) -> Result<EsStack<A>, Box<dyn std::error::Error>> {
-    build_with_driver(
-        DatabaseDriver::from_env(),
-        database_url,
-        projectors,
-        snapshot_policy,
-    )
-    .await
+    let config = DatabaseConfig::resolve(
+        std::env::var("DATABASE_DRIVER").ok().as_deref(),
+        Some(database_url),
+    )?;
+    build_with_driver(config.driver, &config.url, projectors, snapshot_policy).await
 }
 
 /// Build an in-process stack using an explicitly selected database driver.
 /// The caller is responsible for rebuilding projections when required.
 ///
-/// Only the driver is explicit. The SQLite event store still reads
+/// Only the driver is explicit. The SQLite and Postgres event stores still read
 /// `EVENT_INTEGRITY_KEY` and `EVENT_INTEGRITY_KEY_ID` from the process
 /// environment; when they are unset, events are stored unsigned.
 pub async fn build_with_driver<A: Aggregate>(
@@ -252,5 +264,75 @@ mod postgres_tests {
             .load_snapshot_for("arc_stack_schema_probe", "absent")
             .await
             .unwrap();
+    }
+
+    /// `EVENT_INTEGRITY_KEY` signs events on the Postgres path exactly like
+    /// SQLite. Runs in its own schema so a signed chain never meets unsigned
+    /// history from other tests.
+    #[tokio::test]
+    async fn postgres_signs_events_when_an_integrity_key_is_configured() {
+        use arc_core::event::{Event, NewEvent};
+        use arc_core::event_store::VersionCheck;
+        use sqlx_core::row::Row;
+        use sqlx_postgres::PgPoolOptions;
+
+        let Ok(base) = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL") else {
+            return;
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&base)
+            .await
+            .unwrap();
+        let schema = format!("arc_stack_signing_{}", uuid::Uuid::new_v4().simple());
+        sqlx_core::raw_sql::raw_sql(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{separator}options=-csearch_path%3D{schema}");
+
+        std::env::set_var(
+            "EVENT_INTEGRITY_KEY",
+            "arc-stack-postgres-signing-test-key-0123456789",
+        );
+        std::env::set_var("EVENT_INTEGRITY_KEY_ID", "stack-test");
+        let stores = build_stores(DatabaseDriver::Postgres, &url).await;
+        std::env::remove_var("EVENT_INTEGRITY_KEY");
+        std::env::remove_var("EVENT_INTEGRITY_KEY_ID");
+        let stores = stores.unwrap();
+
+        let event = Event::new(NewEvent {
+            aggregate_type: "Signed",
+            aggregate_id: "s1",
+            sequence: 1,
+            event_type: "SignedCreated",
+            payload: serde_json::json!({ "n": 1 }),
+        })
+        .with_audit(arc_core::audit::AuditMetadata::system());
+        stores
+            .command_event_store
+            .append("s1", VersionCheck::New, vec![event])
+            .await
+            .unwrap();
+
+        let rows = sqlx_core::query::query(&format!(
+            "SELECT integrity_signature, integrity_key_id FROM {schema}.events"
+        ))
+        .fetch_all(&admin)
+        .await
+        .unwrap();
+        sqlx_core::raw_sql::raw_sql(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let signature: Option<String> = rows[0].get("integrity_signature");
+        let key_id: Option<String> = rows[0].get("integrity_key_id");
+        assert!(
+            signature.is_some_and(|s| !s.is_empty()),
+            "event was not signed"
+        );
+        assert_eq!(key_id.as_deref(), Some("stack-test"));
     }
 }

@@ -59,8 +59,8 @@ irust imports the generated `irust_prelude` crate into every session:
 - **The application's `.env`**, loaded at the start of every evaluation (the
   generated startup file calls `load_env()`). Variables already set in your
   shell win, as in the application's own `main`. The working directory is the
-  application root, so the default `DATABASE_URL=database/database.sqlite`
-  resolves to the application's database.
+  application root, so a relative SQLite `DATABASE_URL` such as
+  `database/database.sqlite` resolves to the application's database.
 - **The application's modules**: every top-level `mod name;` in `src/main.rs`
   is compiled in place from `src/`, so `domain::...`, `routes::...` and the
   rest can be named. A module that only compiles inside the application binary
@@ -72,9 +72,10 @@ irust imports the generated `irust_prelude` crate into every session:
 | --- | --- |
 | `load_env()` | Loads `.env` (already called for you). |
 | `env(key)` | An environment variable after loading `.env`. |
-| `database_url()` | `DATABASE_URL`, defaulting to `database/database.sqlite`. |
+| `database_config()` | `DATABASE_URL` and `DATABASE_DRIVER` resolved and checked like the application does (see below). |
+| `database_url()` | The resolved database URL (`database_config().url`). |
 | `block_on(future)` | Runs an async Arc API to completion on a shared Tokio runtime. |
-| `stores()` | The event store and read-model store, opened from `DATABASE_DRIVER` and `DATABASE_URL` like the server does. |
+| `stores()` | The event store and read-model store, opened from the resolved backend like the server does. |
 | `read_models()` | The read-model store (`Arc<dyn ReadModelStore>`). |
 | `rows(table)` | Every row of a read-model table, for example `rows("products_view")`. |
 | `event_store()` | The event store (`Box<dyn EventStore>`). |
@@ -114,7 +115,7 @@ Out: Ok(Some(Object {...}))
 ## Writing through commands
 
 `dispatch::<A>(command)` changes application state the way the server does:
-it opens the application's stores from `DATABASE_DRIVER`/`DATABASE_URL`,
+it opens the application's stores from the resolved backend,
 builds a `CommandBus<A>` on an in-process event bus with the projectors that
 `src/main.rs` registers for `A` (`.register_aggregate::<A>()` followed by
 `.register_projector(..)` or `.register_projectors(..)`), and dispatches the
@@ -236,9 +237,13 @@ configuration and history are used unchanged.
   database the application uses. Writes through them are real writes; Arc
   store constructors may also create missing Arc tables, as the server does on
   start.
-- On Postgres, a generated application's `migrate` command does not create
-  resource read-model tables. Create the table before dispatching, or the
-  projection fails.
+- The console uses the application's backend: arc-web's `postgres` feature
+  in `Cargo.toml` marks a PostgreSQL application (as `arc new --database
+  postgres` writes it), anything else is SQLite. `database_config()`,
+  `stores()`, `identities()` and `dispatch` apply the same resolver and
+  backend pin as the application and panic with its message on a
+  `DATABASE_URL`/`DATABASE_DRIVER` that names the other backend, before
+  connecting.
 - `arc console` is tested on Linux only. On Windows it does not link the
   application's top-level files into the prelude, so modules that read them at
   compile time (for example with `include_str!`) may be skipped.

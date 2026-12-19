@@ -1,5 +1,15 @@
 //! Database selection and event integrity configuration.
-use std::env;
+//!
+//! [`DatabaseConfig`] is the single place that decides which backend an Arc
+//! process uses (ADR 0005). The URL says where the data is, `DATABASE_DRIVER`
+//! is an optional assertion, a generated application's pinned backend must
+//! agree with both, and every disagreement is an error before any connection
+//! is opened.
+use std::{env, io};
+
+/// SQLite database used when `DATABASE_URL` is unset and nothing asks for
+/// PostgreSQL.
+pub const DEFAULT_SQLITE_DATABASE_URL: &str = "database/database.sqlite";
 
 /// Storage backend selected at startup behind the `EventStore` /
 /// `ReadModelStore` traits. Parsing is always available; constructing the
@@ -12,16 +22,37 @@ pub enum DatabaseDriver {
 
 impl DatabaseDriver {
     /// Read `DATABASE_DRIVER` from the environment, defaulting to SQLite.
+    ///
+    /// Lenient and URL-blind; kept for source compatibility. Startup paths use
+    /// [`DatabaseConfig::from_env`], which also checks `DATABASE_URL`.
     pub fn from_env() -> Self {
         Self::parse(&env::var("DATABASE_DRIVER").unwrap_or_else(|_| "sqlite".to_string()))
     }
 
     /// Parse a driver name. Anything other than a recognized Postgres alias
     /// falls back to SQLite, matching the historical default.
+    ///
+    /// Kept for source compatibility; startup paths use [`Self::try_parse`].
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "postgres" | "postgresql" | "pg" => DatabaseDriver::Postgres,
             _ => DatabaseDriver::Sqlite,
+        }
+    }
+
+    /// Strictly parse a driver name: `sqlite`, `postgres`, `postgresql` or
+    /// `pg`, case-insensitive. Anything else is an `Unsupported` error.
+    pub fn try_parse(value: &str) -> io::Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sqlite" => Ok(DatabaseDriver::Sqlite),
+            "postgres" | "postgresql" | "pg" => Ok(DatabaseDriver::Postgres),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "unsupported DATABASE_DRIVER `{}`; expected sqlite or postgres",
+                    value.trim()
+                ),
+            )),
         }
     }
 
@@ -36,6 +67,218 @@ impl DatabaseDriver {
     /// check can stat. Postgres uses a connection string, not a file.
     pub fn is_file_backed(self) -> bool {
         matches!(self, DatabaseDriver::Sqlite)
+    }
+
+    /// The backend a database URL names: `postgres://` or `postgresql://`
+    /// (case-insensitive) is PostgreSQL, a `file:` URL or anything without a
+    /// `scheme://` prefix (a path, `:memory:`) is SQLite, and any other
+    /// `scheme://` is an `Unsupported` error.
+    pub fn from_url(url: &str) -> io::Result<Self> {
+        let trimmed = url.trim_start();
+        let Some((scheme, _)) = trimmed.split_once("://") else {
+            return Ok(DatabaseDriver::Sqlite);
+        };
+        let is_scheme = scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !is_scheme {
+            return Ok(DatabaseDriver::Sqlite);
+        }
+        match scheme.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" => Ok(DatabaseDriver::Postgres),
+            "file" => Ok(DatabaseDriver::Sqlite),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "unsupported DATABASE_URL scheme `{scheme}`; expected a SQLite path or a postgres:// URL"
+                ),
+            )),
+        }
+    }
+}
+
+/// The resolved database backend and URL of one Arc process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseConfig {
+    pub driver: DatabaseDriver,
+    pub url: String,
+    /// `DATABASE_URL` was unset and `url` is the SQLite default.
+    url_defaulted: bool,
+}
+
+impl DatabaseConfig {
+    /// Resolve the backend from a `DATABASE_DRIVER` value and a `DATABASE_URL`
+    /// value (either may be unset; empty counts as unset).
+    ///
+    /// 1. The URL scheme decides the backend.
+    /// 2. A driver, when given, must be known and name the same backend.
+    /// 3. With no URL, SQLite's `database/database.sqlite` is used unless the
+    ///    driver names PostgreSQL, which is an error.
+    /// 4. A PostgreSQL result in a binary built without the `postgres` cargo
+    ///    feature is an error.
+    ///
+    /// The pinned backend of a generated application is checked by
+    /// [`Self::resolve_pinned`] (or separately by [`Self::require`]).
+    pub fn resolve(driver: Option<&str>, url: Option<&str>) -> io::Result<Self> {
+        Self::resolve_backend(driver, url)?.check_feature()
+    }
+
+    /// [`Self::resolve`] for an application pinned to `pinned` (its generated
+    /// `DATABASE` constant), applying ADR 0005's rules in order: the URL, the
+    /// driver, the missing-URL default, the pin, then the cargo feature. A
+    /// SQLite application given a PostgreSQL URL therefore reports the pin, not
+    /// the missing feature.
+    pub fn resolve_pinned(
+        driver: Option<&str>,
+        url: Option<&str>,
+        pinned: Option<DatabaseDriver>,
+    ) -> io::Result<Self> {
+        let config = Self::resolve_backend(driver, url)?;
+        let config = match pinned {
+            Some(pinned) => config.require(pinned)?,
+            None => config,
+        };
+        config.check_feature()
+    }
+
+    /// [`Self::resolve_pinned`] from the process environment.
+    pub fn from_env_pinned(pinned: Option<DatabaseDriver>) -> io::Result<Self> {
+        Self::resolve_pinned(
+            env::var("DATABASE_DRIVER").ok().as_deref(),
+            env::var("DATABASE_URL").ok().as_deref(),
+            pinned,
+        )
+    }
+
+    /// Rules 1 to 3: the backend and URL, without the cargo feature check.
+    fn resolve_backend(driver: Option<&str>, url: Option<&str>) -> io::Result<Self> {
+        let driver = driver.filter(|value| !value.trim().is_empty());
+        let url = url.filter(|value| !value.trim().is_empty());
+        let config = match url {
+            Some(url) => Self {
+                driver: Self::classify(driver, url)?,
+                url: url.to_string(),
+                url_defaulted: false,
+            },
+            None => {
+                let named = driver.map(DatabaseDriver::try_parse).transpose()?;
+                if named == Some(DatabaseDriver::Postgres) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "DATABASE_DRIVER={} requires DATABASE_URL",
+                            driver.unwrap_or_default().trim()
+                        ),
+                    ));
+                }
+                Self {
+                    driver: DatabaseDriver::Sqlite,
+                    url: DEFAULT_SQLITE_DATABASE_URL.to_string(),
+                    url_defaulted: true,
+                }
+            }
+        };
+        Ok(config)
+    }
+
+    /// Rule 5: a PostgreSQL result needs the `postgres` cargo feature.
+    fn check_feature(self) -> io::Result<Self> {
+        if self.driver == DatabaseDriver::Postgres && !cfg!(feature = "postgres") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DATABASE_URL is a PostgreSQL URL, but this binary was built without the \
+                 `postgres` cargo feature; create the app with `arc new <name> --database postgres` \
+                 or enable arc-web's `postgres` feature",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// The backend `url` names, checked against an optional `DATABASE_DRIVER`
+    /// value (rules 1 and 2 of [`Self::resolve`]). It does not check cargo
+    /// features, so a capability package with its own backend feature (such
+    /// as `arc-auth-db`) can report its own message.
+    pub fn classify(driver: Option<&str>, url: &str) -> io::Result<DatabaseDriver> {
+        let driver = driver.filter(|value| !value.trim().is_empty());
+        let named = driver.map(DatabaseDriver::try_parse).transpose()?;
+        let backend = DatabaseDriver::from_url(url)?;
+        if let (Some(raw), Some(named)) = (driver, named) {
+            if named != backend {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "DATABASE_DRIVER={} does not match DATABASE_URL, which names a {} database; \
+                         set both to the same backend",
+                        raw.trim(),
+                        backend.as_str()
+                    ),
+                ));
+            }
+        }
+        Ok(backend)
+    }
+
+    /// Resolve from `DATABASE_DRIVER` and `DATABASE_URL` in the process
+    /// environment.
+    pub fn from_env() -> io::Result<Self> {
+        Self::resolve(
+            env::var("DATABASE_DRIVER").ok().as_deref(),
+            env::var("DATABASE_URL").ok().as_deref(),
+        )
+    }
+
+    /// Require the backend a generated application was created with (its
+    /// `DATABASE` constant).
+    pub fn require(self, pinned: DatabaseDriver) -> io::Result<Self> {
+        if self.driver == pinned {
+            return Ok(self);
+        }
+        let found = if self.url_defaulted {
+            "DATABASE_URL is not set".to_string()
+        } else {
+            format!("DATABASE_URL names a {} database", self.driver.as_str())
+        };
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "this application was created with --database {}, but {found}",
+                pinned.as_str()
+            ),
+        ))
+    }
+
+    /// Whether `DATABASE_URL` was unset and [`Self::url`] is the SQLite default.
+    pub fn url_defaulted(&self) -> bool {
+        self.url_defaulted
+    }
+
+    /// The filesystem path of a SQLite database: the URL without a `file:`
+    /// prefix (and `//` authority marker) or `?query`. `None` for PostgreSQL
+    /// and for in-memory SQLite databases, which have no file.
+    pub fn sqlite_path(&self) -> Option<std::path::PathBuf> {
+        if self.driver != DatabaseDriver::Sqlite {
+            return None;
+        }
+        let url = self.url.trim();
+        let (path, query) = match url.get(..5) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("file:") => {
+                let rest = &url[5..];
+                let rest = rest.strip_prefix("//").unwrap_or(rest);
+                match rest.split_once('?') {
+                    Some((path, query)) => (path, query),
+                    None => (rest, ""),
+                }
+            }
+            _ => (url, ""),
+        };
+        let in_memory = path.is_empty()
+            || path == ":memory:"
+            || query.split('&').any(|pair| pair == "mode=memory");
+        (!in_memory).then(|| std::path::PathBuf::from(path))
     }
 }
 
@@ -52,4 +295,301 @@ pub fn event_integrity_key() -> Option<Vec<u8>> {
 /// distinguish which key signed a row.
 pub fn event_integrity_key_id() -> String {
     env::var("EVENT_INTEGRITY_KEY_ID").unwrap_or_else(|_| "default".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use DatabaseDriver::{Postgres, Sqlite};
+
+    const PG: &str = "postgres://arc:arc@127.0.0.1:5433/app";
+    const FEATURE: &str = "built without the `postgres` cargo feature";
+
+    fn error(driver: Option<&str>, url: Option<&str>) -> io::Error {
+        DatabaseConfig::resolve(driver, url).expect_err("resolution must fail")
+    }
+
+    fn resolved(driver: Option<&str>, url: Option<&str>) -> DatabaseConfig {
+        DatabaseConfig::resolve(driver, url).expect("resolution must succeed")
+    }
+
+    #[test]
+    fn try_parse_accepts_known_names_and_rejects_others() {
+        for name in ["sqlite", "SQLite", " sqlite "] {
+            assert_eq!(DatabaseDriver::try_parse(name).unwrap(), Sqlite);
+        }
+        for name in ["postgres", "postgresql", "pg", "PG", " Postgres "] {
+            assert_eq!(DatabaseDriver::try_parse(name).unwrap(), Postgres);
+        }
+        let error = DatabaseDriver::try_parse("mysql").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "unsupported DATABASE_DRIVER `mysql`; expected sqlite or postgres"
+        );
+        // The lenient parser keeps its historical fallback.
+        assert_eq!(DatabaseDriver::parse("mysql"), Sqlite);
+    }
+
+    #[test]
+    fn url_scheme_decides_the_backend() {
+        for url in [
+            "database/database.sqlite",
+            ":memory:",
+            "file::memory:?cache=shared",
+            "file:app.db?mode=rwc",
+            "file:///var/lib/app.db",
+            "/abs/path/app.sqlite",
+            "C:\\data\\app.sqlite",
+            "dir/odd://name.sqlite",
+        ] {
+            assert_eq!(DatabaseDriver::from_url(url).unwrap(), Sqlite, "{url}");
+        }
+        for url in [
+            PG,
+            "postgresql://u@h/db",
+            "PostgreSQL://u@h/db",
+            " postgres://h",
+        ] {
+            assert_eq!(DatabaseDriver::from_url(url).unwrap(), Postgres, "{url}");
+        }
+        for url in ["sqlite://data/app.sqlite", "SQLITE://app.db"] {
+            let error = DatabaseDriver::from_url(url).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{url}");
+            assert!(error
+                .to_string()
+                .contains("unsupported DATABASE_URL scheme"));
+        }
+        let error = DatabaseDriver::from_url("mysql://u@h/db").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "unsupported DATABASE_URL scheme `mysql`; expected a SQLite path or a postgres:// URL"
+        );
+    }
+
+    #[test]
+    fn sqlite_path_strips_file_prefix_and_query() {
+        let path = |url: &str| {
+            resolved(None, Some(url))
+                .sqlite_path()
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            path("database/database.sqlite").as_deref(),
+            Some("database/database.sqlite")
+        );
+        assert_eq!(
+            path("file:data/app.db?mode=rwc").as_deref(),
+            Some("data/app.db")
+        );
+        assert_eq!(
+            path("file:///var/lib/app.db").as_deref(),
+            Some("/var/lib/app.db")
+        );
+        assert_eq!(path("FILE:app.db").as_deref(), Some("app.db"));
+        for url in [
+            ":memory:",
+            "file::memory:?cache=shared",
+            "file:app?mode=memory&cache=shared",
+        ] {
+            assert_eq!(path(url), None, "{url}");
+        }
+        assert_eq!(
+            resolved(None, None).sqlite_path().unwrap().to_str(),
+            Some(DEFAULT_SQLITE_DATABASE_URL)
+        );
+        let postgres = DatabaseConfig {
+            driver: Postgres,
+            url: PG.into(),
+            url_defaulted: false,
+        };
+        assert_eq!(postgres.sqlite_path(), None);
+    }
+
+    #[test]
+    fn no_driver_and_no_url_defaults_to_sqlite() {
+        for driver in [None, Some(""), Some("  "), Some("sqlite")] {
+            for url in [None, Some("")] {
+                let config = resolved(driver, url);
+                assert_eq!(config.driver, Sqlite);
+                assert_eq!(config.url, DEFAULT_SQLITE_DATABASE_URL);
+                assert!(config.url_defaulted());
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_url_with_absent_or_matching_driver_is_sqlite() {
+        for driver in [None, Some(""), Some("sqlite"), Some("SQLITE")] {
+            let config = resolved(driver, Some("data/app.sqlite"));
+            assert_eq!(config.driver, Sqlite);
+            assert_eq!(config.url, "data/app.sqlite");
+            assert!(!config.url_defaulted());
+        }
+    }
+
+    #[test]
+    fn postgres_driver_with_sqlite_url_is_rejected() {
+        for driver in ["postgres", "postgresql", "pg"] {
+            let error = error(Some(driver), Some("database/database.sqlite"));
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "DATABASE_DRIVER={driver} does not match DATABASE_URL, which names a sqlite \
+                     database; set both to the same backend"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_driver_with_postgres_url_is_rejected() {
+        let error = error(Some("sqlite"), Some(PG));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "DATABASE_DRIVER=sqlite does not match DATABASE_URL, which names a postgres \
+             database; set both to the same backend"
+        );
+    }
+
+    #[test]
+    fn postgres_driver_without_url_is_rejected() {
+        for url in [None, Some("")] {
+            let error = error(Some("postgres"), url);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "DATABASE_DRIVER=postgres requires DATABASE_URL"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_driver_is_rejected_with_or_without_url() {
+        for url in [None, Some("app.sqlite"), Some(PG)] {
+            let error = error(Some("mysql"), url);
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                error.to_string(),
+                "unsupported DATABASE_DRIVER `mysql`; expected sqlite or postgres"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_scheme_is_rejected() {
+        for driver in [None, Some("sqlite"), Some("postgres")] {
+            let error = error(driver, Some("mysql://u@h/db"));
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("scheme `mysql`"), "{error}");
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_url_with_absent_or_matching_driver_is_postgres() {
+        for driver in [
+            None,
+            Some(""),
+            Some("postgres"),
+            Some("postgresql"),
+            Some("pg"),
+        ] {
+            let config = resolved(driver, Some(PG));
+            assert_eq!(config.driver, Postgres);
+            assert_eq!(config.url, PG);
+        }
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn postgres_url_without_the_feature_is_rejected() {
+        for driver in [None, Some("postgres")] {
+            let error = error(driver, Some(PG));
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                error.to_string(),
+                "DATABASE_URL is a PostgreSQL URL, but this binary was built without the \
+                 `postgres` cargo feature; create the app with `arc new <name> --database \
+                 postgres` or enable arc-web's `postgres` feature"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pin_is_checked_before_the_cargo_feature() {
+        let error = DatabaseConfig::resolve_pinned(None, Some(PG), Some(Sqlite)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this application was created with --database sqlite, but DATABASE_URL names a \
+             postgres database"
+        );
+        let error =
+            DatabaseConfig::resolve_pinned(Some("postgres"), None, Some(Postgres)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "DATABASE_DRIVER=postgres requires DATABASE_URL"
+        );
+        let error = DatabaseConfig::resolve_pinned(None, None, Some(Postgres)).unwrap_err();
+        assert!(
+            error.to_string().ends_with("DATABASE_URL is not set"),
+            "{error}"
+        );
+        let config = DatabaseConfig::resolve_pinned(None, Some("a.sqlite"), Some(Sqlite)).unwrap();
+        assert_eq!(config.driver, Sqlite);
+        let pg = DatabaseConfig::resolve_pinned(None, Some(PG), Some(Postgres));
+        if cfg!(feature = "postgres") {
+            assert_eq!(pg.unwrap().driver, Postgres);
+        } else {
+            assert!(pg.unwrap_err().to_string().contains(FEATURE));
+        }
+    }
+
+    #[test]
+    fn classify_ignores_cargo_features() {
+        assert_eq!(DatabaseConfig::classify(None, PG).unwrap(), Postgres);
+        assert_eq!(DatabaseConfig::classify(Some("pg"), PG).unwrap(), Postgres);
+        assert_eq!(
+            DatabaseConfig::classify(Some(""), "a.sqlite").unwrap(),
+            Sqlite
+        );
+        assert!(!DatabaseConfig::classify(Some("sqlite"), PG)
+            .unwrap_err()
+            .to_string()
+            .contains(FEATURE));
+    }
+
+    #[test]
+    fn pinned_backend_must_match() {
+        let sqlite = resolved(None, Some("app.sqlite"));
+        assert_eq!(sqlite.clone().require(Sqlite).unwrap(), sqlite);
+        let error = sqlite.require(Postgres).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "this application was created with --database postgres, but DATABASE_URL names a \
+             sqlite database"
+        );
+
+        let error = resolved(None, None).require(Postgres).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this application was created with --database postgres, but DATABASE_URL is not set"
+        );
+
+        let postgres = DatabaseConfig {
+            driver: Postgres,
+            url: PG.into(),
+            url_defaulted: false,
+        };
+        assert_eq!(postgres.clone().require(Postgres).unwrap(), postgres);
+        assert_eq!(
+            postgres.require(Sqlite).unwrap_err().to_string(),
+            "this application was created with --database sqlite, but DATABASE_URL names a \
+             postgres database"
+        );
+    }
 }

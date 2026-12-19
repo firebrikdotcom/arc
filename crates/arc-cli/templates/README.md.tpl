@@ -2,8 +2,8 @@
 
 Generated with Arc.
 
-```sh
-make setup
+{{database-section}}```sh
+{{database-setup-steps}}make setup
 make dev
 ```
 

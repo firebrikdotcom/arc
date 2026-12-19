@@ -2,15 +2,75 @@
 
 ## Unreleased
 
+## 0.9.7 - 2026-12-18
+
 ### Added
 
+- `arc new <name> --database sqlite|postgres` (default `sqlite`) makes a generated
+  web application entirely SQLite or entirely PostgreSQL (ADR 0005). The choice is
+  recorded as `const DATABASE` in `src/main.rs` (passed to the new
+  `ArcAppBuilder::database`) and, for PostgreSQL, arc-web's `postgres` feature in
+  `Cargo.toml`. A PostgreSQL application gets Postgres DDL migrations,
+  `compose.yaml` with a development `postgres:16-alpine`, `make db-up` /
+  `make db-down`, and a README note on the libpq build prerequisite.
+  `--database` is rejected with `--android`.
+- `arc plugin add auth-db` (and the `auth-db-session` / `auth-db-jwt` bundles)
+  enables `arc-auth-db`'s `postgres` feature in a PostgreSQL application and
+  registers `DbIdentityPlugin` with the resolved `DATABASE_URL`;
+  `arc generate resource` writes a `JSONB` view migration there.
+- `arc-es-postgres::PostgresSessionStore`: the JWT session-revocation registry on
+  PostgreSQL, with a self-initializing `jwt_sessions` table.
+- `arc-stack::config::DatabaseConfig` (re-exported by
+  `arc_web::helpers::config`) is the one resolver for the database backend:
+  the URL scheme decides, `DATABASE_DRIVER` is an optional assertion that must
+  agree, PostgreSQL is never inferred without a URL, and a pinned application
+  refuses the other backend. Also `DatabaseConfig::resolve_pinned`,
+  `from_env_pinned`, `classify` and `sqlite_path`, `DatabaseDriver::try_parse`
+  and `DatabaseDriver::from_url`.
 - `arc-auth-db` supports PostgreSQL behind its new `postgres` cargo feature.
   `DbIdentityPlugin::new(url)` and `DbIdentityStore::new(url)` select
   PostgreSQL when the URL starts with `postgres://` or `postgresql://` and
   SQLite otherwise; setup creates the `users`, `roles`, `user_roles` and
   `browser_sessions` tables on either backend (exported as
   `POSTGRES_IDENTITY_ROLES_MIGRATION` and `POSTGRES_BROWSER_SESSIONS_MIGRATION`).
-  Setup rejects a `DATABASE_DRIVER` that disagrees with the URL.
+  Setup rejects a `DATABASE_DRIVER` that disagrees with the URL, with the shared
+  resolver's error text (`DATABASE_DRIVER=postgres does not match DATABASE_URL,
+  which names a sqlite database; set both to the same backend`). On PostgreSQL,
+  concurrent first-time setups are serialized by advisory locks and create one
+  first administrator, and an upper-case `POSTGRES://` scheme is lower-cased
+  before it reaches libpq.
+
+### Changed
+
+- `ArcAppBuilder::serve`, `setup_plugins`, `check_database_health`,
+  `es_stack::build`, `arc-auth-db` setup and `arc console` all use the shared
+  resolver and fail before connecting on an unknown `DATABASE_DRIVER`, an
+  unknown `DATABASE_URL` scheme, or a driver that disagrees with the URL; these
+  used to fall back to SQLite silently. An empty `DATABASE_DRIVER` counts as
+  unset.
+- A PostgreSQL application keeps its JWT sessions in PostgreSQL.
+- `DATABASE_URL` with a `sqlite://` scheme is rejected as an unsupported
+  scheme; use a path or a `file:` URL.
+- Generated `src/main.rs` resolves the database once and passes it to
+  `migrate` and `setup_plugins`.
+- PostgreSQL event stores built by `arc-stack` honour `EVENT_INTEGRITY_KEY` /
+  `EVENT_INTEGRITY_KEY_ID`, so events are signed as on SQLite. Upgrade hazard:
+  an existing PostgreSQL deployment that already sets `EVENT_INTEGRITY_KEY`
+  over unsigned event history now fails appends with
+  `IntegrityError::BrokenAt`. Unset the key, or start signing on a fresh event
+  log, before upgrading; see `docs/postgres-setup.md`.
+
+### Removed
+
+- Breaking: `arc_web::helpers::config::session_store_url` and
+  `DEFAULT_SESSION_DATABASE_URL`, and the `SESSION_DATABASE_URL` variable with
+  its `database/sessions.sqlite` fallback. The JWT session registry uses the
+  application's own database.
+
+### Fixed
+
+- `check_database_health` and the generated `migrate` handle a `file:` SQLite
+  URL (prefix and `?query` stripped) instead of treating it as a literal path.
 
 ## 0.9.6 — 2026-11-27
 

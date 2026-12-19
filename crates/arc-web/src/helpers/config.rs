@@ -1,11 +1,7 @@
 use std::env;
 
 /// Default database file path used when DATABASE_URL is not set
-pub const DEFAULT_DATABASE_URL: &str = "database/database.sqlite";
-
-/// Default SQLite file backing the JWT session-revocation registry when the
-/// primary driver is not SQLite.
-pub const DEFAULT_SESSION_DATABASE_URL: &str = "database/sessions.sqlite";
+pub const DEFAULT_DATABASE_URL: &str = arc_stack::config::DEFAULT_SQLITE_DATABASE_URL;
 
 /// Default database connection pool size
 pub const DEFAULT_POOL_LIMIT: u32 = 10;
@@ -13,22 +9,25 @@ pub const DEFAULT_POOL_LIMIT: u32 = 10;
 /// Default number of new aggregate events between best-effort user snapshots.
 pub const DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS: i64 = 50;
 
-pub use arc_stack::config::{event_integrity_key, event_integrity_key_id, DatabaseDriver};
+pub use arc_stack::config::{
+    event_integrity_key, event_integrity_key_id, DatabaseConfig, DatabaseDriver,
+};
 
-/// Get the database URL from environment or use default
+/// The application's database URL, resolved by [`DatabaseConfig::from_env`]
+/// from `DATABASE_URL` and `DATABASE_DRIVER`.
+///
+/// Startup paths (`ArcAppBuilder::serve`, `setup_plugins`, generated
+/// `setup`/`migrate`) validate the configuration first and fail on any
+/// disagreement. When the configuration does not resolve, this returns the raw
+/// `DATABASE_URL` (or the SQLite default) so callers that only need a string
+/// keep working; the error surfaces at the next validated step.
 pub fn database_url() -> String {
-    env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string())
-}
-
-/// SQLite URL backing the JWT session-revocation registry. The registry is
-/// SQLite-only today; under a non-SQLite primary driver it keeps its own local
-/// SQLite database (overridable via `SESSION_DATABASE_URL`) so session
-/// revocation still functions.
-pub fn session_store_url(driver: DatabaseDriver) -> String {
-    match driver {
-        DatabaseDriver::Sqlite => database_url(),
-        DatabaseDriver::Postgres => env::var("SESSION_DATABASE_URL")
-            .unwrap_or_else(|_| DEFAULT_SESSION_DATABASE_URL.to_string()),
+    match DatabaseConfig::from_env() {
+        Ok(config) => config.url,
+        Err(_) => env::var("DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string()),
     }
 }
 
@@ -60,6 +59,22 @@ pub fn database_pool_limit() -> u32 {
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn database_url_follows_the_resolver() {
+        env::remove_var("DATABASE_DRIVER");
+        env::remove_var("DATABASE_URL");
+        assert_eq!(database_url(), DEFAULT_DATABASE_URL);
+        env::set_var("DATABASE_URL", "data/app.sqlite");
+        assert_eq!(database_url(), "data/app.sqlite");
+        env::set_var("DATABASE_DRIVER", "postgres");
+        // Unresolvable: the raw URL is returned and validated startup fails.
+        assert_eq!(database_url(), "data/app.sqlite");
+        assert!(DatabaseConfig::from_env().is_err());
+        env::remove_var("DATABASE_DRIVER");
+        env::remove_var("DATABASE_URL");
+    }
 
     #[test]
     #[serial]

@@ -100,6 +100,23 @@ jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: arc
+          POSTGRES_PASSWORD: arc
+          POSTGRES_DB: arc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arc -d arc_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Live PostgreSQL tests skip without this (ADR 0005).
+      ARC_POSTGRES_TEST_DATABASE_URL: postgres://arc:arc@127.0.0.1:5432/arc_test
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -131,6 +148,23 @@ jobs:
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: arc
+          POSTGRES_PASSWORD: arc
+          POSTGRES_DB: arc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arc -d arc_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Live PostgreSQL tests skip without this (ADR 0005).
+      ARC_POSTGRES_TEST_DATABASE_URL: postgres://arc:arc@127.0.0.1:5432/arc_test
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
