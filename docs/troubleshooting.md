@@ -49,6 +49,7 @@ with one of these messages:
 |---|---|
 | ``unsupported DATABASE_DRIVER `mysql`; expected sqlite or postgres`` | Set `DATABASE_DRIVER` to `sqlite` or `postgres`, or remove it. |
 | ``unsupported DATABASE_URL scheme `mysql`; expected a SQLite path or a postgres:// URL`` | Use a SQLite path or a `postgres://` URL. |
+| ``unsupported DATABASE_URL: libpq key-value connection strings (`host=... dbname=...`) are not supported; ...`` | Rewrite the key-value string as a URL, for example `postgres://user:password@host:5432/dbname`. |
 | `DATABASE_DRIVER=postgres does not match DATABASE_URL, which names a sqlite database; set both to the same backend` (or the reverse) | Make `DATABASE_DRIVER` agree with `DATABASE_URL`, or remove `DATABASE_DRIVER`. |
 | `DATABASE_DRIVER=postgres requires DATABASE_URL` | Set `DATABASE_URL` to the PostgreSQL URL. |
 | `this application was created with --database postgres, but DATABASE_URL names a sqlite database` | Point `DATABASE_URL` at PostgreSQL; the application cannot switch backends. |

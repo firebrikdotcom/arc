@@ -246,8 +246,39 @@ mod backend_tests {
 #[cfg(all(test, feature = "postgres"))]
 mod postgres_tests {
     use super::*;
+    use serial_test::serial;
 
+    /// Sets process environment variables and restores their previous
+    /// values on drop, even when the test panics.
+    struct EnvVars(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl EnvVars {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(key, value)| {
+                    let previous = std::env::var_os(key);
+                    std::env::set_var(key, value);
+                    (*key, previous)
+                })
+                .collect();
+            Self(saved)
+        }
+    }
+    impl Drop for EnvVars {
+        fn drop(&mut self) {
+            for (key, previous) in &self.0 {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    // Serial: `build_stores` reads `EVENT_INTEGRITY_KEY`, which the signing
+    // test below sets for the whole process.
     #[tokio::test]
+    #[serial]
     async fn postgres_initializes_storage_schema_when_test_database_is_available() {
         // Postgres integration is exercised only when ARC_POSTGRES_TEST_DATABASE_URL is set (CI sets it).
         let Ok(url) = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL") else {
@@ -270,6 +301,7 @@ mod postgres_tests {
     /// SQLite. Runs in its own schema so a signed chain never meets unsigned
     /// history from other tests.
     #[tokio::test]
+    #[serial]
     async fn postgres_signs_events_when_an_integrity_key_is_configured() {
         use arc_core::event::{Event, NewEvent};
         use arc_core::event_store::VersionCheck;
@@ -292,14 +324,15 @@ mod postgres_tests {
         let separator = if base.contains('?') { '&' } else { '?' };
         let url = format!("{base}{separator}options=-csearch_path%3D{schema}");
 
-        std::env::set_var(
-            "EVENT_INTEGRITY_KEY",
-            "arc-stack-postgres-signing-test-key-0123456789",
-        );
-        std::env::set_var("EVENT_INTEGRITY_KEY_ID", "stack-test");
+        let env = EnvVars::set(&[
+            (
+                "EVENT_INTEGRITY_KEY",
+                "arc-stack-postgres-signing-test-key-0123456789",
+            ),
+            ("EVENT_INTEGRITY_KEY_ID", "stack-test"),
+        ]);
         let stores = build_stores(DatabaseDriver::Postgres, &url).await;
-        std::env::remove_var("EVENT_INTEGRITY_KEY");
-        std::env::remove_var("EVENT_INTEGRITY_KEY_ID");
+        drop(env);
         let stores = stores.unwrap();
 
         let event = Event::new(NewEvent {

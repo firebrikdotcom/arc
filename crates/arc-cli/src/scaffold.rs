@@ -288,8 +288,8 @@ fn render(template: &str, project: &NewProject) -> String {
             if project.ui { "mod ui;\n" } else { "" },
         )
         .replace(
-            "        // {{ui-host-registration}}",
-            if project.ui { "        // arc:ui-host-registration\n        .register_ui_host(ui::host())\n        .register_ui(ui::contribution())" } else { "" },
+            "        // {{ui-host-registration}}\n",
+            if project.ui { "        // arc:ui-host-registration\n        .register_ui_host(ui::host())\n        .register_ui(ui::contribution())\n" } else { "" },
         )
         .replace(
             "{{ui-routes}}",
@@ -481,6 +481,16 @@ mod tests {
             .join("migrations/00000000000000_arc_base/up.sql")
             .is_file());
         assert!(!root.join("src/ui.rs").exists());
+        // No line is left behind for the UI host, so `cargo fmt --check`
+        // passes on a fresh project.
+        let main = fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(!main.contains("ui-host-registration"));
+        assert!(
+            main.contains(
+                "        .register_aggregate::<AppAggregate>()\n        // arc:resource-registrations\n"
+            ),
+            "{main}"
+        );
         assert!(fs::read_to_string(root.join("Cargo.toml"))
             .unwrap()
             .contains(&format!("arc-web = \"{ARC_VERSION}\"")));
@@ -507,6 +517,10 @@ mod tests {
         assert!(!root.join("resources/views/auth/signin.html").exists());
         assert!(!root.join("src/domain/user/aggregate.rs").exists());
         assert!(!root.join("resources/views/admin/settings.html").exists());
+        let main = fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(main.contains(
+            "        .register_ui(ui::contribution())\n        // arc:resource-registrations\n"
+        ));
         let routes = fs::read_to_string(root.join("src/routes.rs")).unwrap();
         assert!(routes.contains("crate::ui::config"));
         assert!(routes.contains("fn api_config(_cfg: &mut web::ServiceConfig)"));
@@ -570,12 +584,12 @@ mod tests {
             assert_eq!(Database::parse(value).unwrap_err(), DATABASE_VALUE_ERROR);
         }
         assert_eq!(
-            Database::of_manifest("[dependencies]\narc-web = \"0.9.7\"\n"),
+            Database::of_manifest("[dependencies]\narc-web = \"0.10.0\"\n"),
             Database::Sqlite
         );
         assert_eq!(
             Database::of_manifest(
-                "[dependencies]\narc-web = { version = \"0.9.7\", features = [\"postgres\"] }\n"
+                "[dependencies]\narc-web = { version = \"0.10.0\", features = [\"postgres\"] }\n"
             ),
             Database::Postgres
         );

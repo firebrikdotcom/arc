@@ -1,6 +1,6 @@
 # Published Packages
 
-The latest published package version is **0.9.6**. Source version **0.9.7** (prepared,
+The latest published package version is **0.9.6**. Source version **0.10.0** (prepared,
 not yet published) adds `arc new --database sqlite|postgres`, which makes a generated
 application entirely SQLite or entirely PostgreSQL, PostgreSQL support in `arc-auth-db`
 (`postgres` feature) and a PostgreSQL JWT session store;

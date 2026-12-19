@@ -1,11 +1,8 @@
-//! Concurrent use of one SQLite identity database. These document a known
-//! defect and are `#[ignore]`d until it is fixed; run them with
-//! `cargo test -p arc-auth-db --test sqlite_concurrency -- --ignored`.
-//!
-//! Cause: `AnyConnection::establish` opens SQLite without a busy timeout, and
-//! `authenticate_browser` holds a `BEGIN IMMEDIATE` write lock while it runs
-//! the Argon2 password check, so any overlapping writer fails at once with
-//! `database is locked` instead of waiting.
+//! Concurrent use of one SQLite identity database. Every connection sets a
+//! busy timeout, `authenticate_browser` runs the Argon2 check outside its
+//! write transaction, and the first-administrator bootstrap runs under
+//! `BEGIN IMMEDIATE`, so overlapping logins and setups wait instead of
+//! failing with `database is locked`.
 mod common;
 
 use arc_auth_core::IdentityStore;
@@ -42,7 +39,6 @@ where
 
 #[tokio::test]
 #[serial]
-#[ignore = "known bug: SQLite connections have no busy_timeout (src/lib.rs AnyConnection::establish) and authenticate_browser holds BEGIN IMMEDIATE during the Argon2 check, so concurrent logins fail with `database is locked`"]
 async fn sqlite_concurrent_browser_logins_all_succeed() {
     let env = EnvGuard::new();
     env.admin();
@@ -65,7 +61,6 @@ async fn sqlite_concurrent_browser_logins_all_succeed() {
 
 #[tokio::test]
 #[serial]
-#[ignore = "known bug: SQLite connections have no busy_timeout (src/lib.rs AnyConnection::establish), so overlapping setups fail with `database is locked`"]
 async fn sqlite_setup_survives_concurrent_runs() {
     let env = EnvGuard::new();
     env.admin();

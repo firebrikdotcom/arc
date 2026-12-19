@@ -1,8 +1,8 @@
 # ADR 0005: One database backend per generated application
 
-- Status: **Proposed** (implementation authorized on `feat/auth-db-backend-choice`; owner review before release)
+- Status: **Accepted** (2026-12-18; owner authorized merge and release in 0.10.0)
 - Date: 2026-12-18
-- Deciders: Arc framework architecture, owner approval pending
+- Deciders: Arc framework architecture, owner (approved 2026-12-18)
 - Related: [ADR 0003: Shared Stack UI Adapters](0003-shared-stack-ui-adapters.md), [ADR 0004: Android Scaffold](0004-android-scaffold.md), [Postgres Setup](../postgres-setup.md), [Authentication Plugins](../auth-plugins.md), [Configuration](../configuration.md)
 
 ## Context

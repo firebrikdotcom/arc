@@ -144,6 +144,14 @@ jobs:
       - name: Run doc tests
         run: cargo test --doc
 
+      # The all-features run above enables PostgreSQL everywhere; these cover
+      # the SQLite-only builds a `--database sqlite` application compiles.
+      - name: Test arc-auth-db with default features
+        run: cargo test -p arc-auth-db
+
+      - name: Test arc-stack SQLite-only build
+        run: cargo test -p arc-stack --no-default-features --features sqlite
+
   # Job 4: Code Coverage
   coverage:
     name: Code Coverage

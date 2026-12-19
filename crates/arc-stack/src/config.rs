@@ -5,7 +5,7 @@
 //! is an optional assertion, a generated application's pinned backend must
 //! agree with both, and every disagreement is an error before any connection
 //! is opened.
-use std::{env, io};
+use std::{borrow::Cow, env, io};
 
 /// SQLite database used when `DATABASE_URL` is unset and nothing asks for
 /// PostgreSQL.
@@ -76,6 +76,14 @@ impl DatabaseDriver {
     pub fn from_url(url: &str) -> io::Result<Self> {
         let trimmed = url.trim_start();
         let Some((scheme, _)) = trimmed.split_once("://") else {
+            if is_key_value_dsn(trimmed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unsupported DATABASE_URL: libpq key-value connection strings \
+                     (`host=... dbname=...`) are not supported; use a postgres:// URL \
+                     such as postgres://user:password@host:5432/dbname",
+                ));
+            }
             return Ok(DatabaseDriver::Sqlite);
         };
         let is_scheme = scheme
@@ -101,10 +109,51 @@ impl DatabaseDriver {
     }
 }
 
+/// `host=localhost dbname=arc`: a libpq key-value DSN, which Arc does not
+/// accept. It starts with a `keyword=` pair and contains whitespace, so it is
+/// told apart from a SQLite path and from a `file:` URL with a query.
+fn is_key_value_dsn(value: &str) -> bool {
+    let value = value.trim();
+    let Some((keyword, _)) = value.split_once('=') else {
+        return false;
+    };
+    let keyword = keyword.trim_end();
+    !keyword.is_empty()
+        && keyword
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && value.chars().any(char::is_whitespace)
+}
+
+/// `url` as handed to database drivers: a PostgreSQL scheme is lower-cased
+/// (routing is case-insensitive, but libpq and sqlx accept only `postgres://`
+/// and `postgresql://`) and leading whitespace is dropped. Any other URL is
+/// returned unchanged.
+pub fn normalize_database_url(url: &str) -> Cow<'_, str> {
+    let trimmed = url.trim_start();
+    match trimmed.split_once("://") {
+        Some((scheme, rest))
+            if matches!(
+                DatabaseDriver::from_url(trimmed),
+                Ok(DatabaseDriver::Postgres)
+            ) =>
+        {
+            if scheme.bytes().any(|b| b.is_ascii_uppercase()) || trimmed.len() != url.len() {
+                Cow::Owned(format!("{}://{rest}", scheme.to_ascii_lowercase()))
+            } else {
+                Cow::Borrowed(url)
+            }
+        }
+        _ => Cow::Borrowed(url),
+    }
+}
+
 /// The resolved database backend and URL of one Arc process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatabaseConfig {
     pub driver: DatabaseDriver,
+    /// The `DATABASE_URL`, with a PostgreSQL scheme lower-cased
+    /// ([`normalize_database_url`]).
     pub url: String,
     /// `DATABASE_URL` was unset and `url` is the SQLite default.
     url_defaulted: bool,
@@ -161,7 +210,7 @@ impl DatabaseConfig {
         let config = match url {
             Some(url) => Self {
                 driver: Self::classify(driver, url)?,
-                url: url.to_string(),
+                url: normalize_database_url(url).into_owned(),
                 url_defaulted: false,
             },
             None => {
@@ -485,6 +534,51 @@ mod tests {
             let error = error(driver, Some("mysql://u@h/db"));
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
             assert!(error.to_string().contains("scheme `mysql`"), "{error}");
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_scheme_is_lower_cased_once_in_the_config() {
+        for (url, expected) in [
+            ("PostgreSQL://u@h/db", "postgresql://u@h/db"),
+            ("POSTGRES://u:P@ss@h:5432/DB", "postgres://u:P@ss@h:5432/DB"),
+            (" postgres://h/db", "postgres://h/db"),
+            (PG, PG),
+        ] {
+            assert_eq!(normalize_database_url(url), expected, "{url}");
+            let config = resolved(None, Some(url));
+            assert_eq!(config.driver, Postgres);
+            assert_eq!(config.url, expected, "{url}");
+        }
+        for url in ["Data/App.sqlite", "file:App.db?mode=rwc", ":memory:"] {
+            assert_eq!(normalize_database_url(url), url);
+            assert_eq!(resolved(None, Some(url)).url, url);
+        }
+    }
+
+    #[test]
+    fn libpq_key_value_dsn_is_rejected() {
+        for url in [
+            "host=localhost dbname=arc",
+            "dbname=arc user=arc password=secret",
+            "  host = db port=5432",
+        ] {
+            let error = DatabaseDriver::from_url(url).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{url}");
+            assert!(
+                error.to_string().starts_with("unsupported DATABASE_URL:"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("postgres://"), "{error}");
+            assert!(DatabaseConfig::resolve(None, Some(url)).is_err());
+        }
+        for url in [
+            "dbname=arc",
+            "file:app.db?mode=rwc&cache=shared",
+            "data/my app.sqlite",
+        ] {
+            assert_eq!(DatabaseDriver::from_url(url).unwrap(), Sqlite, "{url}");
         }
     }
 

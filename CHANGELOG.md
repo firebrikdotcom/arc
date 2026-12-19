@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.9.7 - 2026-12-18
+## 0.10.0 - 2026-12-18
 
 ### Added
 
@@ -37,8 +37,7 @@
   resolver's error text (`DATABASE_DRIVER=postgres does not match DATABASE_URL,
   which names a sqlite database; set both to the same backend`). On PostgreSQL,
   concurrent first-time setups are serialized by advisory locks and create one
-  first administrator, and an upper-case `POSTGRES://` scheme is lower-cased
-  before it reaches libpq.
+  first administrator.
 
 ### Changed
 
@@ -49,6 +48,18 @@
   used to fall back to SQLite silently. An empty `DATABASE_DRIVER` counts as
   unset.
 - A PostgreSQL application keeps its JWT sessions in PostgreSQL.
+- `DatabaseConfig` lower-cases a PostgreSQL URL scheme once (`POSTGRES://` becomes
+  `postgres://`), so `DatabaseConfig::url`, the generated `migrate` and the sqlx
+  stores all receive a URL libpq and sqlx accept; the helper is
+  `arc_stack::config::normalize_database_url`. A libpq key-value
+  `DATABASE_URL` (`host=... dbname=...`) is rejected as unsupported instead of
+  being opened as a SQLite file.
+- `arc-auth-db` on SQLite: every connection sets `PRAGMA busy_timeout = 5000`,
+  browser login verifies the password before taking the write lock, and the
+  first-administrator bootstrap runs under `BEGIN IMMEDIATE`, so concurrent
+  logins and setups wait instead of failing with `database is locked`, and
+  concurrent first-time setups create exactly one administrator. Setup reads
+  the administrator values (environment or prompt) before taking any lock.
 - `DATABASE_URL` with a `sqlite://` scheme is rejected as an unsupported
   scheme; use a path or a `file:` URL.
 - Generated `src/main.rs` resolves the database once and passes it to
@@ -71,6 +82,31 @@
 
 - `check_database_health` and the generated `migrate` handle a `file:` SQLite
   URL (prefix and `?query` stripped) instead of treating it as a literal path.
+- A fresh `arc new` without `--ui` passes `cargo fmt --check`: the UI host
+  placeholder no longer leaves a blank line in the `builder()` chain.
+
+### Security
+
+- Upgrade `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and replace the yanked `serde`/`serde_core`/`serde_derive`
+  1.0.229 and `pin-project-lite` 0.2.17.
+- `async-nats` is built without its `nkeys` feature, which removes
+  `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620) from the dependency tree; Arc
+  connects to NATS by URL and never used NKey or JWT credentials.
+- Upgrade Vite to 6.4.6 (GHSA-p4f5-76q4-ffq7, development server
+  remote code execution).
+
+### Upgrade notes
+
+- `arc console` from a 0.10.0 CLI needs the application's `arc-web` at 0.10.0.
+  In an application created by an earlier CLI, run `cargo update -p arc-web`
+  (or raise the `arc-web` version in `Cargo.toml`) first.
+
+### Known limitations
+
+- The `arc-auth-db` identity store opens a connection per call, without a pool,
+  and runs its queries and the Argon2 check on the Actix worker thread
+  (follow-up).
 
 ## 0.9.6 — 2026-11-27
 
