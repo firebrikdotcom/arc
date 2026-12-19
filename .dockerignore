@@ -1,0 +1,5 @@
+# Build outputs never belong in the image context.
+**/target
+
+# The Rune Workbench crate has its own workspace and is not part of the server image.
+crates/arc-workbench-rune

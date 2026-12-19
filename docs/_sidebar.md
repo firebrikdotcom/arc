@@ -10,6 +10,7 @@
   * [Add an Endpoint](endpoints.md)
   * [Build a Resource](resources.md)
   * [Add a UI Page](ui.md)
+  * [Workbench Design System (Rune)](desktop-rune.md)
   * [Native Adapters](ffi.md)
   * [Laravel for Rust](laravel.md)
   * [Configuration](configuration.md)
