@@ -48,7 +48,7 @@ Generated applications use published crates; they do not depend on an Arc reposi
 | `arc-es-postgres` | Optional Postgres stores |
 | `arc-es-nats` | Optional NATS JetStream event publishing for Arc's distributed topology |
 | `arc-auth-core` | Identity and authorization contracts |
-| `arc-auth-db` | SQLite identity and role provider |
+| `arc-auth-db` | SQLite or PostgreSQL (`postgres` feature) identity and role provider |
 | `arc-auth-session` | Browser session authentication protocol and guard |
 | `arc-auth-admin` | Sign-in, profile, password, and user-management UI |
 | `arc-auth-jwt` | API token issuance and JWT guard |
