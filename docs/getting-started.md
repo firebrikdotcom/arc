@@ -6,7 +6,10 @@ Create a self-contained application without cloning the Arc repository.
 
 - Stable Rust
 - `make`
-- SQLite development libraries
+- SQLite development libraries (default backend), or for `--database postgres`
+  the libpq client library (`libpq-dev` on Debian/Ubuntu, `postgresql-libs` on
+  Arch, `libpq` on Homebrew) and a PostgreSQL server (Docker is enough for
+  development)
 
 To create a native Android app, follow [Your first Android app](android.md).
 That guide covers the verified scaffold, FFI resource generation, emulator
@@ -55,6 +58,30 @@ arc new my-app --ui
 `--ui` creates a web UI for the generated web application. The Android app uses
 the native FFI adapter; web UIs are for web deployments.
 
+### Choose the database
+
+One argument at creation decides where the whole application stores its data:
+
+```bash
+arc new my-app --ui                       # SQLite (the default)
+arc new my-app --ui --database postgres   # PostgreSQL
+```
+
+`--database` accepts exactly `sqlite` or `postgres`. The application is then
+entirely SQLite or entirely PostgreSQL: events, snapshots, read models
+(including generated resources), identities, roles, browser sessions and JWT
+sessions all live in that one database. The choice is fixed in two generated
+places, the `DATABASE` constant in `src/main.rs` and arc-web's `postgres`
+feature in `Cargo.toml`, and the application refuses to start, set up or
+migrate when `DATABASE_URL` or `DATABASE_DRIVER` names the other backend. See
+[ADR 0005](architecture-decisions/0005-single-database-backend-per-app.md) and
+[Configuration](configuration.md#database-selection).
+
+A PostgreSQL application also gets `compose.yaml` (a development
+`postgres:16-alpine` on port 5433) and `make db-up` / `make db-down`.
+`--database` cannot be combined with `--android`; Android apps store data on
+the device with SQLite.
+
 Arc initializes a Git repository by default without creating a commit. Pass `--no-git` to skip it.
 
 ## 3. Set up and run
@@ -66,6 +93,21 @@ make dev
 ```
 
 `make setup` creates `.env` with a random local secret, creates the SQLite database, and runs the generated application's migrations. It is idempotent and preserves an existing `.env`.
+
+For a PostgreSQL application, start the database first:
+
+```bash
+cd my-app
+make db-up      # docker compose up -d --wait postgres
+make setup
+make dev
+```
+
+`.env.example` points `DATABASE_URL` at that container
+(`postgres://arc:arc@127.0.0.1:5433/my_app`); change it in `.env` to use another
+server. Arc creates its own tables (`events`, `snapshots`, `event_publications`,
+`users_view`, `jwt_sessions`) at startup, and `make setup` / `make migrate`
+apply the generated migrations. No SQLite file is created.
 
 Open:
 

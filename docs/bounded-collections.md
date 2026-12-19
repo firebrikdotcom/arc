@@ -38,11 +38,15 @@ The existing `list` and `find_by` methods retain their explicit all-results
 semantics for internal callers; they should not implement public collection
 endpoints. This change bounds rows materialized, not total database work: filters
 and sorting may scan rows. Large installations should add appropriate indexes
-or introduce cursor pagination for their workload. The auth database plugin still
-supports SQLite only; Postgres coverage applies to projection collections.
+or introduce cursor pagination for their workload. The auth database plugin
+(`arc-auth-db`) implements `IdentityStore::collection` in SQL on SQLite and, with
+its `postgres` feature, on PostgreSQL.
 
 Regression coverage includes in-memory, SQLite and live Postgres paging, tie
-ordering, literal/multibyte filters, invalid windows and result bounds. The SQLite
+ordering, literal/multibyte filters, invalid windows and result bounds. The
+`arc-auth-db` identity collection runs the same paging, filter and invalid-window
+test on SQLite and, when `ARC_POSTGRES_TEST_DATABASE_URL` is set, on live
+PostgreSQL (`postgres` feature). The SQLite
 sentinel test detects decoding outside the requested window plus lookahead.
 `tests/bounded-reads/browser.mjs` exercises a freshly generated `bounded-fixture`
 with session authentication, resource API/browser pagination and user-admin

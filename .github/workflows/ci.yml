@@ -100,6 +100,23 @@ jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: arc
+          POSTGRES_PASSWORD: arc
+          POSTGRES_DB: arc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arc -d arc_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Live PostgreSQL tests skip without this (ADR 0005).
+      ARC_POSTGRES_TEST_DATABASE_URL: postgres://arc:arc@127.0.0.1:5432/arc_test
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -127,10 +144,35 @@ jobs:
       - name: Run doc tests
         run: cargo test --doc
 
+      # The all-features run above enables PostgreSQL everywhere; these cover
+      # the SQLite-only builds a `--database sqlite` application compiles.
+      - name: Test arc-auth-db with default features
+        run: cargo test -p arc-auth-db
+
+      - name: Test arc-stack SQLite-only build
+        run: cargo test -p arc-stack --no-default-features --features sqlite
+
   # Job 4: Code Coverage
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: arc
+          POSTGRES_PASSWORD: arc
+          POSTGRES_DB: arc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arc -d arc_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Live PostgreSQL tests skip without this (ADR 0005).
+      ARC_POSTGRES_TEST_DATABASE_URL: postgres://arc:arc@127.0.0.1:5432/arc_test
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

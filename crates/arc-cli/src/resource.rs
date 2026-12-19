@@ -60,7 +60,7 @@ pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String
     } else {
         resource.ui_auth.as_deref()
     };
-    let files = generated_files(
+    let mut files = generated_files(
         &names,
         migration_version,
         resource.api,
@@ -69,6 +69,20 @@ pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String
         effective_ui_auth,
         &resource.roles,
     );
+    if crate::scaffold::Database::of_manifest(&manifest) == crate::scaffold::Database::Postgres {
+        // PostgreSQL read models store `data` as JSONB (PostgresReadModelStore).
+        let postgres_up = format!(
+            "{}\n",
+            include_str!("../templates/resource/up.postgres.sql.tpl")
+                .replace("{{view}}", &names.view)
+                .trim_end()
+        );
+        for file in &mut files {
+            if file.relative.starts_with("migrations") && file.relative.ends_with("up.sql") {
+                file.contents = postgres_up.clone();
+            }
+        }
+    }
     let collisions = files
         .iter()
         .map(|file| resource.root.join(&file.relative))
@@ -1244,6 +1258,7 @@ mod tests {
             destination: destination.to_path_buf(),
             ui: false,
             git: false,
+            database: crate::scaffold::Database::Sqlite,
         })
         .unwrap()
     }
@@ -1373,6 +1388,41 @@ mod tests {
     }
 
     #[test]
+    fn postgres_application_gets_a_jsonb_view_migration() {
+        let destination = temp_root();
+        let root = create_project(&NewProject {
+            api: false,
+            name: "catalog-pg".to_string(),
+            destination: destination.clone(),
+            ui: false,
+            git: false,
+            database: crate::scaffold::Database::Postgres,
+        })
+        .unwrap();
+        create_resource(&NewResource {
+            api_auth: None,
+            ui_auth: None,
+            roles: vec![],
+            name: "OrderItem".to_string(),
+            root: root.clone(),
+            api: true,
+            ui: false,
+        })
+        .unwrap();
+        let up = fs::read_to_string(root.join("migrations/00000000000001_order_items_view/up.sql"))
+            .unwrap();
+        assert_eq!(
+            up,
+            "CREATE TABLE IF NOT EXISTS order_items_view (\n    id TEXT PRIMARY KEY NOT NULL,\n    version BIGINT NOT NULL,\n    data JSONB NOT NULL\n);\n"
+        );
+        let down =
+            fs::read_to_string(root.join("migrations/00000000000001_order_items_view/down.sql"))
+                .unwrap();
+        assert_eq!(down, "DROP TABLE order_items_view;\n");
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
     fn generates_public_resource_ui_by_default() {
         let destination = temp_root();
         let root = create_project(&NewProject {
@@ -1381,6 +1431,7 @@ mod tests {
             destination: destination.clone(),
             ui: true,
             git: false,
+            database: crate::scaffold::Database::Sqlite,
         })
         .unwrap();
         let created = create_resource(&NewResource {
@@ -1417,6 +1468,7 @@ mod tests {
             destination: destination.clone(),
             ui: true,
             git: false,
+            database: crate::scaffold::Database::Sqlite,
         })
         .unwrap();
         crate::plugin::add_plugin(root.clone(), "auth-session").unwrap();

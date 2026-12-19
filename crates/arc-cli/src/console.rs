@@ -60,6 +60,9 @@ pub(crate) struct App {
     /// Top-level `use` declarations of `src/main.rs`, so registered type and
     /// projector expressions resolve in the generated registry.
     pub uses: Vec<String>,
+    /// The backend recorded in `Cargo.toml` (arc-web's `postgres` feature),
+    /// pinned by the console helpers like the generated `DATABASE` constant.
+    pub database: crate::scaffold::Database,
 }
 
 /// One `.register_aggregate::<A>()` call and the projectors chained after it.
@@ -282,8 +285,10 @@ pub(crate) fn read_app(root: &Path) -> Result<App, String> {
     if !manifest_path.is_file() || !main_path.is_file() {
         return Err(not_an_app());
     }
-    let manifest: Table = fs::read_to_string(&manifest_path)
-        .map_err(|error| format!("could not read {}: {error}", manifest_path.display()))?
+    let manifest_text = fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("could not read {}: {error}", manifest_path.display()))?;
+    let database = crate::scaffold::Database::of_manifest(&manifest_text);
+    let manifest: Table = manifest_text
         .parse()
         .map_err(|error| format!("invalid {}: {error}", manifest_path.display()))?;
     let package = manifest
@@ -324,6 +329,7 @@ pub(crate) fn read_app(root: &Path) -> Result<App, String> {
             .collect(),
         registrations: registrations(&main),
         uses: top_level_uses(&main),
+        database,
         root,
     })
 }
@@ -811,9 +817,20 @@ pub fn env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-/// `DATABASE_URL`, defaulting like generated applications do.
+/// `DATABASE_URL` and `DATABASE_DRIVER`, resolved and checked against the
+/// application's backend exactly as the application does (ADR 0005). An
+/// invalid configuration panics with the application's own message.
+pub fn database_config() -> ::arc_web::helpers::config::DatabaseConfig {
+    load_env();
+    ::arc_web::helpers::config::DatabaseConfig::from_env_pinned(Some(
+        ::arc_web::helpers::config::DatabaseDriver::__DATABASE__,
+    ))
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// The application's resolved database URL.
 pub fn database_url() -> String {
-    env("DATABASE_URL").unwrap_or_else(|| "database/database.sqlite".to_string())
+    database_config().url
 }
 
 /// A Tokio runtime shared by everything in one evaluation.
@@ -838,7 +855,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 
 const STORES_HELPERS: &str = r#"//! Handles to the application's event store and read models, opened from
 //! `DATABASE_DRIVER` and `DATABASE_URL` the way the server opens them.
-use super::arc_console::{block_on, database_url};
+use super::arc_console::{block_on, database_config};
 use std::sync::Arc;
 
 pub use ::arc_core::event::Event;
@@ -849,7 +866,8 @@ pub use ::arc_web::helpers::es_stack::{build_stores, EsStores};
 
 /// Opens the application's stores.
 pub fn stores() -> EsStores {
-    block_on(build_stores(DatabaseDriver::from_env(), &database_url()))
+    let database = database_config();
+    block_on(build_stores(database.driver, &database.url))
         .unwrap_or_else(|error| panic!("could not open the application's stores: {error}"))
 }
 
@@ -899,7 +917,7 @@ const WRITES_HELPERS: &str = r#"//! Writes through the application's `CommandBus
 //! `arc_console_guard`): irust reruns earlier statements on each evaluation,
 //! and a statement that already wrote returns its first result instead of
 //! writing again.
-use super::arc_console::{block_on, database_url, env};
+use super::arc_console::{block_on, database_config, env};
 use super::arc_console_guard::{Journal, Outcome, Site};
 use super::arc_console_registry::registered_projectors;
 
@@ -949,10 +967,11 @@ fn guarded<A: Aggregate + 'static>(
     let aggregate_id = command.aggregate_id().to_string();
     let label = A::aggregate_type();
     let (outcome, result) = journal.guard(site, label, || {
+        let database = database_config();
         let events = block_on(async {
             let stack = ::arc_web::helpers::es_stack::build_with_driver::<A>(
-                ::arc_web::helpers::config::DatabaseDriver::from_env(),
-                &database_url(),
+                database.driver,
+                &database.url,
                 projectors,
                 None,
             )
@@ -1093,6 +1112,13 @@ fn write_prelude(app: &App, console_dir: &Path, selection: &Selection) -> Result
         source
             .replace("__TOKIO__", &app.crates.tokio)
             .replace("__DOTENVY__", &app.crates.dotenvy)
+            .replace(
+                "__DATABASE__",
+                match app.database {
+                    crate::scaffold::Database::Sqlite => "Sqlite",
+                    crate::scaffold::Database::Postgres => "Postgres",
+                },
+            )
             .replace("__SERDE_JSON__", &app.crates.serde_json)
             .replace(
                 "__AUTH_CORE__",

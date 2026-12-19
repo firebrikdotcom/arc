@@ -1,4 +1,4 @@
-use crate::helpers::config::DatabaseDriver;
+use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
 use crate::helpers::es_stack;
 use crate::helpers::rate_limit;
 use crate::http::middlewares::rate_limit_middleware::GlobalRateLimit;
@@ -80,9 +80,9 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     projectors: Vec<ProjectorReg>,
     snapshot_policy: Option<SnapshotPolicy>,
 ) -> io::Result<BuiltAggregateRuntime> {
-    let driver = DatabaseDriver::from_env();
-    let db_url = crate::helpers::config::database_url();
-    let stores = es_stack::build_stores(driver, &db_url)
+    // Validated by `ArcAppBuilder::serve` before any registration is built.
+    let database = DatabaseConfig::from_env()?;
+    let stores = es_stack::build_stores(database.driver, &database.url)
         .await
         .map_err(|error| io::Error::other(format!("failed to initialize stores: {error}")))?;
     let read_model_store = stores.read_model_store.clone();
@@ -196,6 +196,7 @@ pub(crate) fn ensure_supplied_stack_event_bus(aggregate_type: &str) -> io::Resul
 
 /// Starts the Actix-Web HTTP server with every registered aggregate.
 pub(crate) async fn run(
+    database: DatabaseConfig,
     app_url: String,
     app_port: u16,
     registrations: Vec<AggregateRegistration>,
@@ -258,8 +259,16 @@ pub(crate) async fn run(
     let login_rate_limiter = rate_limit::create_rate_limiter();
     let global_rate_limiter = rate_limit::create_global_rate_limiter();
 
-    let driver = DatabaseDriver::from_env();
+    let driver = database.driver;
     info!(driver = driver.as_str(), "Selected database driver");
+    if driver == DatabaseDriver::Postgres
+        && env::var("ACCESS_LOG_DRIVER").is_ok_and(|value| value == "sqlite")
+    {
+        warn!(
+            "ACCESS_LOG_DRIVER=sqlite keeps the durable access journal in a SQLite file \
+             although this application stores everything else in PostgreSQL"
+        );
+    }
 
     // Check every supplied stack before any registration builds or connects to
     // NATS, so the error does not depend on registration order.
@@ -284,19 +293,8 @@ pub(crate) async fn run(
         crate::helpers::access_log_config::build_access_logger(|key| env::var(key).ok()).await?;
     let access_logger_data = web::Data::from(access_logger);
 
-    // Server-side JWT session registry. SQLite-only today; under a non-SQLite
-    // primary driver it keeps its own local SQLite database.
-    let session_db_url = crate::helpers::config::session_store_url(driver);
-    if !driver.is_file_backed() {
-        warn!(
-            session_db_url = session_db_url,
-            "JWT session registry is SQLite-backed; Postgres session store is not yet implemented"
-        );
-    }
-    let session_store_impl = SqliteSessionStore::new(&session_db_url)
-        .await
-        .expect("Failed to init session store");
-    let session_store: Arc<dyn SessionStore> = Arc::new(session_store_impl);
+    // Server-side JWT session registry, kept in the application's one database.
+    let session_store = build_session_store(&database).await?;
     let session_store_data = web::Data::from(session_store);
 
     HttpServer::new(move || {
@@ -364,6 +362,36 @@ pub(crate) async fn run(
     .bind((app_url, app_port))?
     .run()
     .await
+}
+
+/// The JWT session registry for the resolved backend.
+async fn build_session_store(database: &DatabaseConfig) -> io::Result<Arc<dyn SessionStore>> {
+    let failed = |error: arc_core::session::SessionStoreError| {
+        io::Error::other(format!(
+            "failed to initialize the JWT session store: {error}"
+        ))
+    };
+    match database.driver {
+        DatabaseDriver::Sqlite => Ok(Arc::new(
+            SqliteSessionStore::new(&database.url)
+                .await
+                .map_err(failed)?,
+        )),
+        #[cfg(feature = "postgres")]
+        DatabaseDriver::Postgres => {
+            let store = arc_es_postgres::PostgresSessionStore::new(&database.url)
+                .await
+                .map_err(failed)?;
+            store.initialize_schema().await.map_err(failed)?;
+            Ok(Arc::new(store))
+        }
+        #[cfg(not(feature = "postgres"))]
+        DatabaseDriver::Postgres => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "DATABASE_URL is a PostgreSQL URL, but this binary was built without the \
+             `postgres` cargo feature",
+        )),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

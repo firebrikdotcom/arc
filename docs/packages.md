@@ -1,7 +1,9 @@
 # Published Packages
 
-The latest published package version is **0.9.5**. Source version **0.9.6** (prepared,
-not yet published) adds the `arc console` write helpers `dispatch` and `dispatch_with`;
+The latest published package version is **0.10.0**. Source version **0.10.0** adds `arc new --database sqlite|postgres`, which makes a generated
+application entirely SQLite or entirely PostgreSQL, PostgreSQL support in `arc-auth-db`
+(`postgres` feature) and a PostgreSQL JWT session store;
+0.9.6 adds the `arc console` write helpers `dispatch` and `dispatch_with`;
 0.9.5 adds the `arc console` command, an irust REPL prepared for an application;
 0.9.4 fixes a stall of the first read on a new `arc-es-sqlite` connection under
 nonstop commits; 0.9.3 removes
@@ -15,10 +17,10 @@ adds the headless `arc-stack` and native `arc-ffi` adapters, and adds native And
 scaffolding with `arc new <name> --android`. Install the latest published CLI from crates.io:
 
 ```bash
-cargo install arc-web-cli --version 0.9.5 --locked --force
+cargo install arc-web-cli --version 0.10.0 --locked --force
 ```
 
-All fourteen matching 0.9.5 packages are published to crates.io. `arc-stack` and
+All fourteen matching 0.10.0 packages are published to crates.io. `arc-stack` and
 `arc-ffi` first joined the lockstep package set in 0.9.0. Generated
 applications resolve the same framework and authentication-plugin versions.
 Version 0.8.11 gives the generated admin layout a collapsible navigation rail
@@ -46,7 +48,7 @@ Generated applications use published crates; they do not depend on an Arc reposi
 | `arc-es-postgres` | Optional Postgres stores |
 | `arc-es-nats` | Optional NATS JetStream event publishing for Arc's distributed topology |
 | `arc-auth-core` | Identity and authorization contracts |
-| `arc-auth-db` | SQLite identity and role provider |
+| `arc-auth-db` | SQLite or PostgreSQL (`postgres` feature) identity and role provider |
 | `arc-auth-session` | Browser session authentication protocol and guard |
 | `arc-auth-admin` | Sign-in, profile, password, and user-management UI |
 | `arc-auth-jwt` | API token issuance and JWT guard |
@@ -63,8 +65,8 @@ The CLI writes normal Cargo dependencies:
 
 ```toml
 [dependencies]
-arc-core = "0.9.5"
-arc-web = "0.9.5"
+arc-core = "0.10.0"
+arc-web = "0.10.0"
 ```
 
 You may create the same application manually, but then you must also supply the environment bootstrap, migrations, aggregate, routes, and runtime entry point that the CLI normally generates.

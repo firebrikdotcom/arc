@@ -14,14 +14,18 @@ sqlite = ["dep:arc-es-sqlite"]
 postgres = ["dep:arc-es-postgres"]
 
 [dependencies]
-arc-core = { path = "../arc-core", version = "0.9.6" }
-arc-es-sqlite = { path = "../arc-es-sqlite", version = "0.9.6", optional = true }
-arc-es-postgres = { path = "../arc-es-postgres", version = "0.9.6", optional = true }
+arc-core = { path = "../arc-core", version = "0.10.0" }
+arc-es-sqlite = { path = "../arc-es-sqlite", version = "0.10.0", optional = true }
+arc-es-postgres = { path = "../arc-es-postgres", version = "0.10.0", optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
+serial_test.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 diesel = { workspace = true, features = ["sqlite"] }
 libsqlite3-sys.workspace = true
+# Live Postgres test of event signing through `build_stores` (postgres feature).
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true

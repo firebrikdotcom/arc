@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ensures the canonical Docsify guide and roadmap retain current release and routing facts.
+# Ensures the canonical Docsify guide retains current release and routing facts.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,10 +29,11 @@ forbid() {
   fi
 }
 
-require "**Current development version:** $VERSION" progress.md "roadmap development version"
-PUBLISHED_VERSION="$(sed -n 's/^\*\*Latest published version:\*\* \([0-9][0-9.]*\)$/\1/p' progress.md)"
+# The development version is the workspace version; the published version is
+# the one docs/packages.md names (progress.md is a local, untracked file).
+PUBLISHED_VERSION="$(sed -n 's/^The latest published package version is \*\*\([0-9][0-9.]*\)\*\*.*$/\1/p' docs/packages.md | head -n 1)"
 if [[ ! "$PUBLISHED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Invalid latest published version in progress.md" >&2
+  echo "Invalid latest published version in docs/packages.md" >&2
   exit 1
 fi
 if [[ "$(printf '%s\n' "$VERSION" "$PUBLISHED_VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
@@ -45,8 +46,6 @@ require "arc-core = \"$PUBLISHED_VERSION\"" docs/packages.md "published dependen
 require "arc-web = \"$PUBLISHED_VERSION\"" docs/packages.md "published dependency example"
 require "The routing generator, config" docs/packages.md "implemented routing overview"
 require "routing integration suite publishes through" docs/event-handlers.md "routing integration coverage"
-require "[x] NATS → Benthos → Arc-owned projection integration suite." progress.md "completed routing integration roadmap item"
-require "[x] Generated-pipeline freshness and Redpanda Connect lint CI gates." progress.md "completed routing CI roadmap item"
 
 # The completed routing claims must continue to point at real implementation
 # artifacts, rather than merely agree with each other.
@@ -56,10 +55,9 @@ require "make benthos-config-check" .github/workflows/ci.yml "Benthos freshness 
 
 forbid "NATS publishing and Benthos (Redpanda Connect) event routing are still being completed" docs "obsolete routing work-in-progress claim"
 forbid "The remaining routing integration test should publish" docs "obsolete routing test claim"
-forbid "Benthos (Redpanda Connect) routing remain work in progress" progress.md "obsolete roadmap routing claim"
 
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
-echo "check-documentation-freshness: OK — v$VERSION documentation and routing status match source."
+echo "check-documentation-freshness: OK: v$VERSION documentation and routing status match source."

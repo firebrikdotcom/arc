@@ -17,18 +17,19 @@ path = "src/lib.rs"
 default = ["sqlite"]
 sqlite = []
 nats = ["dep:arc-es-nats"]
-postgres = ["arc-stack/postgres"]
+postgres = ["arc-stack/postgres", "dep:arc-es-postgres"]
 # Exposes test-only helpers (e.g. connection-pool reset) to downstream crates
 # that need them in their own test suites.
 test-utils = []
 
 [dependencies]
-arc-auth-core = { path = "../arc-auth-core", version = "0.9.6" }
+arc-auth-core = { path = "../arc-auth-core", version = "0.10.0" }
 # Workspace crates
-arc-core = { path = "../arc-core", version = "0.9.6" }
-arc-stack = { path = "../arc-stack", version = "0.9.6", default-features = false, features = ["sqlite"] }
-arc-es-sqlite = { path = "../arc-es-sqlite", version = "0.9.6" }
-arc-es-nats = { path = "../arc-es-nats", version = "0.9.6", optional = true }
+arc-core = { path = "../arc-core", version = "0.10.0" }
+arc-stack = { path = "../arc-stack", version = "0.10.0", default-features = false, features = ["sqlite"] }
+arc-es-sqlite = { path = "../arc-es-sqlite", version = "0.10.0" }
+arc-es-nats = { path = "../arc-es-nats", version = "0.10.0", optional = true }
+arc-es-postgres = { path = "../arc-es-postgres", version = "0.10.0", optional = true }
 
 # Web framework
 actix-web.workspace = true
@@ -79,5 +80,5 @@ async-trait.workspace = true
 libsqlite3-sys.workspace = true
 
 [dev-dependencies]
-arc-core = { path = "../arc-core", version = "0.9.6", features = ["test-utils"] }
+arc-core = { path = "../arc-core", version = "0.10.0", features = ["test-utils"] }
 serial_test.workspace = true

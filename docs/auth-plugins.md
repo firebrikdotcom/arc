@@ -64,13 +64,44 @@ The database identity provider owns conventional `users`, `roles`, `user_roles`,
 `browser_sessions` tables, created idempotently by `make setup`. This plugin-owned schema is
 separate from event-sourced application aggregates.
 
-SQLite is the default. For PostgreSQL, enable the crate's `postgres` feature (it links libpq) and
-point `DATABASE_URL` at a `postgres://` or `postgresql://` URL; the backend follows the URL scheme:
+The tables live in the application's one database, SQLite or PostgreSQL, whichever the
+application was created with (`arc new --database`, see
+[ADR 0005](architecture-decisions/0005-single-database-backend-per-app.md)).
+`DbIdentityPlugin::new(url)` and `DbIdentityStore::new(url)` choose the backend from the URL:
+`postgres://` or `postgresql://` (any case) is PostgreSQL, a path or `file:` URL is
+SQLite, and any other scheme is rejected. Generated applications register the plugin with the
+application's resolved URL, `DbIdentityPlugin::new(arc_web::helpers::config::database_url())`.
+
+PostgreSQL needs the crate's `postgres` cargo feature (off by default; it uses Diesel's libpq
+driver, so the libpq client library must be installed to build). `arc plugin add auth-db` and the
+bundles enable it automatically in an application created with `--database postgres`; by hand:
 
 ```toml
-arc-auth-db = { version = "0.9", features = ["postgres"] }
-arc-web = { version = "0.9", features = ["postgres"] }
+arc-auth-db = { version = "0.10.0", features = ["postgres"] }
+arc-web = { version = "0.10.0", features = ["postgres"] }
 ```
+
+Without the feature, a PostgreSQL URL is never opened as a SQLite file: setup fails with an
+`Unsupported` error naming the `postgres` cargo feature.
+
+Setup checks `DATABASE_DRIVER` with Arc's shared resolver before connecting: when set and
+non-empty it must be `sqlite`, `postgres`, `postgresql` or `pg` and name the same backend as the
+URL, otherwise setup fails (`DATABASE_DRIVER=postgres does not match DATABASE_URL, which names a
+sqlite database; set both to the same backend`). Concurrent first-time runs create exactly one
+first administrator: setup reads the administrator values (environment or prompt) first, then
+checks for users and inserts the administrator in one serialized write (SQLite `BEGIN IMMEDIATE`,
+PostgreSQL an advisory transaction lock). Every SQLite connection sets `PRAGMA busy_timeout =
+5000`, and a browser login checks the password before it takes the write lock, so overlapping
+logins and setups wait for each other instead of failing with `database is locked`.
+
+The PostgreSQL DDL is exported for applications that manage their schema themselves:
+
+| Constant | Creates |
+|---|---|
+| `arc_auth_db::POSTGRES_IDENTITY_ROLES_MIGRATION` | `users`, `roles`, `user_roles`, and the seeded `admin` and `user` roles |
+| `arc_auth_db::POSTGRES_BROWSER_SESSIONS_MIGRATION` | `browser_sessions` |
+
+Both are idempotent (`IF NOT EXISTS`); `DbIdentityPlugin` setup applies them for you.
 
 | Variable | Purpose |
 |---|---|
@@ -84,6 +115,11 @@ Passwords use Argon2. Arc does not impose a length rule, so local development bo
 registration can use a deliberately simple password; choose a strong unique password for any
 deployed application. Emails are normalized and unique. The final active administrator cannot be
 deactivated or stripped of the `admin` role.
+
+Known limitation (follow-up): the identity store opens a new database connection for every call,
+with no connection pool, and runs its queries and the Argon2 check synchronously on the Actix
+worker thread that handles the request. This is adequate for admin and login traffic; heavy
+authentication load would need a pooled, off-worker store.
 
 ## `arc-auth-session`
 
