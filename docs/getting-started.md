@@ -4,7 +4,7 @@ Create a self-contained application without cloning the Arc repository.
 
 ## Requirements
 
-- Stable Rust
+- Stable Rust 1.94 or newer
 - `make`
 - SQLite development libraries (default backend), or for `--database postgres`
   the libpq client library (`libpq-dev` on Debian/Ubuntu, `postgresql-libs` on

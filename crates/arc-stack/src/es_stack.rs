@@ -306,6 +306,7 @@ mod postgres_tests {
         use arc_core::event::{Event, NewEvent};
         use arc_core::event_store::VersionCheck;
         use sqlx_core::row::Row;
+        use sqlx_core::sql_str::AssertSqlSafe;
         use sqlx_postgres::PgPoolOptions;
 
         let Ok(base) = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL") else {
@@ -317,7 +318,7 @@ mod postgres_tests {
             .await
             .unwrap();
         let schema = format!("arc_stack_signing_{}", uuid::Uuid::new_v4().simple());
-        sqlx_core::raw_sql::raw_sql(&format!("CREATE SCHEMA {schema}"))
+        sqlx_core::raw_sql::raw_sql(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -349,13 +350,13 @@ mod postgres_tests {
             .await
             .unwrap();
 
-        let rows = sqlx_core::query::query(&format!(
+        let rows = sqlx_core::query::query(AssertSqlSafe(format!(
             "SELECT integrity_signature, integrity_key_id FROM {schema}.events"
-        ))
+        )))
         .fetch_all(&admin)
         .await
         .unwrap();
-        sqlx_core::raw_sql::raw_sql(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx_core::raw_sql::raw_sql(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();

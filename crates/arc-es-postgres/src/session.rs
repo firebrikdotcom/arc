@@ -187,10 +187,13 @@ mod tests {
     impl Isolated {
         async fn drop_schema(self) {
             self.store.pool.close().await;
-            sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
-                .execute(&self.admin)
-                .await
-                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema
+            )))
+            .execute(&self.admin)
+            .await
+            .unwrap();
         }
     }
 
@@ -202,7 +205,7 @@ mod tests {
             .await
             .unwrap();
         let schema = format!("arc_session_test_{}", Uuid::new_v4().simple());
-        sqlx::raw_sql(&format!("CREATE SCHEMA {schema}"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();

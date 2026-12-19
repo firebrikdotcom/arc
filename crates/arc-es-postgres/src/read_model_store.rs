@@ -1,9 +1,10 @@
 //! # Postgres Read Model Store
 //!
-//! Implementation of [`ReadModelStore`] backed by an [`sqlx::PgPool`]. Mirrors
-//! the SQLite store's contract: every projection table has the standard
-//! projection shape `(id TEXT PK, version BIGINT, data JSONB)`, and writes are
-//! version-gated so replay and at-least-once delivery converge.
+//! Implementation of [`ReadModelStore`] backed by an
+//! [`sqlx::PgPool`](sqlx_postgres::PgPool). Mirrors the SQLite store's contract:
+//! every projection table has the standard projection shape
+//! `(id TEXT PK, version BIGINT, data JSONB)`, and writes are version-gated so
+//! replay and at-least-once delivery converge.
 //!
 //! ## Idempotency
 //!

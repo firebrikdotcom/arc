@@ -2,6 +2,7 @@
 name = "arc-web"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 description = "Arc framework runtime: Actix/Tera web machinery, event-sourcing wiring, and the application builder seam."
 readme = "../../README.md"

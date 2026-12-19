@@ -100,7 +100,7 @@ executed in the scoped verifier, rather than rerunning the entire runner on a co
 ## Master integration validation — v0.8.7 (2026-09-13)
 
 The four security workstreams are merged into `master`. Verification runs in a
-project-scoped Docker Compose environment with Rust 1.90, PostgreSQL 16, a real
+project-scoped Docker Compose environment with Rust 1.94, PostgreSQL 16, a real
 NATS server and Redpanda Connect, and Chromium. Workspace artifacts were rebuilt
 before the combined test run.
 
@@ -130,7 +130,7 @@ not claim remote CI, package publication, or resolution of all threat-model risk
 Three further security workstreams — bounded collection reads, the durable SQLite
 read-audit journal, and durable browser-session invalidation — were merged one at a
 time, each with an explicit merge commit and a full cumulative verification pass in
-a project-scoped Docker Compose environment (Rust 1.90, PostgreSQL 16, a real NATS
+a project-scoped Docker Compose environment (Rust 1.94, PostgreSQL 16, a real NATS
 server and Redpanda Connect, Chromium).
 
 - `cargo test --locked --workspace --all-features`: 301 passed, 0 failed; the 12
