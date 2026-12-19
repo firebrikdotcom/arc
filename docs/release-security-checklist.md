@@ -51,8 +51,8 @@ until verified. This document records required work; it does not approve a relea
   payload minimization and absence of SQL/database outputs.
 - [ ] Apply broker TLS/authentication and publish/consume/DLQ subject ACLs; keep broker monitoring,
   Benthos metrics and internal projection routes private. Validate denied clients and destinations.
-- [ ] Review event/DLQ/log/backup data exposure and retention. Verify Postgres deployments persist
-  and protect the separate SQLite JWT-session database, including multi-instance consistency.
+- [ ] Review event/DLQ/log/backup data exposure and retention. Verify the `jwt_sessions` revocation
+  table in the application database is persisted and backed up, including multi-instance consistency.
 
 ## Existing automated checks
 
