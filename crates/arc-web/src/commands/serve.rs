@@ -789,4 +789,235 @@ mod tests {
             .unwrap()
             .is_some());
     }
+
+    // ---- build_session_store ----
+
+    fn jwt_record(expires_at_us: i64) -> arc_core::session::SessionRecord {
+        arc_core::session::SessionRecord {
+            jti: uuid::Uuid::new_v4(),
+            actor_id: format!("actor-{}", uuid::Uuid::new_v4().simple()),
+            created_at_us: 1,
+            expires_at_us,
+            revoked_at_us: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_store_sqlite_is_backed_by_the_configured_file() {
+        use diesel::connection::SimpleConnection;
+        use diesel::{Connection, SqliteConnection};
+
+        let dir = std::env::temp_dir().join(format!(
+            "arc-serve-session-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.sqlite");
+        let url = path.to_string_lossy().into_owned();
+
+        // The SQLite store uses the migration-owned jwt_sessions table. arc-web
+        // embeds no migrations, so create it with the same DDL as
+        // migrations/2026-04-26-000002_create_jwt_sessions/up.sql. The DDL is
+        // inline because a packaged crate cannot read files outside itself.
+        {
+            let mut conn = SqliteConnection::establish(&url).unwrap();
+            conn.batch_execute(
+                "CREATE TABLE jwt_sessions (
+                    jti TEXT NOT NULL PRIMARY KEY,
+                    actor_id TEXT NOT NULL,
+                    created_at_us BIGINT NOT NULL,
+                    expires_at_us BIGINT NOT NULL,
+                    revoked_at_us BIGINT
+                );
+                CREATE INDEX idx_jwt_sessions_actor_id ON jwt_sessions(actor_id);
+                CREATE INDEX idx_jwt_sessions_expires_at ON jwt_sessions(expires_at_us);",
+            )
+            .unwrap();
+        }
+
+        let database = DatabaseConfig::resolve(Some("sqlite"), Some(&url)).unwrap();
+        assert_eq!(database.driver, DatabaseDriver::Sqlite);
+        let store = build_session_store(&database).await.unwrap();
+        let record = jwt_record(10);
+        store.record_session(record.clone()).await.unwrap();
+        assert!(store.is_valid(record.jti, 2).await.unwrap());
+
+        // A second store opened on the same file sees the row, so the
+        // registry lives in that file.
+        let reopened = build_session_store(&database).await.unwrap();
+        reopened.revoke(record.jti, 3).await.unwrap();
+        assert!(!store.is_valid(record.jti, 4).await.unwrap());
+        drop((store, reopened));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "postgres")]
+    mod session_store_postgres {
+        use super::*;
+        use sqlx_core::row::Row;
+        use sqlx_core::sql_str::AssertSqlSafe;
+        use sqlx_postgres::PgPoolOptions;
+
+        /// A fresh schema that is dropped (CASCADE) when the guard goes out of
+        /// scope, including when an assertion panics.
+        struct Schema {
+            base: String,
+            name: String,
+        }
+
+        impl Schema {
+            async fn create(base: &str) -> Self {
+                let admin = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(base)
+                    .await
+                    .unwrap();
+                let name = format!("arc_serve_session_{}", uuid::Uuid::new_v4().simple());
+                sqlx_core::raw_sql::raw_sql(AssertSqlSafe(format!("CREATE SCHEMA {name}")))
+                    .execute(&admin)
+                    .await
+                    .unwrap();
+                admin.close().await;
+                Self {
+                    base: base.to_string(),
+                    name,
+                }
+            }
+
+            /// The base URL confined to this schema through `search_path`.
+            fn url(&self) -> String {
+                let separator = if self.base.contains('?') { '&' } else { '?' };
+                format!(
+                    "{}{separator}options=-csearch_path%3D{}",
+                    self.base, self.name
+                )
+            }
+
+            async fn jwt_sessions_exists(&self, in_schema: &str) -> bool {
+                let admin = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&self.base)
+                    .await
+                    .unwrap();
+                let row = sqlx_core::query::query(
+                    "SELECT count(*) FROM information_schema.tables \
+                     WHERE table_schema = $1 AND table_name = 'jwt_sessions'",
+                )
+                .bind(in_schema.to_string())
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+                admin.close().await;
+                row.get::<i64, _>(0) == 1
+            }
+        }
+
+        impl Drop for Schema {
+            fn drop(&mut self) {
+                let base = self.base.clone();
+                let name = self.name.clone();
+                // Drop can run while a test runtime is active or unwinding, so
+                // clean up on a separate thread with its own runtime.
+                let _ = std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            let admin = PgPoolOptions::new()
+                                .max_connections(1)
+                                .connect(&base)
+                                .await
+                                .unwrap();
+                            sqlx_core::raw_sql::raw_sql(AssertSqlSafe(format!(
+                                "DROP SCHEMA IF EXISTS {name} CASCADE"
+                            )))
+                            .execute(&admin)
+                            .await
+                            .unwrap();
+                            admin.close().await;
+                        });
+                })
+                .join();
+            }
+        }
+
+        fn test_url() -> Option<String> {
+            std::env::var("ARC_POSTGRES_TEST_DATABASE_URL").ok()
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn session_store_postgres_creates_and_uses_jwt_sessions() {
+            let Some(base) = test_url() else { return };
+            let schema = Schema::create(&base).await;
+            let database = DatabaseConfig::resolve(Some("postgres"), Some(&schema.url())).unwrap();
+            assert_eq!(database.driver, DatabaseDriver::Postgres);
+
+            let store = build_session_store(&database).await.unwrap();
+            assert!(
+                schema.jwt_sessions_exists(&schema.name).await,
+                "jwt_sessions was not created in the Postgres schema"
+            );
+            let record = jwt_record(i64::MAX);
+            store.record_session(record.clone()).await.unwrap();
+            assert!(store.is_valid(record.jti, 2).await.unwrap());
+            store.revoke(record.jti, 3).await.unwrap();
+
+            // A second store built through the same URL sees the revocation:
+            // the registry is the Postgres table, not process-local state,
+            // and building twice is idempotent.
+            let reopened = build_session_store(&database).await.unwrap();
+            assert!(!reopened.is_valid(record.jti, 4).await.unwrap());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn session_store_postgres_never_creates_a_sqlite_file() {
+            let Some(base) = test_url() else { return };
+            let schema = Schema::create(&base).await;
+            let database = DatabaseConfig::resolve(Some("postgres"), Some(&schema.url())).unwrap();
+
+            let dir = std::env::temp_dir().join(format!(
+                "arc-serve-session-sidecar-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let retired = dir.join("sessions.sqlite");
+            let relative_default = std::path::Path::new("database/sessions.sqlite");
+            let relative_existed = relative_default.exists();
+
+            // Retired configuration: it must have no effect.
+            std::env::set_var("SESSION_DATABASE_URL", &retired);
+            let result = build_session_store(&database).await;
+            std::env::remove_var("SESSION_DATABASE_URL");
+
+            let sqlite_created = retired.exists();
+            let dir_entries = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+            let relative_now = relative_default.exists();
+            let _ = std::fs::remove_dir_all(&dir);
+            result.unwrap();
+            assert!(!sqlite_created, "created {}", retired.display());
+            assert_eq!(dir_entries, 0);
+            assert_eq!(
+                relative_now, relative_existed,
+                "the relative default sessions.sqlite appeared"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    #[tokio::test]
+    async fn session_store_postgres_without_the_feature_is_unsupported() {
+        // `DatabaseConfig::resolve` rejects this combination itself, so flip
+        // the public driver field to reach the factory's own guard.
+        let mut database = DatabaseConfig::resolve(Some("sqlite"), Some("unused.sqlite")).unwrap();
+        database.driver = DatabaseDriver::Postgres;
+        let error = match build_session_store(&database).await {
+            Ok(_) => panic!("disabled PostgreSQL unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("postgres"), "{error}");
+    }
 }
