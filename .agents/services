@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+#
+# The development stack without Docker, for a Firebrik hosted server.
+#
+#   .agents/services up        Postgres (when installed) and the app on 127.0.0.1:8080
+#   .agents/services down      stop the app, leave Postgres running
+#   .agents/services restart   down, then up
+#   .agents/services db-start | db-stop
+#   .agents/services stop-all  everything, Postgres included
+#   .agents/services status
+#   .agents/services logs [web|postgres]
+#
+# Everything is safe to run twice. Nothing here is supervised: a hosted server
+# has no systemd, so `.agents/resume` calls `up` on every boot and wake.
+#
+# Every process is detached with all three standard streams redirected. The
+# runner that calls `.agents/resume` reads its output through a pipe and waits
+# for that pipe to close, so one inherited descriptor would hang it for good.
+#
+# Secrets are read from ~/.env at start, as real environment variables, which
+# the app prefers over the checkout's .env. They are never copied into the
+# checkout.
+set -euo pipefail
+# shellcheck source=lib.sh source-path=SCRIPTDIR
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+mkdir -p "$RUN_DIR" "$LOG_DIR"
+chmod 700 "$RUN_DIR"
+
+# ------------------------------------------------------------------ processes
+
+# A pid file alone is not proof: after a restart the number may belong to
+# anything. Each service carries its name in its environment, and that is what
+# is checked.
+alive() {
+  local pid
+  pid=$(cat "$RUN_DIR/$1.pid" 2>/dev/null) || return 1
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  local env
+  env=$({ tr '\0' '\n' < "/proc/$pid/environ"; } 2>/dev/null || :)
+  if [ -n "$env" ]; then
+    printf '%s\n' "$env" | grep -x "ARC_SERVICE=$1" >/dev/null
+    return
+  fi
+  # A sandbox that does not show a process's environment: the command line
+  # recorded at start has to match instead. Anything else is not ours.
+  [ -s "$RUN_DIR/$1.cmd" ] && cmp -s "$RUN_DIR/$1.cmd" "/proc/$pid/cmdline"
+}
+
+# start NAME DIR COMMAND...   (extra environment comes from service_env)
+start() {
+  local name=$1 dir=$2
+  shift 2
+  if alive "$name"; then return 0; fi
+  (
+    cd "$dir"
+    set -a
+    # shellcheck disable=SC1091
+    if [ -r "$HOME/.env" ]; then . "$HOME/.env"; fi
+    set +a
+    # After ~/.env, so the values a service pins win over a customer's.
+    if declare -F service_env >/dev/null; then service_env; fi
+    export ARC_SERVICE=$name
+    close_inherited
+    # shellcheck disable=SC2016 # expands in the child shell
+    exec setsid nohup bash -c 'echo $$ > "$0"; exec "$@"' "$RUN_DIR/$name.pid" "$@" \
+      >> "$LOG_DIR/$name.log" 2>&1 < /dev/null
+  ) &
+  local _ pid
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if alive "$name"; then
+      pid=$(cat "$RUN_DIR/$name.pid")
+      # Once the wrapper has become the service itself.
+      sleep 0.3
+      cat "/proc/$pid/cmdline" > "$RUN_DIR/$name.cmd" 2>/dev/null || :
+      return 0
+    fi
+    sleep 0.2
+  done
+  say "$name did not start; see $LOG_DIR/$name.log" >&2
+  return 1
+}
+
+stop() {
+  local pid
+  if alive "$1"; then
+    pid=$(cat "$RUN_DIR/$1.pid")
+    # The whole session, in case the service forked.
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || :
+    local _
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      alive "$1" || break
+      sleep 0.3
+    done
+    if alive "$1"; then kill -KILL -- "-$pid" 2>/dev/null || :; fi
+  fi
+  rm -f "$RUN_DIR/$1.pid" "$RUN_DIR/$1.cmd" "$RUN_DIR/$1.id"
+}
+
+# wait_http URL INSTANCE_ID
+# A 200 alone could come from an old server still holding the port. The app
+# echoes ARC_INSTANCE_ID as X-Arc-Instance-Id, so only the process this script
+# started can answer with the value it was given.
+wait_http() {
+  local _ got
+  for _ in $(seq 1 60); do
+    got=$(curl -fsS -o /dev/null -D - --max-time 2 "$1" 2>/dev/null \
+      | tr -d '\r' | sed -n 's/^[Xx]-[Aa]rc-[Ii]nstance-[Ii]d: *//p') || got=
+    if [ -n "$got" ] && [ "$got" = "$2" ]; then return 0; fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------- postgres
+
+db_ready() { "$PG_BIN/pg_isready" -q -h 127.0.0.1 -p "$DB_PORT"; }
+
+db_start() {
+  [ -x "$PG_BIN/pg_ctl" ] || fail "PostgreSQL $PG_VERSION is not installed (ARC_SETUP_SKIP=postgres?)"
+  [ -s "$PG_DATA/PG_VERSION" ] || fail "no database at $PG_DATA; run .agents/setup"
+  if db_ready; then return 0; fi
+  # A template is a copy of a stopped disk, and a server can lose power: the
+  # pid file may name a process that is not Postgres any more.
+  local pid
+  pid=$(head -n 1 "$PG_DATA/postmaster.pid" 2>/dev/null || :)
+  if [ -n "$pid" ] && [ "$(cat "/proc/$pid/comm" 2>/dev/null || :)" != postgres ]; then
+    rm -f "$PG_DATA/postmaster.pid" "$RUN_DIR/.s.PGSQL.$DB_PORT" "$RUN_DIR/.s.PGSQL.$DB_PORT.lock"
+  fi
+  if ! "$PG_BIN/pg_ctl" -D "$PG_DATA" status >/dev/null 2>&1; then
+    (
+      close_inherited
+      "$PG_BIN/pg_ctl" -D "$PG_DATA" -l "$LOG_DIR/postgres.log" -w -t 60 \
+        -o "-c unix_socket_directories=$RUN_DIR" start >/dev/null
+    )
+  fi
+  local _
+  for _ in $(seq 1 60); do
+    if db_ready; then return 0; fi
+    sleep 0.5
+  done
+  say "Postgres did not become ready; see $LOG_DIR/postgres.log" >&2
+  return 1
+}
+
+db_stop() {
+  [ -x "$PG_BIN/pg_ctl" ] && [ -s "$PG_DATA/PG_VERSION" ] || return 0
+  if "$PG_BIN/pg_ctl" -D "$PG_DATA" status >/dev/null 2>&1; then
+    "$PG_BIN/pg_ctl" -D "$PG_DATA" -m fast -w stop >/dev/null
+  fi
+}
+
+# ------------------------------------------------------------------------ web
+
+BIN=$ROOT/target/debug/arc
+
+up() {
+  [ -x "$BIN" ] || fail "$BIN is missing; run .agents/setup"
+  [ -f "$ROOT/dist/.vite/manifest.json" ] || [ -f "$ROOT/dist/manifest.json" ] \
+    || fail "dist/ is not built; run .agents/setup"
+  app_binary || fail "target/debug/arc is arc-cli and relinking the app failed; see $LOG_DIR/build.log"
+  if postgres_installed; then db_start; fi
+  # A fresh marker for a fresh process; the running one keeps its own.
+  if ! alive web || [ ! -s "$RUN_DIR/web.id" ]; then
+    stop web
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$RUN_DIR/web.id"
+  fi
+  local id
+  id=$(cat "$RUN_DIR/web.id")
+  # The app always runs on the SQLite database setup migrated, on loopback,
+  # whatever the server's variables say. Every other variable in ~/.env
+  # (SECRET_KEY, JWT_SECRET, ...) reaches it as is.
+  service_env() {
+    export APP_URL=$WEB_HOST APP_PORT=$WEB_PORT
+    export DATABASE_DRIVER=sqlite DATABASE_URL=$SQLITE_DB
+    export ARC_INSTANCE_ID=$id
+  }
+  start web "$ROOT" "$BIN" serve
+  unset -f service_env
+  wait_http "http://$WEB_HOST:$WEB_PORT/health" "$id" \
+    || { say "the app did not answer on :$WEB_PORT as the process started here; see $LOG_DIR/web.log" >&2; return 1; }
+}
+
+down() { stop web; }
+
+status() {
+  if [ -x "$PG_BIN/pg_ctl" ]; then
+    if db_ready; then say "postgres  running  127.0.0.1:$DB_PORT"; else say "postgres  stopped"; fi
+  else
+    say "postgres  not installed"
+  fi
+  if alive web; then say "web       running  pid $(cat "$RUN_DIR/web.pid")  http://$WEB_HOST:$WEB_PORT"
+  else say "web       stopped"; fi
+}
+
+case "${1:-}" in
+  up) up ;;
+  down) down ;;
+  restart) down; up ;;
+  db-start) db_start ;;
+  db-stop) db_stop ;;
+  stop-all) down; db_stop ;;
+  status) status ;;
+  logs)
+    if [ -n "${2:-}" ]; then exec tail -n 100 -f "$LOG_DIR/$2.log"; fi
+    exec tail -n 20 -f "$LOG_DIR"/*.log
+    ;;
+  *) fail "usage: .agents/services up|down|restart|db-start|db-stop|stop-all|status|logs [name]" ;;
+esac

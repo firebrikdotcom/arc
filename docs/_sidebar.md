@@ -41,6 +41,7 @@
   * [Event Handlers](event-handlers.md)
   * [Benthos DLQ and Redrive](benthos-dlq-redrive.md)
   * [Browser E2E Tests](e2e.md)
+  * [Firebrik Environment](firebrik-environment.md)
   * [Upgrading](upgrading.md)
   * [Publishing Crates](publishing-crates.md)
 

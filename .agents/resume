@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+#
+# Runs on every boot and every wake of a Firebrik hosted server started from
+# this repository's environment, after the server's secrets are in ~/.env.
+#
+# It installs nothing. A hosted server has no systemd, so nothing started by
+# `.agents/setup` is running: this gives the server its own session and JWT
+# keys on first boot, starts Postgres when it is installed, migrates the
+# SQLite database, starts the app on 127.0.0.1:8080, then checks that it
+# answers. On a wake everything is usually still running and every step is a
+# no-op.
+#
+# It exits non-zero when a check fails, which Firebrik shows as a failed resume
+# with this output. The server stays usable either way.
+#
+# See docs/firebrik-environment.md.
+set -uo pipefail
+# shellcheck source=lib.sh source-path=SCRIPTDIR
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+SERVICES=$ROOT/.agents/services
+failed=0
+ok() { say "ok    $*"; }
+bad() { say "FAIL  $*"; failed=1; }
+
+if ! command -v cargo >/dev/null 2>&1 || [ ! -x "$ROOT/target/debug/arc" ] \
+  || [ ! -d "$ROOT/dist" ] || [ ! -f "$ROOT/.env" ]; then
+  say "FAIL  this server was not built by .agents/setup; run it, then .agents/resume"
+  exit 1
+fi
+
+# One pair of keys per server, generated here because the template holds only
+# the placeholders of .env.example. A key that was already replaced is kept.
+# 128 hex characters: the session key must be at least 64 bytes.
+new_key() { od -An -N64 -tx1 /dev/urandom | tr -d ' \n'; }
+for key in SECRET_KEY JWT_SECRET; do
+  placeholder=$(env_value "$key" "$ROOT/.env.example")
+  if [ -n "$placeholder" ] && [ "$(env_value "$key" "$ROOT/.env")" = "$placeholder" ]; then
+    if sed -i "s/^$key=.*/$key=$(new_key)/" "$ROOT/.env"; then ok "generated this server's $key"
+    else bad "could not write $key to .env"; fi
+  fi
+done
+chmod 600 "$ROOT/.env"
+
+if postgres_installed; then
+  if "$SERVICES" db-start; then ok "Postgres on 127.0.0.1:$DB_PORT"
+  else bad "Postgres did not start ($LOG_DIR/postgres.log)"; fi
+  if [ "$("$PG_BIN/psql" -h "$RUN_DIR" -p "$DB_PORT" -U "$DB_USER" -X -q -d "$DB_NAME" \
+    -tAc 'select 1' 2>/dev/null)" = 1 ]; then ok "database $DB_NAME"
+  else bad "database $DB_NAME is not reachable"; fi
+fi
+
+# A pulled checkout may bring new migrations. Pinned to the local SQLite
+# database, as the app the services start is.
+mkdir -p "$LOG_DIR"
+if ! app_binary; then bad "target/debug/arc is arc-cli and relinking the app failed ($LOG_DIR/build.log)"; fi
+if (
+  cd "$ROOT" && close_inherited
+  clean_env env DATABASE_DRIVER=sqlite DATABASE_URL="$SQLITE_DB" target/debug/arc migrate \
+    >> "$LOG_DIR/migrate.log" 2>&1 < /dev/null
+); then ok "SQLite database $SQLITE_DB migrated"
+else bad "migrations failed ($LOG_DIR/migrate.log)"; fi
+
+if "$SERVICES" up; then ok "app on http://$WEB_HOST:$WEB_PORT"
+else bad "the app did not start ($LOG_DIR/web.log)"; fi
+
+"$SERVICES" status
+
+if [ "$failed" = 0 ]; then say "Ready."; else say "Not ready: see the FAIL lines above."; fi
+exit "$failed"

@@ -110,6 +110,8 @@ make serve
 
 Run `make deps-check` to verify the repository’s Rust, Node.js, SQLite, and OpenSSL requirements.
 
+To work on Arc on a hosted server instead, add this repository to Firebrik as an environment: see [Firebrik Environment](docs/firebrik-environment.md).
+
 ## Use another port
 
 Port `8080` must be free. If it is busy, edit `.env`:
