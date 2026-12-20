@@ -83,3 +83,6 @@ libsqlite3-sys.workspace = true
 [dev-dependencies]
 arc-core = { path = "../arc-core", version = "0.10.0", features = ["test-utils"] }
 serial_test.workspace = true
+# Live Postgres session-store tests isolate themselves in a fresh schema.
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true

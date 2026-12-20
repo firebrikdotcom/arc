@@ -365,4 +365,97 @@ mod tests {
         );
         t.drop_schema().await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_concurrent_initialization_is_safe() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        const ROUNDS: usize = 6;
+        const INSTANCES: usize = 12;
+
+        let Ok(url) = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL") else {
+            return;
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let mut failures = Vec::new();
+
+        for _ in 0..ROUNDS {
+            // Fresh schema each round, no table yet. Each instance has its
+            // own pool, like a separate process.
+            let schema = format!("arc_session_test_{}", Uuid::new_v4().simple());
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let options = PgConnectOptions::from_str(&url)
+                .unwrap()
+                .options([("search_path", schema.as_str())]);
+
+            // Connect every pool first, then release all initializations at
+            // once so they genuinely overlap.
+            let barrier = Arc::new(Barrier::new(INSTANCES));
+            let mut tasks = Vec::new();
+            for _ in 0..INSTANCES {
+                let options = options.clone();
+                let barrier = barrier.clone();
+                tasks.push(tokio::spawn(async move {
+                    let pool = PgPoolOptions::new()
+                        .max_connections(2)
+                        .connect_with(options)
+                        .await
+                        .unwrap();
+                    let store = PostgresSessionStore::with_pool(pool);
+                    barrier.wait().await;
+                    let result = store.initialize_schema().await;
+                    (store, result)
+                }));
+            }
+            let mut stores = Vec::new();
+            let mut round_failed = false;
+            for task in tasks {
+                let (store, result) = task.await.unwrap();
+                if let Err(e) = result {
+                    round_failed = true;
+                    failures.push(e.to_string());
+                }
+                stores.push(store);
+            }
+
+            let mut works = Ok(());
+            if !round_failed {
+                let id = Uuid::new_v4();
+                let s = &stores[0];
+                works = async {
+                    s.record_session(record(id, "alice")).await?;
+                    if !s.is_valid(id, 1_700_000_000_000_001).await? {
+                        return Err(SessionStoreError::Sink(
+                            "recorded session is not valid".into(),
+                        ));
+                    }
+                    Ok::<(), SessionStoreError>(())
+                }
+                .await;
+            }
+
+            for store in &stores {
+                store.pool.close().await;
+            }
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE"
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+            if let Err(e) = works {
+                failures.push(e.to_string());
+            }
+        }
+
+        assert!(failures.is_empty(), "concurrent init failed: {failures:?}");
+    }
 }
