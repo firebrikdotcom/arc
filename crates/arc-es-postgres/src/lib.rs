@@ -9,6 +9,8 @@ use arc_core::integrity::{EventSignature, HmacSha256Chain, IntegrityChain, Integ
 use arc_core::snapshot::Snapshot;
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
+#[cfg(test)]
+use sqlx::AssertSqlSafe;
 use sqlx::Row;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -279,7 +281,7 @@ impl EventRow {
 pub trait WriteGuard: Send + Sync + 'static {
     /// Decide whether the write transaction on `conn` may proceed.
     ///
-    /// `conn` is the type the `sqlx` 0.8 facade re-exports as `sqlx::PgConnection`,
+    /// `conn` is the type the `sqlx` 0.9 facade re-exports as `sqlx::PgConnection`,
     /// so implementations may keep spelling it that way.
     async fn check(&self, conn: &mut sqlx::PgConnection) -> EventStoreResult<()>;
 }
@@ -487,7 +489,8 @@ impl PostgresEventStore {
 
     /// Build a store from an existing pool. Lets tests share one pool with the
     /// read-model store against the same database. The pool is the type the `sqlx`
-    /// 0.8 facade re-exports as `sqlx::PgPool`.
+    /// 0.9 facade re-exports as `sqlx::PgPool`, so a pool built by an application
+    /// on `sqlx` 0.9 can be passed straight in.
     pub fn with_pool(pool: PgPool) -> Self {
         PostgresEventStore {
             pool,
@@ -1741,19 +1744,19 @@ mod tests {
         };
         let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap();
         let other_schema = format!("arc_jsonb_events_{}", std::process::id());
-        sqlx::query(&format!("CREATE SCHEMA {other_schema}"))
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {other_schema}")))
             .execute(store.pool())
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE {other_schema}.events (payload JSONB NOT NULL)"
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {other_schema}.events (payload) VALUES ('{{\"large\": 1000000000000000000}}'::jsonb)"
-        ))
+        )))
         .execute(store.pool())
         .await
         .unwrap();
@@ -1798,17 +1801,18 @@ mod tests {
         .fetch_one(store.pool())
         .await
         .unwrap();
-        let other_type: String = sqlx::query_scalar(
-            &format!("SELECT t.typname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = '{other_schema}.events'::regclass AND a.attname = 'payload' AND NOT a.attisdropped"),
-        )
+        let other_type: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT t.typname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = '{other_schema}.events'::regclass AND a.attname = 'payload' AND NOT a.attisdropped"
+        )))
         .fetch_one(store.pool())
         .await
         .unwrap();
-        let other_payload: serde_json::Value =
-            sqlx::query_scalar(&format!("SELECT payload FROM {other_schema}.events"))
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
+        let other_payload: serde_json::Value = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT payload FROM {other_schema}.events"
+        )))
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
         assert_eq!(target_type, "json");
         assert_eq!(
             other_type, "jsonb",
@@ -1821,7 +1825,7 @@ mod tests {
 
         target_store.pool().close().await;
         lock_pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {other_schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {other_schema} CASCADE")))
             .execute(store.pool())
             .await
             .unwrap();
@@ -2139,9 +2143,9 @@ mod tests {
                 .map_err(|e| EventStoreError::database(e.to_string()))?;
             self.txids.lock().unwrap().push(txid);
             if self.insert_marker {
-                sqlx::query(&format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "INSERT INTO {GUARD_SCRATCH} (id, epoch) VALUES (99, 0)"
-                ))
+                )))
                 .execute(&mut *conn)
                 .await
                 .map_err(|e| EventStoreError::database(e.to_string()))?;
@@ -2159,9 +2163,9 @@ mod tests {
     #[async_trait]
     impl WriteGuard for LockingGuard {
         async fn check(&self, conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "SELECT epoch FROM {GUARD_SCRATCH} WHERE id = 1 FOR SHARE"
-            ))
+            )))
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| EventStoreError::database(e.to_string()))?;
@@ -2185,25 +2189,27 @@ mod tests {
     }
 
     async fn create_guard_scratch(pool: &PgPool) {
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "DROP TABLE IF EXISTS {GUARD_SCRATCH};
              CREATE TABLE {GUARD_SCRATCH} (id INT PRIMARY KEY, epoch BIGINT NOT NULL);
              INSERT INTO {GUARD_SCRATCH} (id, epoch) VALUES (1, 1);"
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
     }
 
     async fn drop_guard_scratch(pool: &PgPool) {
-        sqlx::raw_sql(&format!("DROP TABLE IF EXISTS {GUARD_SCRATCH}"))
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS {GUARD_SCRATCH}"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn count_rows(pool: &PgPool, table: &str) -> i64 {
-        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+        sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
             .fetch_one(pool)
             .await
             .unwrap()
@@ -2535,9 +2541,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, EventStoreError::ConcurrencyConflict { .. }));
         assert_eq!(marking.txids.lock().unwrap().len(), 1);
-        let markers: i64 = sqlx::query_scalar(&format!(
+        let markers: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {GUARD_SCRATCH} WHERE id = 99"
-        ))
+        )))
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -2552,9 +2558,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let markers: i64 = sqlx::query_scalar(&format!(
+        let markers: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {GUARD_SCRATCH} WHERE id = 99"
-        ))
+        )))
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -2603,9 +2609,9 @@ mod tests {
             .execute(&mut impatient)
             .await
             .unwrap();
-        let blocked = sqlx::query(&format!(
+        let blocked = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {GUARD_SCRATCH} SET epoch = epoch + 1 WHERE id = 1"
-        ))
+        )))
         .execute(&mut impatient)
         .await
         .unwrap_err();
@@ -2623,9 +2629,9 @@ mod tests {
         let mut patient = sqlx::PgConnection::connect(&url).await.unwrap();
         let updater = tokio::spawn(async move {
             let mut tx = patient.begin().await.unwrap();
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {GUARD_SCRATCH} SET epoch = epoch + 1 WHERE id = 1"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -2658,11 +2664,12 @@ mod tests {
             .expect("updater did not finish")
             .unwrap();
         assert_eq!(visible, 1);
-        let epoch: i64 =
-            sqlx::query_scalar(&format!("SELECT epoch FROM {GUARD_SCRATCH} WHERE id = 1"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let epoch: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT epoch FROM {GUARD_SCRATCH} WHERE id = 1"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(epoch, 2);
 
         drop_guard_scratch(&pool).await;
@@ -2693,9 +2700,9 @@ mod tests {
         #[async_trait]
         impl WriteGuard for LockThenSwitch {
             async fn check(&self, conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
-                sqlx::query(&format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "SELECT epoch FROM {GUARD_SCRATCH} WHERE id = 1 FOR UPDATE"
-                ))
+                )))
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| EventStoreError::database(e.to_string()))?;
@@ -2742,9 +2749,9 @@ mod tests {
             )
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "UPDATE {GUARD_SCRATCH} SET epoch = epoch + 1 WHERE id = 1"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();

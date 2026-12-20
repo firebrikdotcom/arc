@@ -4,7 +4,7 @@
 # Stage 2: build the Vite assets.
 # Stage 3: minimal runtime with the binary, dist/, migrations/, and templates/.
 
-FROM rust:1.90-slim-bookworm AS rust-builder
+FROM rust:1.94-slim-bookworm AS rust-builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libssl-dev libsqlite3-dev ca-certificates \

@@ -2,6 +2,7 @@
 name = "arc-stack"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 description = "Headless event-sourced stack assembly for Arc"
 license.workspace = true

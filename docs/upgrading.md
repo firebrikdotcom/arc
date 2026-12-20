@@ -100,6 +100,14 @@ API or setting changes. The busy timeout still bounds locks held by another
 process or by connections opened outside these stores
 (`arc-auth-db`, an application's own pool); see the `arc-es-sqlite` README.
 
+The next release after 0.10.0 (0.11.0, a breaking minor per ADR 0002) moves
+`arc-es-postgres` to sqlx 0.9 and raises the minimum Rust version to 1.94. An
+application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection` to
+`PostgresEventStore::with_pool`, `PostgresReadModelStore::with_pool`,
+`with_write_guard` or `PostgresSessionStore`, because the two sqlx versions'
+types do not unify. Move the application to sqlx 0.9 and Rust 1.94, or stay on
+Arc 0.10.x.
+
 - **SemVer:** `0.x` releases move in lockstep. A patch bump is compatible; a
   minor bump may break the public API surface defined in ADR 0002.
 - **Event envelopes** evolve additively within an `envelope_version`.

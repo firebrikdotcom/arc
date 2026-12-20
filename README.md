@@ -95,7 +95,7 @@ arc console
 
 See [Application Console](docs/console.md).
 
-Requirements: stable Rust, SQLite development libraries, and `make`.
+Requirements: stable Rust 1.94 or newer, SQLite development libraries, and `make`.
 
 ## Contributing to Arc
 

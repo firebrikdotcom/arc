@@ -11,6 +11,61 @@
   127.0.0.1:8080; `.agents/services` starts and stops it. See
   `docs/firebrik-environment.md`.
 
+### Changed
+
+- **Breaking:** `arc-es-postgres` now uses `sqlx-core` and `sqlx-postgres`
+  **0.9** (0.9.1 in `Cargo.lock`) instead of 0.8.6, so its `PgPool`,
+  `PgConnection` and `Transaction` types are the same ones the `sqlx` 0.9
+  facade re-exports. An application that depends on `sqlx` 0.9 (or a framework
+  that does, such as laravel-rust 0.1.x) can pass its pool to
+  `PostgresEventStore::with_pool`/`PostgresReadModelStore::with_pool` and share
+  a transaction with Arc without a second sqlx version in the graph. The
+  dependency stays split across the two driver crates, with no `sqlx` facade
+  and no `sqlx-sqlite` in `Cargo.lock`; the `libsqlite3-sys` range and the
+  Diesel/SQLite stack are unchanged. The `PostgresEventStore` function
+  signatures are unchanged (constructors, `pool()`, `initialize_schema()`, the
+  `EventStore` methods and `with_write_guard`/`WriteGuard`), but the sqlx types
+  they accept are now 0.9 types. Per ADR 0002 a pre-1.0 breaking change bumps
+  the minor version, so the next release is **0.11.0**.
+- **MSRV is now Rust 1.94**, required by sqlx 0.9. `Cargo.toml` declares
+  `rust-version = "1.94"`; `arc-es-postgres` and the crates that can build it
+  (`arc-stack`, `arc-web`) inherit it; the build images
+  that were pinned to Rust 1.90 (`Dockerfile`,
+  `tests/durable-audit/Dockerfile`, `tests/security/compose.yml`) now use
+  `rust:1.94-slim-bookworm`. A new `msrv` CI job checks the workspace on Rust
+  1.94 with the committed lockfile. A newly generated app needs Rust 1.95,
+  because it resolves current dependencies (such as `parking_lot` 0.13)
+  without a lockfile; `docs/getting-started.md` says so.
+- `Cargo.lock` keeps one sqlx version: `cargo tree -i sqlx-core` shows only
+  0.9.x. The Postgres driver still brings in neither the `sqlx` facade nor
+  `sqlx-sqlite`, and `libsqlite3-sys` is unchanged through Diesel's range.
+
+### Fixed
+
+- Internal compile fixes for sqlx 0.9, with no behavior change. (1) `query`,
+  `query_scalar` and `raw_sql` now take `impl SqlSafeStr`
+  and no longer accept `&String`/`&str` built with `format!`; every dynamic
+  statement (table names already validated by `check_ident`, allow-listed
+  `CollectionOrder` fragments, and test-only schema setup and teardown in
+  `arc-es-postgres` and `arc-stack`) is wrapped in `sqlx_core::sql_str::AssertSqlSafe`. Static SQL
+  string literals are unchanged.
+  (2) The `Database::Arguments` and `Database::Statement` associated types lost
+  their `'q` lifetime parameter (the `Query<'q, DB, A>` and
+  `QueryScalar<'q, DB, O, A>` structs keep it), and `Execute::sql` now returns
+  `SqlStr`; this is transparent here because the shim re-exports the types and
+  no query type or `Execute` impl is named explicitly. (3)
+  `Connection`/`TransactionManager` return `impl Future` instead of
+  `BoxFuture`; call sites are unchanged.
+
+### Upgrade notes
+
+- An application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection`
+  to `PostgresEventStore::with_pool`, `PostgresReadModelStore::with_pool`,
+  `with_write_guard` or `PostgresSessionStore`: the types come from a different
+  sqlx version and do not unify. Move the application to sqlx 0.9 (and Rust
+  1.94), or stay on Arc 0.10.x.
+
+
 ## 0.10.0 - 2026-12-19
 
 ### Added
