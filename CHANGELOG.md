@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- A Firebrik environment for developing Arc on a hosted server without Docker:
+  `.agents/setup` installs a pinned Rust, Node 22, PostgreSQL 16, nats-server,
+  redpanda-connect, Chromium and cargo-watch and builds the workspace;
+  `.agents/resume` gives each server its own keys and starts the app on
+  127.0.0.1:8080; `.agents/services` starts and stops it. See
+  `docs/firebrik-environment.md`.
+
 ## 0.10.0 - 2026-12-19
 
 ### Added

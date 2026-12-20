@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+#
+# Builds this repository's development environment on a Firebrik hosted server.
+#
+# Firebrik runs this once, on a throwaway builder (Debian 12, user `firebrik`,
+# passwordless sudo, no Docker, no systemd, 20 minutes), then saves the disk as
+# the template every new server of this environment starts from. Nothing that
+# runs here is still running on those servers: `.agents/resume` starts the
+# services on each boot and wake.
+#
+# What it installs, to match what CI runs: a pinned stable Rust with clippy
+# and rustfmt, Node 22, the system libraries of the workspace (OpenSSL,
+# SQLite, libpq), PostgreSQL 16 for the Postgres test suites, nats-server and
+# redpanda-connect for the NATS and Benthos suites, Chromium for the browser
+# suite and cargo-watch for `make dev`. Then it builds the app, the frontend
+# and, while time remains, the test binaries.
+#
+# Rules it keeps, each for a reason on the platform:
+#   - safe to run twice;
+#   - the toolchain, data and caches live under $HOME (lib.sh);
+#   - no secret is written to disk. Firebrik refuses to save a template that
+#     contains one. Secrets reach a server in ~/.env and are read from there.
+#
+# See docs/firebrik-environment.md.
+set -euo pipefail
+# shellcheck source=lib.sh source-path=SCRIPTDIR
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+SERVICES=$ROOT/.agents/services
+STARTED=$SECONDS
+step() { printf '\n== %s (%ss)\n' "$*" "$((SECONDS - STARTED))"; }
+
+# The optional parts. Each can be left out without breaking the others.
+# ARC_SETUP_SKIP takes any of these names, separated by spaces:
+#   postgres    PostgreSQL 16 and the arc_test database
+#   nats        nats-server
+#   benthos     redpanda-connect
+#   browser     Chromium for the Playwright suite
+#   watch       cargo-watch, used by `make dev`
+#   warm        building the test binaries ahead of the first `make test`
+# (One per line on purpose. Firebrik refuses to save a template in which the
+# value of one of its variables, 16 bytes or longer, is found on disk, and this
+# file is on that disk.)
+skipped() { case " ${ARC_SETUP_SKIP:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# ------------------------------------------------------------------ the system
+
+[ "$(id -u)" != 0 ] || fail "run as the server's user, not root"
+sudo -n true 2>/dev/null || fail "passwordless sudo is required"
+# shellcheck disable=SC1091
+. /etc/os-release
+[ "${ID:-}" = debian ] && [ "${VERSION_CODENAME:-}" = bookworm ] \
+  || fail "this script is written for Debian 12 (bookworm), found ${PRETTY_NAME:-unknown}"
+[ "$(dpkg --print-architecture)" = amd64 ] || fail "amd64 only"
+
+export DEBIAN_FRONTEND=noninteractive
+APT="sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y -q -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold"
+
+step "System packages"
+$APT update
+# libpq-dev: `cargo test --all-features` builds arc-auth-db's diesel
+# postgres driver, which links libpq.
+$APT install --no-install-recommends ca-certificates curl gnupg git make \
+  build-essential pkg-config libssl-dev libsqlite3-dev libpq-dev xz-utils
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+# add_repo NAME KEY_URL FINGERPRINT 'SOURCES LINE'
+# A repository is trusted by the fingerprint written here, not by whatever the
+# download returned today.
+add_repo() {
+  local name=$1 url=$2 want=$3 line=$4 keyring=/usr/share/keyrings/$1.gpg got
+  if [ ! -s "$keyring" ]; then
+    curl -fsSL --retry 3 -o "$WORK/$name.key" "$url"
+    got=$(gpg --batch --show-keys --with-colons "$WORK/$name.key" 2>/dev/null \
+      | awk -F: '$1 == "fpr" { print $10; exit }')
+    [ "$got" = "$want" ] || fail "$name: signing key $got is not the expected $want"
+    # The whole file becomes trusted, so it must hold that key and no other.
+    [ "$(gpg --batch --show-keys --with-colons "$WORK/$name.key" 2>/dev/null | grep -c '^pub:')" = 1 ] \
+      || fail "$name: the key file holds more than the one expected key"
+    # apt reads binary keyrings; some publishers hand out the armored form.
+    if grep -q 'BEGIN PGP' "$WORK/$name.key"; then gpg --batch --yes --dearmor -o "$WORK/$name.gpg" "$WORK/$name.key"
+    else cp "$WORK/$name.key" "$WORK/$name.gpg"; fi
+    sudo -n install -m 644 "$WORK/$name.gpg" "$keyring"
+  fi
+  printf '%s\n' "${line/SIGNED/signed-by=$keyring}" | sudo -n tee "/etc/apt/sources.list.d/$name.list" >/dev/null
+}
+
+# fetch URL SHA256 FILE: downloads into $WORK and refuses anything else.
+fetch() {
+  curl -fsSL --retry 3 -o "$WORK/$3" "$1"
+  printf '%s  %s\n' "$2" "$WORK/$3" | sha256sum -c --quiet - \
+    || fail "$3 does not match its pinned checksum"
+}
+
+step "Package repositories"
+add_repo nodesource https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+  6F71F525282841EEDAF851B42F59B5F99B1BE0B4 \
+  "deb [arch=amd64 SIGNED] https://deb.nodesource.com/node_$NODE_MAJOR.x nodistro main"
+if ! skipped postgres; then
+  add_repo pgdg https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8 \
+    'deb [SIGNED] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main'
+fi
+$APT update
+
+packages=nodejs
+step "Node $NODE_MAJOR"
+if ! skipped postgres; then
+  # The cluster lives under $HOME (lib.sh), so the package must not create its
+  # own under /var/lib.
+  sudo -n mkdir -p /etc/postgresql-common
+  printf 'create_main_cluster = false\n' | sudo -n tee /etc/postgresql-common/createcluster.conf >/dev/null
+  packages="$packages postgresql-$PG_VERSION postgresql-client-$PG_VERSION"
+  say "and PostgreSQL $PG_VERSION"
+fi
+# shellcheck disable=SC2086 # a word list
+$APT install --no-install-recommends $packages
+node --version
+
+step "Rust $RUST_TOOLCHAIN"
+if ! command -v rustup >/dev/null 2>&1; then
+  fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init" \
+    "$RUSTUP_SHA256" rustup-init
+  chmod +x "$WORK/rustup-init"
+  # --no-modify-path: the one block below is the only edit to the profile.
+  clean_env "$WORK/rustup-init" -y --no-modify-path --profile minimal \
+    --default-toolchain "$RUST_TOOLCHAIN" -c clippy -c rustfmt
+else
+  clean_env rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c clippy -c rustfmt
+  clean_env rustup default "$RUST_TOOLCHAIN"
+fi
+rustc --version
+cargo --version
+
+# One block, replaced on every run, in each file a login or interactive shell
+# reads.
+profile_block() {
+  local file=$1 begin='# >>> arc .agents/setup >>>' end='# <<< arc .agents/setup <<<'
+  touch "$file"
+  sed -i "\|^$begin\$|,\|^$end\$|d" "$file"
+  {
+    printf '%s\n' "$begin"
+    # shellcheck disable=SC2016 # expands when the profile is read
+    printf '%s\n' 'if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi'
+    if ! skipped postgres; then printf 'export ARC_POSTGRES_TEST_DATABASE_URL=%s\n' "$PG_TEST_URL"; fi
+    printf '%s\n' "$end"
+  } >> "$file"
+}
+profile_block "$HOME/.profile"
+profile_block "$HOME/.bashrc"
+
+# ------------------------------------------------------------- the extras
+
+# install_binary NAME VERSION URL SHA256 PATH_IN_ARCHIVE
+# A single static binary, to /usr/local/bin, unless that version is there.
+install_binary() {
+  local name=$1 version=$2 url=$3 sha=$4 member=$5 archive=${3##*/}
+  if command -v "$name" >/dev/null 2>&1 && "$name" --version 2>/dev/null | grep -F "${version#v}" >/dev/null; then
+    say "$name $version already installed"
+    return 0
+  fi
+  fetch "$url" "$sha" "$archive"
+  mkdir -p "$WORK/$name"
+  tar -xf "$WORK/$archive" -C "$WORK/$name" "$member"
+  sudo -n install -m 755 "$WORK/$name/$member" "/usr/local/bin/$name"
+  "/usr/local/bin/$name" --version 2>&1 | sed -n 1p
+}
+
+if ! skipped nats; then
+  step "nats-server $NATS_VERSION"
+  install_binary nats-server "$NATS_VERSION" \
+    "https://github.com/nats-io/nats-server/releases/download/$NATS_VERSION/nats-server-$NATS_VERSION-linux-amd64.tar.gz" \
+    "$NATS_SHA256" "nats-server-$NATS_VERSION-linux-amd64/nats-server"
+fi
+
+if ! skipped benthos; then
+  step "redpanda-connect $REDPANDA_CONNECT_VERSION"
+  # The first name `make benthos-lint` and the routing test look for.
+  install_binary redpanda-connect "$REDPANDA_CONNECT_VERSION" \
+    "https://github.com/redpanda-data/connect/releases/download/v$REDPANDA_CONNECT_VERSION/redpanda-connect_${REDPANDA_CONNECT_VERSION}_linux_amd64.tar.gz" \
+    "$REDPANDA_CONNECT_SHA256" redpanda-connect
+fi
+
+if ! skipped watch; then
+  step "cargo-watch $CARGO_WATCH_VERSION"
+  # The prebuilt release, not `cargo install`, which would take minutes.
+  install_binary cargo-watch "$CARGO_WATCH_VERSION" \
+    "https://github.com/watchexec/cargo-watch/releases/download/$CARGO_WATCH_VERSION/cargo-watch-$CARGO_WATCH_VERSION-x86_64-unknown-linux-gnu.tar.xz" \
+    "$CARGO_WATCH_SHA256" "cargo-watch-$CARGO_WATCH_VERSION-x86_64-unknown-linux-gnu/cargo-watch"
+fi
+
+# ------------------------------------------------------------------- postgres
+
+mkdir -p "$DATA_HOME" "$RUN_DIR" "$LOG_DIR"
+if ! skipped postgres; then
+  step "PostgreSQL database"
+  if [ ! -s "$PG_DATA/PG_VERSION" ]; then
+    printf '%s\n' "$DB_PASSWORD" > "$WORK/pw"
+    "$PG_BIN/initdb" -D "$PG_DATA" --username="$DB_USER" --pwfile="$WORK/pw" \
+      --auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C.UTF-8 >/dev/null
+    printf '%s\n' "listen_addresses = '127.0.0.1'" "port = $DB_PORT" >> "$PG_DATA/postgresql.conf"
+  fi
+  "$SERVICES" db-start
+  # The database the CI test job's service creates.
+  if [ "$("$PG_BIN/psql" -h "$RUN_DIR" -p "$DB_PORT" -U "$DB_USER" -X -q -d postgres \
+    -tAc "select 1 from pg_database where datname = '$DB_NAME'")" != 1 ]; then
+    "$PG_BIN/createdb" -h "$RUN_DIR" -p "$DB_PORT" -U "$DB_USER" -O "$DB_USER" "$DB_NAME"
+  fi
+fi
+
+# --------------------------------------------------------------------- builds
+
+cd "$ROOT"
+
+step "Rust dependencies and the arc binary"
+clean_env cargo fetch --locked
+# What `make e2e-build` builds, and what `.agents/services` runs.
+clean_env cargo build -p arc --bin arc
+
+step "Frontend"
+clean_env npm ci --no-audit --no-fund
+clean_env npm run build
+
+if ! skipped browser; then
+  step "Chromium"
+  # `--with-deps` installs the system libraries it needs, through sudo.
+  clean_env env DEBIAN_FRONTEND=noninteractive npx playwright install --with-deps chromium
+fi
+
+step "SQLite database"
+# Placeholders only: `.agents/resume` replaces SECRET_KEY and JWT_SECRET on
+# each server's first boot, so no two servers of this template share them.
+if [ ! -f .env ]; then cp .env.example .env; fi
+chmod 600 .env
+# A build must only ever migrate the database it created, whatever the
+# environment's variables say.
+clean_env env DATABASE_DRIVER=sqlite DATABASE_URL="$SQLITE_DB" target/debug/arc migrate
+
+if ! skipped warm; then
+  step "Test binaries (best effort)"
+  # Last, and bounded, so a slow builder still finishes inside 20 minutes. A
+  # timeout is not an error: the first `make test` builds whatever is left.
+  left=$((16 * 60 - SECONDS))
+  if [ "$left" -lt 120 ]; then
+    say "skipped: only ${left}s left"
+  else
+    rc=0
+    clean_env timeout "$left" cargo test --workspace --all-features --no-run || rc=$?
+    case "$rc" in
+      0) say "test binaries built" ;;
+      124) say "not finished in ${left}s; the first \`make test\` completes it" ;;
+      *) say "the test build failed (exit $rc); \`make test\` will show why" ;;
+    esac
+  fi
+  # arc-cli's binary is also named `arc`, and the test build leaves it at
+  # target/debug/arc. Put the app back: nothing is recompiled, so it is quick.
+  clean_env cargo build -p arc --bin arc
+fi
+
+# ------------------------------------------------------------------- finished
+
+step "Finishing"
+# The template is a copy of this disk: a clean stop and no download caches.
+# target/ and ~/.cargo/registry stay: they are the point of the build.
+"$SERVICES" stop-all
+clean_env npm cache clean --force >/dev/null 2>&1 || :
+sudo -n apt-get clean
+sudo -n rm -rf /var/lib/apt/lists/*
+
+say ""
+say "Setup finished in $((SECONDS - STARTED))s at $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)."
