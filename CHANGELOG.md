@@ -23,7 +23,10 @@
   (`arc-stack`, `arc-web`) inherit it; the build images
   that were pinned to Rust 1.90 (`Dockerfile`,
   `tests/durable-audit/Dockerfile`, `tests/security/compose.yml`) now use
-  `rust:1.94-slim-bookworm`. CI's stable/nightly matrix already satisfies this.
+  `rust:1.94-slim-bookworm`. A new `msrv` CI job checks the workspace on Rust
+  1.94 with the committed lockfile. A newly generated app needs Rust 1.95,
+  because it resolves current dependencies (such as `parking_lot` 0.13)
+  without a lockfile; `docs/getting-started.md` says so.
 - `Cargo.lock` keeps one sqlx version: `cargo tree -i sqlx-core` shows only
   0.9.x. The Postgres driver still brings in neither the `sqlx` facade nor
   `sqlx-sqlite`, and `libsqlite3-sys` is unchanged through Diesel's range.
