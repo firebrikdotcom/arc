@@ -100,7 +100,7 @@ API or setting changes. The busy timeout still bounds locks held by another
 process or by connections opened outside these stores
 (`arc-auth-db`, an application's own pool); see the `arc-es-sqlite` README.
 
-The next release after 0.10.0 (0.11.0, a breaking minor per ADR 0002) moves
+Release 0.11.0 (a breaking minor per ADR 0002) moves
 `arc-es-postgres` to sqlx 0.9 and raises the minimum Rust version to 1.94. An
 application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection` to
 `PostgresEventStore::with_pool`, `PostgresReadModelStore::with_pool`,
@@ -108,7 +108,7 @@ application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection` to
 types do not unify. Move the application to sqlx 0.9 and Rust 1.94, or stay on
 Arc 0.10.x.
 
-### Projection checkpoints (next release) — upgrade steps
+### Projection checkpoints (0.11.0) — upgrade steps
 
 `arc serve` no longer clears and replays every read model at every start
 ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Each

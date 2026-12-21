@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 - 2026-12-21
 
 ### Added
 
@@ -126,7 +126,7 @@
   signatures are unchanged (constructors, `pool()`, `initialize_schema()`, the
   `EventStore` methods and `with_write_guard`/`WriteGuard`), but the sqlx types
   they accept are now 0.9 types. Per ADR 0002 a pre-1.0 breaking change bumps
-  the minor version, so the next release is **0.11.0**.
+  the minor version, so this release is **0.11.0**.
 - **MSRV is now Rust 1.94**, required by sqlx 0.9. `Cargo.toml` declares
   `rust-version = "1.94"`; `arc-es-postgres` and the crates that can build it
   (`arc-stack`, `arc-web`) inherit it; the build images
