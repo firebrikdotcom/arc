@@ -76,6 +76,65 @@ Fresh interactive setup prompts for the first administrator. Noninteractive setu
 `ARC_SETUP_ADMIN_NAME`, `ARC_SETUP_ADMIN_EMAIL`, and `ARC_SETUP_ADMIN_PASSWORD`; these one-shot
 values are not persisted to `.env`. See [Authentication Plugins](auth-plugins.md).
 
+## Force a projection rebuild
+
+`ARC_PROJECTIONS_REBUILD` is an operator switch, not a generated variable. Set it to a
+comma-separated list of projection names (`Projector::name()`), or to `all`, and `arc serve`
+rebuilds those projections at startup in both bus modes, whatever their checkpoints say: each in
+one transaction, replacing every row and checkpoint (also ones a newer projector version wrote)
+and writing the marker at the running version. Then the usual catch-up runs.
+
+```bash
+ARC_PROJECTIONS_REBUILD=UserProjector,OrderList make serve
+```
+
+Use it to recover after rolling a projector back to an older `Projector::version()`
+([Troubleshooting](troubleshooting.md#a-projection-reports-versionahead)). A name that matches no
+registered projection fails startup with the list of registered names. A failing forced rebuild
+also fails startup. Every start rebuilds again while the variable is set, so remove it after one
+successful start. Stacks registered with `register_aggregate_with_stack` get the same forced
+rebuild through `rebuild_projection`.
+
+## Periodic projection catch-up
+
+While it serves, `arc serve` runs a catch-up pass for every registered projection every
+`ARC_PROJECTIONS_CATCH_UP_SECS` seconds (default `60`), in both bus modes and for supplied stacks
+too. It applies events that are stored past their aggregate's checkpoint but were never applied:
+an event an older instance skipped during a rolling deploy (`VersionAhead`), or a Benthos
+delivery that was dead-lettered. Without it such an event waits for its aggregate's next event or
+the next start.
+
+```dotenv
+ARC_PROJECTIONS_CATCH_UP_SECS=60   # 0 disables the periodic pass
+```
+
+A pass only catches up: it never resets or rebuilds a projection (a `Projector::version()` bump
+is still rebuilt at the next start), each aggregate commits its rows and checkpoint together with
+the same compare-and-set as the live path, and a projection owned by a newer projector version is
+left alone. Passes of one aggregate registration run one after another, never overlapping; an
+error or a panic in a pass is logged and the next pass runs; the loop stops with the server.
+Custom projections without checkpoints are skipped. A pass with nothing pending reads the
+projection's handled event types through the `event_type` index joined to its checkpoints, so its
+cost grows with that projection's events, not with the whole log (about 20 ms on PostgreSQL and
+60 ms on SQLite for 100,000 handled events in a 2,000,000-event log). Raise the interval or set
+`0` for very large logs. A value that is not a whole number of seconds fails startup.
+
+On SQLite (rollback-journal mode, Arc's default) a running read holds the database file and
+commits wait for it, so the pass reads in short statements of 10,000 event ids each and commands
+commit between them: on a 1,000,000-event log a pass takes about 0.4 s, and commits made during it
+wait a few milliseconds instead of up to the whole pass. The pass still costs that read time and
+adds a short wait to the commits that overlap it, so raise `ARC_PROJECTIONS_CATCH_UP_SECS` when
+the log is large enough that a pass takes a noticeable share of the interval. PostgreSQL reads
+never block writers.
+
+## Projection names
+
+A projection's name (`Projector::name()`) is its checkpoint identity. `arc serve` fails at
+startup, before any connection, when two aggregate registrations (or one registration twice)
+register projectors with the same name, naming the projection and both aggregates; this covers
+`register_projector`, `register_projectors` and the engine of `register_aggregate_with_stack`.
+Native hosts get the same rule from `arc-ffi`'s `CoreRegistry` (see [FFI](ffi.md)).
+
 ## Change the port
 
 ```dotenv

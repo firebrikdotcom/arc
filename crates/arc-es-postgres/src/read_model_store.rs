@@ -33,8 +33,9 @@
 
 use crate::sqlx;
 use arc_core::read_model_store::{
-    CollectionOrder, CollectionPage, CollectionQuery, ReadModelError, ReadModelResult,
-    ReadModelStore, Row, Upsert,
+    reset_conflict, Checkpoint, CheckpointKey, CollectionOrder, CollectionPage, CollectionQuery,
+    ProjectionCheckpoints, ReadModelBatch, ReadModelError, ReadModelResult, ReadModelStore, Row,
+    RowOp, Upsert,
 };
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -51,6 +52,22 @@ CREATE TABLE IF NOT EXISTS users_view (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_view_email
     ON users_view ((data ->> 'email'));
 "#;
+
+/// DDL for the checkpoint table of checkpointed projections (ADR 0006).
+/// Idempotent; the read-model store is its only owner.
+const PROJECTION_CHECKPOINTS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS projection_checkpoints (
+    projection     TEXT   NOT NULL,
+    version        BIGINT NOT NULL,
+    aggregate_type TEXT   NOT NULL,
+    aggregate_id   TEXT   NOT NULL,
+    last_sequence  BIGINT NOT NULL,
+    PRIMARY KEY (projection, aggregate_type, aggregate_id)
+);
+"#;
+
+/// Serializes concurrent `initialize_schema` calls across processes.
+const SCHEMA_LOCK: i64 = 0x6172_635f_7276_6965; // "arc_rvie"
 
 /// Postgres implementation of [`ReadModelStore`].
 #[derive(Clone)]
@@ -82,15 +99,97 @@ impl PostgresReadModelStore {
         &self.pool
     }
 
-    /// Create the `users_view` projection table and its email index if absent.
-    /// Idempotent.
+    /// Create the `users_view` projection table, its email index and the
+    /// `projection_checkpoints` table if absent. Idempotent, and safe to run
+    /// from several processes at once: the DDL runs in one transaction behind
+    /// an advisory lock, so concurrent `CREATE ... IF NOT EXISTS` do not race.
     pub async fn initialize_schema(&self) -> ReadModelResult<()> {
-        sqlx::raw_sql(USERS_VIEW_SCHEMA)
-            .execute(&self.pool)
+        let schema = |e: sqlx::Error| ReadModelError::schema_failed(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(schema)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SCHEMA_LOCK)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| ReadModelError::schema_failed(e.to_string()))?;
-        Ok(())
+            .map_err(schema)?;
+        sqlx::raw_sql(USERS_VIEW_SCHEMA)
+            .execute(&mut *tx)
+            .await
+            .map_err(schema)?;
+        sqlx::raw_sql(PROJECTION_CHECKPOINTS_SCHEMA)
+            .execute(&mut *tx)
+            .await
+            .map_err(schema)?;
+        tx.commit().await.map_err(schema)
     }
+}
+
+/// Map a database error, naming the missing table when the checkpoint schema
+/// was never created.
+fn checkpoint_error(
+    error: impl std::fmt::Display,
+    otherwise: impl Fn(String) -> ReadModelError,
+) -> ReadModelError {
+    let message = error.to_string();
+    if message.contains("relation \"projection_checkpoints\" does not exist") {
+        ReadModelError::schema_failed(
+            "projection_checkpoints table is missing; PostgresReadModelStore::initialize_schema creates it",
+        )
+    } else {
+        otherwise(message)
+    }
+}
+
+fn upsert_sql(table: &str) -> String {
+    format!(
+        "INSERT INTO {table} (id, version, data) VALUES ($1, $2, $3) \
+         ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, data = EXCLUDED.data \
+         WHERE {table}.version < EXCLUDED.version"
+    )
+}
+
+/// `(MIN(version), MAX(version))` over a projection's checkpoint rows.
+async fn version_range(
+    executor: impl sqlx::PgExecutor<'_>,
+    projection: &str,
+) -> ReadModelResult<Option<(i64, i64)>> {
+    let row = sqlx::query(
+        "SELECT MIN(version) AS min_version, MAX(version) AS max_version \
+         FROM projection_checkpoints WHERE projection = $1 AND aggregate_type <> ''",
+    )
+    .bind(projection)
+    .fetch_one(executor)
+    .await
+    .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))?;
+    let min: Option<i64> = row
+        .try_get("min_version")
+        .map_err(|e| ReadModelError::query_failed(e.to_string()))?;
+    let max: Option<i64> = row
+        .try_get("max_version")
+        .map_err(|e| ReadModelError::query_failed(e.to_string()))?;
+    Ok(min.zip(max))
+}
+
+/// The marker version of a projection, `None` when it was never reset.
+async fn marker_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    projection: &str,
+) -> ReadModelResult<Option<i64>> {
+    let marker = CheckpointKey::projection_marker(projection);
+    let row = sqlx::query(
+        "SELECT version FROM projection_checkpoints \
+         WHERE projection = $1 AND aggregate_type = $2 AND aggregate_id = $3",
+    )
+    .bind(&marker.projection)
+    .bind(&marker.aggregate_type)
+    .bind(&marker.aggregate_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))?;
+    row.map(|row| {
+        row.try_get("version")
+            .map_err(|e| ReadModelError::query_failed(e.to_string()))
+    })
+    .transpose()
 }
 
 /// Validate a table or column name against an allow-list of characters before
@@ -136,14 +235,7 @@ impl ReadModelStore for PostgresReadModelStore {
         check_ident("table name", &op.table)?;
         let version = extract_version(&op.row)?;
 
-        let sql = format!(
-            "INSERT INTO {table} (id, version, data) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, data = EXCLUDED.data \
-             WHERE {table}.version < EXCLUDED.version",
-            table = op.table
-        );
-
-        sqlx::query(AssertSqlSafe(sql))
+        sqlx::query(AssertSqlSafe(upsert_sql(&op.table)))
             .bind(&op.key)
             .bind(version)
             .bind(&op.row)
@@ -261,6 +353,171 @@ impl ReadModelStore for PostgresReadModelStore {
             .await
             .map_err(|e| ReadModelError::schema_failed(e.to_string()))?;
         Ok(())
+    }
+    fn supports_checkpoints(&self) -> bool {
+        true
+    }
+
+    async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>> {
+        let row = sqlx::query(
+            "SELECT version, last_sequence FROM projection_checkpoints \
+             WHERE projection = $1 AND aggregate_type = $2 AND aggregate_id = $3",
+        )
+        .bind(&key.projection)
+        .bind(&key.aggregate_type)
+        .bind(&key.aggregate_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))?;
+        row.map(|row| {
+            Ok(Checkpoint {
+                version: row
+                    .try_get("version")
+                    .map_err(|e| ReadModelError::query_failed(e.to_string()))?,
+                last_sequence: row
+                    .try_get("last_sequence")
+                    .map_err(|e| ReadModelError::query_failed(e.to_string()))?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn checkpoint_versions(&self, projection: &str) -> ReadModelResult<Option<(i64, i64)>> {
+        version_range(&self.pool, projection).await
+    }
+
+    /// One `pool.begin()` transaction. With a reset, its first statement is
+    /// an advisory lock on the projection, so two resets of one projection
+    /// run one after the other and the condition is evaluated after the lock.
+    async fn commit_batch(&self, batch: ReadModelBatch) -> ReadModelResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.validate()?;
+        if let Some(reset) = &batch.reset {
+            check_ident("table name", &reset.table)?;
+        }
+        for op in &batch.ops {
+            match op {
+                RowOp::Upsert(upsert) => {
+                    check_ident("table name", &upsert.table)?;
+                    extract_version(&upsert.row)?;
+                }
+                RowOp::Delete { table, .. } | RowOp::Truncate { table } => {
+                    check_ident("table name", table)?;
+                }
+            }
+        }
+
+        let write = |e: sqlx::Error| checkpoint_error(e, ReadModelError::write_failed);
+        let mut tx = self.pool.begin().await.map_err(write)?;
+        if let Some(reset) = &batch.reset {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended('arc.projection:' || $1, 0))",
+            )
+            .bind(&reset.projection)
+            .execute(&mut *tx)
+            .await
+            .map_err(write)?;
+            let state = ProjectionCheckpoints {
+                built: marker_version(&mut *tx, &reset.projection).await?,
+                versions: version_range(&mut *tx, &reset.projection).await?,
+            };
+            if !reset.condition.holds(reset.version, state) {
+                return Err(reset_conflict(&reset.projection));
+            }
+            sqlx::query("DELETE FROM projection_checkpoints WHERE projection = $1")
+                .bind(&reset.projection)
+                .execute(&mut *tx)
+                .await
+                .map_err(write)?;
+            let marker = CheckpointKey::projection_marker(&reset.projection);
+            sqlx::query(
+                "INSERT INTO projection_checkpoints \
+                 (projection, version, aggregate_type, aggregate_id, last_sequence) \
+                 VALUES ($1, $2, $3, $4, 0)",
+            )
+            .bind(&marker.projection)
+            .bind(reset.version)
+            .bind(&marker.aggregate_type)
+            .bind(&marker.aggregate_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(write)?;
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {}", reset.table)))
+                .execute(&mut *tx)
+                .await
+                .map_err(write)?;
+        }
+        for checkpoint in batch.sorted_checkpoints() {
+            let result = match checkpoint.expected {
+                None => {
+                    sqlx::query(
+                        "INSERT INTO projection_checkpoints \
+                     (projection, version, aggregate_type, aggregate_id, last_sequence) \
+                     VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (projection, aggregate_type, aggregate_id) DO NOTHING",
+                    )
+                    .bind(&checkpoint.key.projection)
+                    .bind(checkpoint.next.version)
+                    .bind(&checkpoint.key.aggregate_type)
+                    .bind(&checkpoint.key.aggregate_id)
+                    .bind(checkpoint.next.last_sequence)
+                    .execute(&mut *tx)
+                    .await
+                }
+                Some(expected) => {
+                    sqlx::query(
+                        "UPDATE projection_checkpoints SET version = $1, last_sequence = $2 \
+                     WHERE projection = $3 AND aggregate_type = $4 AND aggregate_id = $5 \
+                     AND version = $6 AND last_sequence = $7",
+                    )
+                    .bind(checkpoint.next.version)
+                    .bind(checkpoint.next.last_sequence)
+                    .bind(&checkpoint.key.projection)
+                    .bind(&checkpoint.key.aggregate_type)
+                    .bind(&checkpoint.key.aggregate_id)
+                    .bind(expected.version)
+                    .bind(expected.last_sequence)
+                    .execute(&mut *tx)
+                    .await
+                }
+            }
+            .map_err(write)?;
+            if result.rows_affected() == 0 {
+                return Err(ReadModelError::conflict(format!(
+                    "checkpoint {}/{}/{} changed concurrently",
+                    checkpoint.key.projection,
+                    checkpoint.key.aggregate_type,
+                    checkpoint.key.aggregate_id
+                )));
+            }
+        }
+        for op in &batch.ops {
+            match op {
+                RowOp::Upsert(upsert) => {
+                    sqlx::query(AssertSqlSafe(upsert_sql(&upsert.table)))
+                        .bind(&upsert.key)
+                        .bind(extract_version(&upsert.row)?)
+                        .bind(&upsert.row)
+                        .execute(&mut *tx)
+                        .await
+                }
+                RowOp::Delete { table, key } => {
+                    sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id = $1")))
+                        .bind(key)
+                        .execute(&mut *tx)
+                        .await
+                }
+                RowOp::Truncate { table } => {
+                    sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}")))
+                        .execute(&mut *tx)
+                        .await
+                }
+            }
+            .map_err(|e| ReadModelError::write_failed(e.to_string()))?;
+        }
+        tx.commit().await.map_err(write)
     }
 }
 

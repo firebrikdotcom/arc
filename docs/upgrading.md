@@ -108,6 +108,102 @@ application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection` to
 types do not unify. Move the application to sqlx 0.9 and Rust 1.94, or stay on
 Arc 0.10.x.
 
+### Projection checkpoints (next release) — upgrade steps
+
+`arc serve` no longer clears and replays every read model at every start
+([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Each
+projection keeps a checkpoint per aggregate in a new `projection_checkpoints`
+table, and `ProjectionEngine::sync_all()` reads only the events past them.
+`arc serve` runs `sync_all()` at every start with the in-process bus and with
+`EVENT_BUS=nats` alike, before it connects the bus; under NATS that applies
+projector version bumps and catches up events Benthos dead-lettered.
+
+- **SQLite web and Android apps** own their `migrations/`. Add
+  `migrations/2026-12-20-000001_create_projection_checkpoints/up.sql`:
+
+  ```sql
+  CREATE TABLE projection_checkpoints (
+      projection     TEXT   NOT NULL,
+      version        BIGINT NOT NULL,
+      aggregate_type TEXT   NOT NULL,
+      aggregate_id   TEXT   NOT NULL,
+      last_sequence  BIGINT NOT NULL,
+      PRIMARY KEY (projection, aggregate_type, aggregate_id)
+  );
+  ```
+
+  and `down.sql`: `DROP TABLE IF EXISTS projection_checkpoints;`. Then run
+  `make migrate`. (An Android app adds the same folder under
+  `rust/migrations/` and lists it in `rust/src/schema.rs`.) Without the table
+  `arc serve` exits with `projection_checkpoints table is missing; apply the
+  Arc migration create_projection_checkpoints`; it never falls back to the old
+  rebuild.
+- **Postgres apps:** nothing to do. `PostgresReadModelStore::initialize_schema`
+  creates the table at the next start.
+- **First start after the upgrade:** no checkpoints exist yet, so every
+  projection is rebuilt once, in one transaction; readers keep seeing the old
+  rows until it commits. Later starts only catch up. Each rebuild also writes
+  one marker row for the projection (`aggregate_type = ''`,
+  `aggregate_id = ''`, `last_sequence = 0`, `version` = the projector version);
+  startup decides from it whether the projection is built, so a projection
+  with no handled events yet is built once, not at every start. A database
+  that already has checkpoint rows but no marker rows (from a pre-release
+  build of this change, or rows a live event wrote after a failed first
+  rebuild) is rebuilt once more at its next start.
+- **Changing a projector:** bump `Projector::version()` (default `1`) when
+  `apply` changes in a way that requires existing rows to be rebuilt. The next
+  start rebuilds that projection once. A projection's `name()` is its
+  checkpoint identity: renaming it rebuilds it under the new name, and the old
+  name's rows stay in `projection_checkpoints` until you delete them.
+- **Periodic catch-up:** `arc serve` now runs `ProjectionEngine::catch_up_all()`
+  every `ARC_PROJECTIONS_CATCH_UP_SECS` (default 60; `0` disables it) in both
+  bus modes, including supplied stacks. It only catches up (no rebuilds); see
+  [Configuration](configuration.md#periodic-projection-catch-up).
+- **`Projector::init` is now called:** the engine runs it once per engine
+  before a projection's first sync, catch-up, rebuild or processed event (it
+  was documented but never called). Make an `init` you implemented idempotent
+  (`CREATE TABLE IF NOT EXISTS`); a failure returns the new
+  `ProjectionError::InitFailed`, which breaks exhaustive matches.
+- **Supplied stacks and FFI hosts** that call `rebuild_all()` at startup
+  should call `sync_all()` instead and log its `SyncReport`. `rebuild_all()`
+  still forces a full rebuild, now atomically.
+- **Startup failures:** `sync_all()` returns `Err` (and `arc serve` exits) on
+  duplicate projection names in one registration, a missing checkpoint table,
+  a failed read, or a failing `Projector::init`. `arc serve` also fails
+  before any connection when two aggregate registrations register projectors
+  with the same name (they would share checkpoints): rename one of them. A projector error for one projection or aggregate is
+  reported in `SyncReport::failures`, logged, and startup continues with the
+  last committed state.
+- **Rolling back a projector version:** an older binary never overwrites rows
+  a newer `Projector::version()` wrote. In-process it skips those events with
+  a warning (the command still succeeds; the event is applied by the next
+  periodic catch-up pass of an up-to-date instance, the aggregate's next
+  event, or the next start of an up-to-date instance); its startup sync reports the
+  projection as `VersionAhead` and leaves it alone. To serve the older
+  version's read model, start once with `ARC_PROJECTIONS_REBUILD=<name>` (or
+  `all`), then remove the variable; see
+  [Troubleshooting](troubleshooting.md#a-projection-reports-versionahead).
+- **Events with an empty `aggregate_type` or `aggregate_id`** are now refused
+  at append (`EventStoreError::InvalidStreamIdentity`) by every built-in
+  store: the empty pair is the projection marker's key. A legacy event log
+  that already holds such rows makes the rebuild of any projection that
+  handles their event type fail. Find them before upgrading:
+
+  ```sql
+  SELECT aggregate_type, aggregate_id, sequence, event_type
+  FROM events
+  WHERE TRIM(aggregate_type) = '' OR TRIM(aggregate_id) = '';
+  ```
+
+  The event log is append-only, so move such streams with a deliberate data
+  migration (or drop that event type from the projection's `handles()`) rather
+  than editing rows in place.
+- **Breaking API details:** exhaustive matches on `ReadModelError` gain
+  `Conflict` and `Unsupported`, on `ProjectionError` `VersionAhead`, on
+  `EventStoreError` `InvalidStreamIdentity`. Custom
+  `EventStore`, `ReadModelStore` and `Projection` implementations compile
+  unchanged and keep clear-and-replay (no checkpoints).
+
 - **SemVer:** `0.x` releases move in lockstep. A patch bump is compatible; a
   minor bump may break the public API surface defined in ADR 0002.
 - **Event envelopes** evolve additively within an `envelope_version`.

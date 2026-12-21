@@ -767,6 +767,29 @@ pub async fn rebuild(&mut self) -> Result<(), Box<dyn Error>> {
 }
 ```
 
+#### Prefer checkpoints over rebuilding at every start
+
+Since ADR 0006 the engine does not rebuild at every start. Implement `Projector` and register it
+with `register_projector`: the resulting `ProjectionUnit` is checkpointed, and
+`ProjectionEngine::sync_all()` rebuilds it only when it was never built (no marker row) or its
+version changed, then applies only the events past each aggregate's checkpoint.
+
+```rust
+impl Projector for UserListProjector {
+    fn name(&self) -> &str { "UserList" } // also the checkpoint identity: renaming rebuilds
+    fn version(&self) -> i64 { 2 }        // bumped because apply() changed: rebuild once
+    // handles() and apply() as before
+}
+```
+
+- `apply()` receives a `ReadModelTransaction`; its writes commit together with the checkpoint,
+  so a failing projector leaves rows and checkpoint unchanged. Read through the `store` you are
+  given, never through a second handle, or you will not see your own staged writes.
+- `collection()` is not available inside a transaction; use `get`, `find_by` or `list`.
+- A custom `Projection` (with its own `handle`/`clear`) is not checkpointed and keeps
+  clear-and-replay at every `sync_all()`. Implement `checkpoint_target()`, `apply_in()` and
+  `version()` to opt in.
+
 ### 4.4 Aggregate Boundary Design
 
 #### Pitfall: Aggregates That Are Too Large

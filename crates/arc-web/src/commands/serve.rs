@@ -14,6 +14,7 @@ use actix_web::{web, App, HttpServer};
 use std::env;
 use std::io;
 use std::sync::Mutex;
+use std::time::Duration as StdDuration;
 use tracing::{info, warn};
 
 use arc_core::aggregate::Aggregate;
@@ -21,7 +22,7 @@ use arc_core::command_bus::{CommandBus, SnapshotPolicy};
 #[cfg(feature = "nats")]
 use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
-use arc_core::projection::{ProjectionEngine, ProjectionEngineHandler};
+use arc_core::projection::{ForcedRebuild, ProjectionEngine, ProjectionEngineHandler, SyncReport};
 use arc_core::session::SessionStore;
 #[cfg(feature = "nats")]
 use arc_es_nats::NatsEventBus;
@@ -37,17 +38,31 @@ type AppDataFn = dyn Fn(&mut ServiceConfig) + Send + Sync + 'static;
 /// Actix can later satisfy handlers requesting that exact bus.
 pub(crate) struct BuiltAggregateRuntime {
     configure: Arc<AppDataFn>,
-    publication_relay: Option<PublicationRelay>,
+    publication_relay: Option<BackgroundTask>,
+    projection_catch_up: Option<BackgroundTask>,
 }
 
-/// The relay lives exactly as long as its aggregate runtime. Pending entries
-/// remain durable if shutdown interrupts a publish before its acknowledgement.
-struct PublicationRelay(tokio::task::JoinHandle<()>);
+/// A background loop that is aborted when its handle is dropped. The
+/// publication relay lives exactly as long as its aggregate runtime (pending
+/// entries remain durable if shutdown interrupts a publish before its
+/// acknowledgement); `run` stops the projection catch-up loops when the HTTP
+/// server stops (an interrupted pass commits nothing partial).
+pub(crate) struct BackgroundTask(tokio::task::JoinHandle<()>);
 
-impl Drop for PublicationRelay {
+impl Drop for BackgroundTask {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// How projections are brought up to date at startup and while serving.
+/// Read once by `run`, before any database connection.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProjectionStartup {
+    /// `ARC_PROJECTIONS_REBUILD`.
+    pub(crate) forced: ForcedRebuild,
+    /// `ARC_PROJECTIONS_CATCH_UP_SECS`; `None` disables the periodic pass.
+    pub(crate) catch_up_every: Option<StdDuration>,
 }
 
 impl BuiltAggregateRuntime {
@@ -62,6 +77,7 @@ impl BuiltAggregateRuntime {
 
         Self {
             publication_relay: None,
+            projection_catch_up: None,
             configure: Arc::new(move |cfg| {
                 cfg.app_data(command_bus_data.clone())
                     .app_data(read_model_store_data.clone())
@@ -73,12 +89,236 @@ impl BuiltAggregateRuntime {
     fn configure(&self, cfg: &mut ServiceConfig) {
         (self.configure)(cfg);
     }
+
+    /// Run the periodic catch-up pass for `engine` while this runtime is
+    /// served (`None` disables it).
+    pub(crate) fn with_projection_catch_up(
+        mut self,
+        aggregate_type: &'static str,
+        engine: Arc<ProjectionEngine>,
+        every: Option<StdDuration>,
+    ) -> Self {
+        self.projection_catch_up =
+            every.map(|every| start_projection_catch_up(aggregate_type, engine, every));
+        self
+    }
+}
+
+/// One info line for the sync, one error line per projection or aggregate
+/// that could not be brought up to date.
+fn log_sync_report(aggregate_type: &str, report: &SyncReport) {
+    info!(
+        aggregate_type,
+        rebuilt = ?report.rebuilt,
+        caught_up_events = report.caught_up_events,
+        failures = report.failures.len(),
+        "Projections synced from event store"
+    );
+    for failure in &report.failures {
+        let (failed_type, failed_id) = failure
+            .aggregate
+            .as_ref()
+            .map_or(("", ""), |(t, id)| (t.as_str(), id.as_str()));
+        tracing::error!(
+            aggregate_type,
+            projection = %failure.projection,
+            failed_aggregate_type = failed_type,
+            failed_aggregate_id = failed_id,
+            error = %failure.error,
+            "Projection could not be synced at startup; its read model keeps its last committed state"
+        );
+    }
+}
+
+/// Operator switch: projections to rebuild at startup whatever their
+/// checkpoints say (comma-separated names, or `all`).
+pub(crate) const PROJECTIONS_REBUILD_ENV: &str = "ARC_PROJECTIONS_REBUILD";
+
+/// Read [`PROJECTIONS_REBUILD_ENV`] and check every name it lists against the
+/// projections registered across all aggregates. An unknown name fails
+/// startup before any database connection.
+pub(crate) fn forced_rebuild_from_env<'a>(
+    registered: impl IntoIterator<Item = &'a str>,
+) -> io::Result<ForcedRebuild> {
+    let forced = env::var(PROJECTIONS_REBUILD_ENV)
+        .map(|value| ForcedRebuild::parse(&value))
+        .unwrap_or_default();
+    let registered: Vec<&str> = registered.into_iter().collect();
+    let unknown = forced.unknown(registered.iter().copied());
+    if !unknown.is_empty() {
+        let mut known = registered;
+        known.sort_unstable();
+        known.dedup();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{PROJECTIONS_REBUILD_ENV} names unknown projection(s): {}; registered projections: {} \
+                 (or use `all`)",
+                unknown.join(", "),
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+        ));
+    }
+    if forced != ForcedRebuild::None {
+        warn!(
+            selection = ?forced,
+            "{PROJECTIONS_REBUILD_ENV} is set: the selected projections are rebuilt at every \
+             start until it is removed"
+        );
+    }
+    Ok(forced)
+}
+
+/// Seconds between periodic catch-up passes while serving; `0` disables them.
+pub(crate) const PROJECTIONS_CATCH_UP_ENV: &str = "ARC_PROJECTIONS_CATCH_UP_SECS";
+
+/// Default for [`PROJECTIONS_CATCH_UP_ENV`]. A pass with nothing pending is
+/// one read per projection of its handled event types (through the
+/// `event_type` index) joined to its checkpoints, so its cost grows with
+/// that projection's events, not with the whole log.
+pub(crate) const DEFAULT_CATCH_UP_SECS: u64 = 60;
+
+/// Read [`PROJECTIONS_CATCH_UP_ENV`]: unset or empty means
+/// [`DEFAULT_CATCH_UP_SECS`], `0` disables the pass, anything but a whole
+/// number of seconds fails startup.
+pub(crate) fn catch_up_interval_from_env() -> io::Result<Option<StdDuration>> {
+    let value = env::var(PROJECTIONS_CATCH_UP_ENV).unwrap_or_default();
+    let value = value.trim();
+    let secs = if value.is_empty() {
+        DEFAULT_CATCH_UP_SECS
+    } else {
+        value.parse::<u64>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{PROJECTIONS_CATCH_UP_ENV} must be a whole number of seconds (0 disables the \
+                     periodic projection catch-up), got {value:?}"
+                ),
+            )
+        })?
+    };
+    Ok((secs > 0).then(|| StdDuration::from_secs(secs)))
+}
+
+/// Fail startup when two registrations (or one registration twice) run a
+/// projection of the same name: a projection's name is its checkpoint
+/// identity, so they would share one marker and one set of checkpoints, and
+/// one engine's rebuild would count as the other's.
+pub(crate) fn ensure_distinct_projection_names(
+    registrations: &[AggregateRegistration],
+) -> io::Result<()> {
+    let shared = arc_core::projection::find_shared_projection_name(registrations.iter().flat_map(
+        |registration| {
+            registration
+                .projection_names()
+                .into_iter()
+                .map(|name| (registration.aggregate_type, name))
+        },
+    ));
+    match shared {
+        Some(shared) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            shared.to_string(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Start the periodic catch-up pass for one aggregate's engine. Passes run
+/// one after another (a slow pass delays the next instead of overlapping
+/// it); an error or a panic in a pass is logged and the next pass runs.
+pub(crate) fn start_projection_catch_up(
+    aggregate_type: &'static str,
+    engine: Arc<ProjectionEngine>,
+    every: StdDuration,
+) -> BackgroundTask {
+    use futures::FutureExt;
+    info!(
+        aggregate_type,
+        every_secs = every.as_secs_f64(),
+        "Periodic projection catch-up enabled"
+    );
+    BackgroundTask(tokio::spawn(async move {
+        // The startup sync just caught up: the first pass waits one interval.
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let pass = std::panic::AssertUnwindSafe(engine.catch_up_all()).catch_unwind();
+            match pass.await {
+                Ok(Ok(report)) => log_catch_up_report(aggregate_type, &report),
+                Ok(Err(error)) => tracing::error!(
+                    aggregate_type,
+                    error = %error,
+                    "Periodic projection catch-up failed; the next pass retries"
+                ),
+                Err(_) => tracing::error!(
+                    aggregate_type,
+                    "Periodic projection catch-up panicked; the next pass retries"
+                ),
+            }
+        }
+    }))
+}
+
+fn log_catch_up_report(aggregate_type: &str, report: &SyncReport) {
+    if report.caught_up_events > 0 {
+        info!(
+            aggregate_type,
+            caught_up_events = report.caught_up_events,
+            "Periodic projection catch-up applied events that live delivery missed"
+        );
+    }
+    for failure in &report.failures {
+        let (failed_type, failed_id) = failure
+            .aggregate
+            .as_ref()
+            .map_or(("", ""), |(t, id)| (t.as_str(), id.as_str()));
+        warn!(
+            aggregate_type,
+            projection = %failure.projection,
+            failed_aggregate_type = failed_type,
+            failed_aggregate_id = failed_id,
+            error = %failure.error,
+            "Periodic projection catch-up left a projection or aggregate behind; the next pass \
+             retries it"
+        );
+    }
+}
+
+/// Apply [`PROJECTIONS_REBUILD_ENV`] to a caller-supplied stack, whose
+/// startup sync is otherwise the caller's: force-rebuild each selected
+/// projection of its engine. A failure fails startup.
+pub(crate) async fn force_supplied_rebuilds(
+    aggregate_type: &str,
+    engine: &ProjectionEngine,
+    forced: &ForcedRebuild,
+) -> io::Result<()> {
+    for name in engine
+        .projection_names()
+        .into_iter()
+        .filter(|name| forced.includes(name))
+    {
+        engine.rebuild_projection(&name).await.map_err(|error| {
+            io::Error::other(format!(
+                "forced rebuild of projection {name} failed at startup for aggregate \
+                 {aggregate_type}: {error}"
+            ))
+        })?;
+        info!(aggregate_type, projection = %name, "Forced projection rebuild finished");
+    }
+    Ok(())
 }
 
 /// Build the typed runtime for one aggregate registration.
 pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     projectors: Vec<ProjectorReg>,
     snapshot_policy: Option<SnapshotPolicy>,
+    startup: ProjectionStartup,
 ) -> io::Result<BuiltAggregateRuntime> {
     // Validated by `ArcAppBuilder::serve` before any registration is built.
     let database = DatabaseConfig::from_env()?;
@@ -93,6 +333,25 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     }
     let projection_engine = Arc::new(projection_engine);
 
+    // Catch up from checkpoints; rebuild only projections never built or
+    // built by another projector version (ADR 0006). Both bus modes sync,
+    // before the bus is connected: under EVENT_BUS=nats this is what applies
+    // a projector version bump and catches up events Benthos dead-lettered.
+    // Benthos deliveries that arrive meanwhile are safe: every write is a
+    // checkpoint compare-and-set, and a reset refuses to run twice.
+    // Projections named in ARC_PROJECTIONS_REBUILD are rebuilt first, at the
+    // running version, replacing newer rows (the rollback recovery).
+    let report = projection_engine
+        .sync_all_with(&startup.forced)
+        .await
+        .map_err(|error| {
+            io::Error::other(format!(
+                "projection sync failed at startup for aggregate {}: {error}",
+                A::aggregate_type()
+            ))
+        })?;
+    log_sync_report(A::aggregate_type(), &report);
+
     let event_bus_mode = event_bus_mode();
     let mut event_bus = build_event_bus(&event_bus_mode).await?;
     if event_bus_mode == EventBusMode::InProcess {
@@ -104,19 +363,6 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
             .map_err(|error| {
                 io::Error::other(format!("failed to subscribe projection engine: {error}"))
             })?;
-
-        if let Err(error) = projection_engine.rebuild_all().await {
-            tracing::error!(
-                aggregate_type = A::aggregate_type(),
-                error = ?error,
-                "ProjectionEngine.rebuild_all failed at startup"
-            );
-        } else {
-            info!(
-                aggregate_type = A::aggregate_type(),
-                "Projections rebuilt from event store"
-            );
-        }
     } else {
         info!(
             aggregate_type = A::aggregate_type(),
@@ -136,8 +382,19 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
         command_bus
     };
     let command_bus = Arc::new(command_bus);
-    let mut runtime =
-        BuiltAggregateRuntime::new(command_bus.clone(), read_model_store, projection_engine);
+    // In both bus modes: applies events that live delivery skipped (an older
+    // instance's VersionAhead skip, a dead-lettered Benthos delivery)
+    // without waiting for the aggregate's next event or a restart.
+    let mut runtime = BuiltAggregateRuntime::new(
+        command_bus.clone(),
+        read_model_store,
+        projection_engine.clone(),
+    )
+    .with_projection_catch_up(
+        A::aggregate_type(),
+        projection_engine,
+        startup.catch_up_every,
+    );
     if event_bus_mode == EventBusMode::Nats {
         runtime.publication_relay = Some(start_publication_relay(command_bus));
     }
@@ -146,8 +403,8 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
 
 fn start_publication_relay<A: Aggregate + 'static>(
     command_bus: Arc<CommandBus<A>>,
-) -> PublicationRelay {
-    PublicationRelay(tokio::spawn(async move {
+) -> BackgroundTask {
+    BackgroundTask(tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -204,6 +461,17 @@ pub(crate) async fn run(
     plugin_app_data: Vec<Arc<AppDataFn>>,
     ui_registry: Option<Arc<UiRegistry>>,
 ) -> io::Result<()> {
+    // Before any connection: a shared or unknown name, or a bad interval,
+    // must not get as far as a sync.
+    ensure_distinct_projection_names(&registrations)?;
+    let startup = ProjectionStartup {
+        forced: forced_rebuild_from_env(
+            registrations
+                .iter()
+                .flat_map(AggregateRegistration::projection_names),
+        )?,
+        catch_up_every: catch_up_interval_from_env()?,
+    };
     let security_headers = crate::http::middlewares::security_headers::SecurityHeaders::from_env()?;
     // A non-secret process marker lets test/operations clients prove they
     // reached the instance they launched, rather than an old listener.
@@ -284,9 +552,20 @@ pub(crate) async fn run(
             "Registering aggregate runtime"
         );
         aggregate_runtimes.push(
-            (registration.build)(registration.projectors, registration.snapshot_policy).await?,
+            (registration.build)(
+                registration.projectors,
+                registration.snapshot_policy,
+                startup.clone(),
+            )
+            .await?,
         );
     }
+    // Held here, not by the server's app factory, so the loops stop when the
+    // server stops (dropping a handle aborts its loop).
+    let projection_catch_ups: Vec<BackgroundTask> = aggregate_runtimes
+        .iter_mut()
+        .filter_map(|runtime| runtime.projection_catch_up.take())
+        .collect();
     let aggregate_runtimes = Arc::new(aggregate_runtimes);
 
     let access_logger =
@@ -297,7 +576,7 @@ pub(crate) async fn run(
     let session_store = build_session_store(&database).await?;
     let session_store_data = web::Data::from(session_store);
 
-    HttpServer::new(move || {
+    let server = HttpServer::new(move || {
         let response_defaults = match &instance_id {
             Some(value) => DefaultHeaders::new().add(("X-Arc-Instance-Id", value.clone())),
             None => DefaultHeaders::new(),
@@ -361,7 +640,9 @@ pub(crate) async fn run(
     })
     .bind((app_url, app_port))?
     .run()
-    .await
+    .await;
+    drop(projection_catch_ups);
+    server
 }
 
 /// The JWT session registry for the resolved backend.
@@ -698,6 +979,556 @@ mod tests {
             .unwrap();
         let command_bus = CommandBus::<A>::new(Box::new(event_store), Box::new(bus));
         BuiltAggregateRuntime::new(Arc::new(command_bus), read_model_store, engine)
+    }
+
+    /// A newer projector rebuilt `products_view` (marker at version 2) and
+    /// then this version-1 instance was started: in-process commands must
+    /// still succeed, and `ARC_PROJECTIONS_REBUILD` recovers the projection.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_newer_projection_does_not_fail_commands_and_the_switch_rebuilds_it() {
+        use arc_core::read_model_store::{
+            CheckpointKey, ProjectionReset, ReadModelBatch, ResetCondition,
+        };
+        let event_store = InMemoryEventStore::new();
+        let read_models = Arc::new(InMemoryReadModelStore::new());
+        read_models
+            .commit_batch(ReadModelBatch {
+                reset: Some(ProjectionReset {
+                    projection: "products_view".into(),
+                    table: "products_view".into(),
+                    version: 2,
+                    condition: ResetCondition::Always,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut engine = ProjectionEngine::new(Box::new(event_store.clone()));
+        engine.register_projector(
+            Box::new(RecordingProjector {
+                event_type: "ProductCreated",
+                table: "products_view",
+            }),
+            read_models.clone(),
+            "products_view",
+        );
+        let engine = Arc::new(engine);
+        let mut bus = InProcessEventBus::new();
+        bus.subscribe(Box::new(ProjectionEngineHandler::new(engine.clone())))
+            .await
+            .unwrap();
+        let commands =
+            CommandBus::<ProductAggregate>::new(Box::new(event_store.clone()), Box::new(bus));
+
+        commands
+            .dispatch(
+                CreateProduct { id: "p1".into() },
+                CommandContext::for_actor("test"),
+            )
+            .await
+            .expect("the event is stored, so the command must succeed");
+        assert_eq!(
+            event_store
+                .load_stream("Product", "p1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(read_models
+            .get("products_view", "p1")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            read_models
+                .checkpoint(&CheckpointKey::new("products_view", "Product", "p1"))
+                .await
+                .unwrap(),
+            None
+        );
+
+        std::env::set_var(PROJECTIONS_REBUILD_ENV, " products_view ");
+        let forced = forced_rebuild_from_env(["products_view"]);
+        std::env::remove_var(PROJECTIONS_REBUILD_ENV);
+        let report = engine.sync_all_with(&forced.unwrap()).await.unwrap();
+        assert_eq!(report.rebuilt, vec!["products_view".to_string()]);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(read_models
+            .get("products_view", "p1")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            read_models
+                .checkpoint_versions("products_view")
+                .await
+                .unwrap(),
+            Some((1, 1))
+        );
+
+        commands
+            .dispatch(
+                CreateProduct { id: "p2".into() },
+                CommandContext::for_actor("test"),
+            )
+            .await
+            .unwrap();
+        assert!(read_models
+            .get("products_view", "p2")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[actix_web::test]
+    #[serial_test::serial]
+    async fn an_unknown_projection_in_the_rebuild_switch_fails_startup() {
+        std::env::set_var("DATABASE_DRIVER", "sqlite");
+        std::env::set_var("DATABASE_URL", "rebuild-switch-never-created.sqlite");
+        std::env::set_var(PROJECTIONS_REBUILD_ENV, "products_view,Nope");
+        let error = crate::ArcApp::builder()
+            .register_aggregate::<ProductAggregate>()
+            .register_projector(
+                RecordingProjector {
+                    event_type: "ProductCreated",
+                    table: "products_view",
+                },
+                "products_view",
+            )
+            .register_routes(|_| {})
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        for key in ["DATABASE_DRIVER", "DATABASE_URL", PROJECTIONS_REBUILD_ENV] {
+            std::env::remove_var(key);
+        }
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "ARC_PROJECTIONS_REBUILD names unknown projection(s): Nope; registered projections: \
+             products_view (or use `all`)"
+        );
+        assert!(!std::path::Path::new("rebuild-switch-never-created.sqlite").exists());
+
+        for value in ["", " , ", "all", "products_view"] {
+            std::env::set_var(PROJECTIONS_REBUILD_ENV, value);
+            let parsed = forced_rebuild_from_env(["products_view"]);
+            std::env::remove_var(PROJECTIONS_REBUILD_ENV);
+            parsed.unwrap_or_else(|error| panic!("{value:?}: {error}"));
+        }
+    }
+
+    /// `RecordingProjector` at another projector version.
+    struct Versioned(RecordingProjector, i64);
+
+    #[async_trait]
+    impl Projector for Versioned {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn handles(&self) -> Vec<String> {
+            self.0.handles()
+        }
+        fn version(&self) -> i64 {
+            self.1
+        }
+        async fn apply(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+            self.0.apply(event, store).await
+        }
+    }
+
+    fn products_engine(
+        event_store: Box<dyn EventStore>,
+        read_models: Arc<InMemoryReadModelStore>,
+        version: i64,
+    ) -> Arc<ProjectionEngine> {
+        let mut engine = ProjectionEngine::new(event_store);
+        engine.register_projector(
+            Box::new(Versioned(
+                RecordingProjector {
+                    event_type: "ProductCreated",
+                    table: "products_view",
+                },
+                version,
+            )),
+            read_models,
+            "products_view",
+        );
+        Arc::new(engine)
+    }
+
+    async fn wait_for_row(read_models: &InMemoryReadModelStore, id: &str) -> bool {
+        tokio::time::timeout(StdDuration::from_secs(3), async {
+            while read_models
+                .get("products_view", id)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Rolling deploy: an up-to-date (version 2) instance built
+    /// `products_view`; an older (version 1) instance takes a command and
+    /// skips its event in-process. The up-to-date instance's periodic pass
+    /// applies it without a restart or another event; dropping the handle
+    /// stops the loop.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_periodic_catch_up_applies_a_skipped_event_without_a_restart() {
+        let event_store = InMemoryEventStore::new();
+        let read_models = Arc::new(InMemoryReadModelStore::new());
+        let newer = products_engine(Box::new(event_store.clone()), read_models.clone(), 2);
+        newer.sync_all().await.unwrap();
+
+        let older = products_engine(Box::new(event_store.clone()), read_models.clone(), 1);
+        let mut bus = InProcessEventBus::new();
+        bus.subscribe(Box::new(ProjectionEngineHandler::new(older)))
+            .await
+            .unwrap();
+        CommandBus::<ProductAggregate>::new(Box::new(event_store.clone()), Box::new(bus))
+            .dispatch(
+                CreateProduct { id: "p1".into() },
+                CommandContext::for_actor("test"),
+            )
+            .await
+            .expect("the older instance skips the event, the command succeeds");
+        assert!(read_models
+            .get("products_view", "p1")
+            .await
+            .unwrap()
+            .is_none());
+
+        let weak = Arc::downgrade(&newer);
+        let task = start_projection_catch_up("Product", newer, StdDuration::from_millis(20));
+        assert!(
+            wait_for_row(&read_models, "p1").await,
+            "the periodic pass must apply the skipped event"
+        );
+        drop(task);
+        tokio::time::timeout(StdDuration::from_secs(1), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the handle must stop the catch-up loop");
+    }
+
+    /// An event store whose projection reads fail while `failing` is set.
+    #[derive(Clone)]
+    struct FlakyStore {
+        inner: InMemoryEventStore,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EventStore for FlakyStore {
+        async fn append(
+            &self,
+            id: &str,
+            version: arc_core::event_store::VersionCheck,
+            events: Vec<Event>,
+        ) -> arc_core::event_store::EventStoreResult<()> {
+            self.inner.append(id, version, events).await
+        }
+        async fn load(&self, id: &str) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+            self.inner.load(id).await
+        }
+        async fn load_from(
+            &self,
+            id: &str,
+            from: i64,
+        ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+            self.inner.load_from(id, from).await
+        }
+        async fn stream_all(
+            &self,
+            from: i64,
+        ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+            self.inner.stream_all(from).await
+        }
+        async fn stream_for_projection(
+            &self,
+            event_types: &[String],
+            read: arc_core::event_store::ProjectionRead<'_>,
+        ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+            use std::sync::atomic::Ordering;
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(arc_core::event_store::EventStoreError::database(
+                    "database is locked",
+                ));
+            }
+            self.inner.stream_for_projection(event_types, read).await
+        }
+        async fn get_version(&self, id: &str) -> arc_core::event_store::EventStoreResult<i64> {
+            self.inner.get_version(id).await
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A pass whose read fails is logged at error level, the loop goes on,
+    /// and the next pass applies the pending event.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failing_catch_up_pass_is_logged_and_the_next_one_runs() {
+        use std::sync::atomic::Ordering;
+        let store = FlakyStore {
+            inner: InMemoryEventStore::new(),
+            failing: Arc::default(),
+            reads: Arc::default(),
+        };
+        let read_models = Arc::new(InMemoryReadModelStore::new());
+        let engine = products_engine(Box::new(store.clone()), read_models.clone(), 1);
+        engine.sync_all().await.unwrap();
+        // Stored by a command whose bus has no projection subscribed, as when
+        // live delivery missed the event.
+        CommandBus::<ProductAggregate>::new(
+            Box::new(store.clone()),
+            Box::new(InProcessEventBus::new()),
+        )
+        .dispatch(
+            CreateProduct { id: "p1".into() },
+            CommandContext::for_actor("test"),
+        )
+        .await
+        .unwrap();
+        store.failing.store(true, Ordering::SeqCst);
+        let reads_before = store.reads.load(Ordering::SeqCst);
+
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _task = start_projection_catch_up("Product", engine, StdDuration::from_millis(20));
+        tokio::time::timeout(StdDuration::from_secs(3), async {
+            while store.reads.load(Ordering::SeqCst) < reads_before + 2 {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the loop must go on after a failed pass");
+        assert!(read_models
+            .get("products_view", "p1")
+            .await
+            .unwrap()
+            .is_none());
+        store.failing.store(false, Ordering::SeqCst);
+        assert!(
+            wait_for_row(&read_models, "p1").await,
+            "a later pass must apply the event"
+        );
+
+        // The pass logs after its commit, which made the row visible.
+        let text = || String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let _ = tokio::time::timeout(StdDuration::from_secs(3), async {
+            while !text().contains("caught_up_events=1") {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let text = text();
+        assert!(
+            text.contains("ERROR") && text.contains("Periodic projection catch-up failed"),
+            "{text}"
+        );
+        assert!(text.contains("database is locked"), "{text}");
+        assert!(
+            text.contains("Periodic projection catch-up applied events")
+                && text.contains("caught_up_events=1"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_catch_up_interval_defaults_to_a_minute_and_zero_disables_it() {
+        let parse = |value: Option<&str>| {
+            match value {
+                Some(value) => std::env::set_var(PROJECTIONS_CATCH_UP_ENV, value),
+                None => std::env::remove_var(PROJECTIONS_CATCH_UP_ENV),
+            }
+            let parsed = catch_up_interval_from_env();
+            std::env::remove_var(PROJECTIONS_CATCH_UP_ENV);
+            parsed
+        };
+        assert_eq!(parse(None).unwrap(), Some(StdDuration::from_secs(60)));
+        assert_eq!(parse(Some("")).unwrap(), Some(StdDuration::from_secs(60)));
+        assert_eq!(
+            parse(Some(" 15 ")).unwrap(),
+            Some(StdDuration::from_secs(15))
+        );
+        assert_eq!(parse(Some("0")).unwrap(), None);
+        for bad in ["-1", "1.5", "60s", "soon"] {
+            let error = parse(Some(bad)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert!(
+                error.to_string().contains(PROJECTIONS_CATCH_UP_ENV),
+                "{error}"
+            );
+        }
+    }
+
+    /// `0` starts no loop: a pending event stays pending.
+    #[tokio::test]
+    async fn a_disabled_catch_up_starts_no_loop() {
+        let event_store = InMemoryEventStore::new();
+        let read_models = Arc::new(InMemoryReadModelStore::new());
+        let engine = products_engine(Box::new(event_store.clone()), read_models.clone(), 1);
+        let runtime = runtime::<ProductAggregate>(
+            event_store,
+            read_models,
+            "ProductCreated",
+            "products_view",
+        )
+        .await
+        .with_projection_catch_up("Product", engine.clone(), None);
+        assert!(runtime.projection_catch_up.is_none());
+        assert_eq!(Arc::strong_count(&engine), 1, "no loop holds the engine");
+        let runtime = runtime.with_projection_catch_up(
+            "Product",
+            engine.clone(),
+            Some(StdDuration::from_secs(60)),
+        );
+        assert!(runtime.projection_catch_up.is_some());
+    }
+
+    #[actix_web::test]
+    #[serial_test::serial]
+    async fn a_bad_catch_up_interval_fails_startup_before_any_connection() {
+        std::env::set_var("DATABASE_DRIVER", "sqlite");
+        std::env::set_var("DATABASE_URL", "catch-up-interval-never-created.sqlite");
+        std::env::set_var(PROJECTIONS_CATCH_UP_ENV, "soon");
+        let error = crate::ArcApp::builder()
+            .register_aggregate::<ProductAggregate>()
+            .register_routes(|_| {})
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        for key in ["DATABASE_DRIVER", "DATABASE_URL", PROJECTIONS_CATCH_UP_ENV] {
+            std::env::remove_var(key);
+        }
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains(PROJECTIONS_CATCH_UP_ENV),
+            "{error}"
+        );
+        assert!(!std::path::Path::new("catch-up-interval-never-created.sqlite").exists());
+    }
+
+    /// Two registrations whose projectors share a name would share one
+    /// marker and one set of checkpoints: startup fails before any
+    /// connection, naming the projection and both aggregates.
+    #[actix_web::test]
+    #[serial_test::serial]
+    async fn two_registrations_sharing_a_projection_name_fail_startup() {
+        std::env::set_var("DATABASE_DRIVER", "sqlite");
+        std::env::set_var("DATABASE_URL", "shared-projection-never-created.sqlite");
+        let shared = || RecordingProjector {
+            event_type: "ProductCreated",
+            table: "catalog_view",
+        };
+        let error = crate::ArcApp::builder()
+            .register_aggregate::<ProductAggregate>()
+            .register_projector(shared(), "catalog_view")
+            .register_aggregate::<OrderAggregate>()
+            .register_projector(
+                RecordingProjector {
+                    event_type: "OrderPlaced",
+                    table: "orders_view",
+                },
+                "orders_view",
+            )
+            .register_projector(shared(), "catalog_view")
+            .register_routes(|_| {})
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "projection catalog_view is registered by aggregates Product and Order; a \
+             projection's name is its checkpoint identity, so each registration needs \
+             projectors with their own names"
+        );
+
+        // A supplied stack's engine counts too.
+        let event_store = InMemoryEventStore::new();
+        let read_models = Arc::new(InMemoryReadModelStore::new());
+        let runtime_engine = products_engine(Box::new(event_store.clone()), read_models.clone(), 1);
+        let stack = arc_stack::es_stack::SharedStack {
+            command_bus: Arc::new(CommandBus::<OrderAggregate>::new(
+                Box::new(event_store),
+                Box::new(InProcessEventBus::new()),
+            )),
+            read_model_store: read_models,
+            projection_engine: runtime_engine,
+        };
+        let error = crate::ArcApp::builder()
+            .register_aggregate::<ProductAggregate>()
+            .register_projector(
+                RecordingProjector {
+                    event_type: "ProductCreated",
+                    table: "products_view",
+                },
+                "products_view",
+            )
+            .register_aggregate_with_stack(stack)
+            .register_routes(|_| {})
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().starts_with(
+                "projection products_view is registered by aggregates Product and Order;"
+            ),
+            "{error}"
+        );
+
+        // One registration naming it twice is named as such.
+        let error = crate::ArcApp::builder()
+            .register_aggregate::<ProductAggregate>()
+            .register_projector(shared(), "catalog_view")
+            .register_projector(shared(), "catalog_view")
+            .register_routes(|_| {})
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        for key in ["DATABASE_DRIVER", "DATABASE_URL"] {
+            std::env::remove_var(key);
+        }
+        assert!(
+            error
+                .to_string()
+                .starts_with("projection catalog_view is registered twice by aggregate Product;"),
+            "{error}"
+        );
+        assert!(!std::path::Path::new("shared-projection-never-created.sqlite").exists());
     }
 
     #[post("/products")]

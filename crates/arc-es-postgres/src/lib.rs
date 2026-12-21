@@ -3,7 +3,8 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, VersionCheck,
+    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, ProjectionRead,
+    VersionCheck,
 };
 use arc_core::integrity::{EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError};
 use arc_core::snapshot::Snapshot;
@@ -673,6 +674,134 @@ impl PostgresEventStore {
         Ok(events)
     }
 
+    /// Like [`Self::verify_stream_integrity_rows`], for a read that may skip
+    /// sequences within an aggregate (events of other types filtered out).
+    /// Every event is checked against its immediate predecessor, and so is
+    /// every stored event the read skipped between the aggregate's floor (its
+    /// checkpoint for `projection`, else 0) and the last event returned: a
+    /// handled event retyped to an unhandled type fails the read.
+    async fn verify_filtered_stream_integrity_rows(
+        &self,
+        integrity: &IntegrityConfig,
+        rows: &[EventRow],
+        projection: Option<&str>,
+    ) -> EventStoreResult<Vec<Event>> {
+        use std::collections::HashMap;
+
+        let mut last_by_aggregate: HashMap<(String, String), (i64, EventSignature)> =
+            HashMap::new();
+        let mut events = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            let event = row.to_event()?;
+            let stream = (event.aggregate_type.clone(), event.aggregate_id.clone());
+            let (after, signature) = match last_by_aggregate.get(&stream) {
+                Some((sequence, signature)) => (*sequence, Some(signature.clone())),
+                None => match projection {
+                    Some(projection) => (self.checkpoint_floor(projection, &stream).await?, None),
+                    None => (0, None),
+                },
+            };
+            let previous = match signature {
+                Some(signature) if after + 1 == event.sequence => signature,
+                _ if after + 1 < event.sequence => {
+                    self.verify_skipped_rows(integrity, &stream, after + 1, event.sequence - 1)
+                        .await?
+                }
+                _ => {
+                    self.previous_signature_no_tx(
+                        Some(&event.aggregate_type),
+                        &event.aggregate_id,
+                        event.sequence,
+                    )
+                    .await?
+                }
+            };
+
+            let expected = integrity.chain.sign_event(&previous, &event)?;
+            let claimed = self
+                .required_signature(row, &event.aggregate_id, event.sequence)
+                .await?;
+            if expected != claimed {
+                return Err(EventStoreError::from(IntegrityError::BrokenAt {
+                    aggregate_id: event.aggregate_id,
+                    sequence: event.sequence,
+                }));
+            }
+
+            last_by_aggregate.insert(stream, (event.sequence, claimed));
+            events.push(event);
+        }
+
+        Ok(events)
+    }
+
+    /// `last_sequence` of the projection's checkpoint for one aggregate, 0
+    /// when it has none.
+    async fn checkpoint_floor(
+        &self,
+        projection: &str,
+        (aggregate_type, aggregate_id): &(String, String),
+    ) -> EventStoreResult<i64> {
+        let row = sqlx::query(
+            "SELECT last_sequence FROM projection_checkpoints \
+             WHERE projection = $1 AND aggregate_type = $2 AND aggregate_id = $3",
+        )
+        .bind(projection)
+        .bind(aggregate_type)
+        .bind(aggregate_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        row.map_or(Ok(0), |row| {
+            row.try_get("last_sequence")
+                .map_err(|e| EventStoreError::database(e.to_string()))
+        })
+    }
+
+    /// Chain-verify the stored events of one aggregate with sequences
+    /// `from..=to` (events a type-filtered read skipped) and return the last
+    /// one's signature, the predecessor of the event at `to + 1`.
+    async fn verify_skipped_rows(
+        &self,
+        integrity: &IntegrityConfig,
+        (aggregate_type, aggregate_id): &(String, String),
+        from: i64,
+        to: i64,
+    ) -> EventStoreResult<EventSignature> {
+        let rows = sqlx::query(
+            "SELECT e.*, e.payload::text AS payload_text FROM events e
+             WHERE e.aggregate_type = $1 AND e.aggregate_id = $2
+               AND e.sequence BETWEEN $3 AND $4
+             ORDER BY e.sequence ASC",
+        )
+        .bind(aggregate_type)
+        .bind(aggregate_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        let mut previous = self
+            .previous_signature_no_tx(Some(aggregate_type), aggregate_id, from)
+            .await?;
+        for row in &rows {
+            let row = EventRow::from_pg_row(row)?;
+            let event = row.to_event()?;
+            let claimed = self
+                .required_signature(&row, aggregate_id, event.sequence)
+                .await?;
+            if integrity.chain.sign_event(&previous, &event)? != claimed {
+                return Err(EventStoreError::from(IntegrityError::BrokenAt {
+                    aggregate_id: event.aggregate_id,
+                    sequence: event.sequence,
+                }));
+            }
+            previous = claimed;
+        }
+        Ok(previous)
+    }
+
     async fn previous_signature_no_tx(
         &self,
         aggregate_type: Option<&str>,
@@ -986,6 +1115,59 @@ impl EventStore for PostgresEventStore {
         match self.integrity.as_ref() {
             Some(integrity) => {
                 self.verify_stream_integrity_rows(integrity, &event_rows)
+                    .await
+            }
+            None => event_rows
+                .iter()
+                .map(|r| r.to_event())
+                .collect::<EventStoreResult<_>>(),
+        }
+    }
+
+    async fn stream_for_projection(
+        &self,
+        event_types: &[String],
+        read: ProjectionRead<'_>,
+    ) -> EventStoreResult<Vec<Event>> {
+        if event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let projection = match read {
+            ProjectionRead::All => None,
+            ProjectionRead::AfterCheckpoints { projection } => Some(projection),
+        };
+        let query = match read {
+            ProjectionRead::All => sqlx::query(
+                "SELECT e.*, e.payload::text AS payload_text FROM events e
+                 WHERE e.event_type = ANY($1)
+                 ORDER BY e.id ASC",
+            )
+            .bind(event_types),
+            ProjectionRead::AfterCheckpoints { projection } => sqlx::query(
+                "SELECT e.*, e.payload::text AS payload_text FROM events e
+                 LEFT JOIN projection_checkpoints c
+                        ON c.projection = $2 AND c.aggregate_type = e.aggregate_type
+                       AND c.aggregate_id = e.aggregate_id AND c.aggregate_type <> ''
+                 WHERE e.event_type = ANY($1)
+                   AND (c.last_sequence IS NULL OR e.sequence > c.last_sequence)
+                 ORDER BY e.id ASC",
+            )
+            .bind(event_types)
+            .bind(projection),
+        };
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| EventStoreError::database(e.to_string()))?;
+
+        let event_rows: Vec<EventRow> = rows
+            .iter()
+            .map(EventRow::from_pg_row)
+            .collect::<EventStoreResult<_>>()?;
+
+        match self.integrity.as_ref() {
+            Some(integrity) => {
+                self.verify_filtered_stream_integrity_rows(integrity, &event_rows, projection)
                     .await
             }
             None => event_rows
@@ -1585,6 +1767,151 @@ mod tests {
             Some(events[0].clone())
         );
         assert_eq!(applied.load(Ordering::SeqCst), 1);
+    }
+
+    struct PgCounting(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl arc_core::projection::Projector for PgCounting {
+        fn name(&self) -> &str {
+            "PgCounting"
+        }
+        fn handles(&self) -> Vec<String> {
+            vec!["Created".into(), "Renamed".into()]
+        }
+        async fn apply(
+            &self,
+            event: &Event,
+            store: &dyn arc_core::read_model_store::ReadModelStore,
+        ) -> ProjectionResult<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            store
+                .upsert(arc_core::read_model_store::Upsert::new(
+                    "pg_counting_view",
+                    &event.aggregate_id,
+                    json!({"id": event.aggregate_id, "version": event.sequence}),
+                ))
+                .await
+                .map_err(|e| arc_core::projection::ProjectionError::other(e.to_string()))
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_checkpointed_sync_catches_up_and_skips_redeliveries() {
+        use arc_core::read_model_store::{Checkpoint, CheckpointKey, ReadModelStore};
+        let Some(store) = setup_integrity_test_store().await else {
+            return;
+        };
+        let read_models = PostgresReadModelStore::with_pool(store.pool().clone());
+        let second = PostgresReadModelStore::with_pool(store.pool().clone());
+        let (left, right) =
+            tokio::join!(read_models.initialize_schema(), second.initialize_schema());
+        left.unwrap();
+        right.unwrap();
+        sqlx::raw_sql(
+            "DROP TABLE IF EXISTS pg_counting_view;
+             CREATE TABLE pg_counting_view (id TEXT PRIMARY KEY, version BIGINT NOT NULL, data JSONB NOT NULL);
+             DELETE FROM projection_checkpoints WHERE projection = 'PgCounting';",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let append = |id: &'static str, events: Vec<(i64, &'static str)>, check: VersionCheck| {
+            let store = store.clone();
+            async move {
+                let events = events
+                    .into_iter()
+                    .map(|(sequence, ty)| stamped_event("Item", id, sequence, ty, json!({})))
+                    .collect();
+                store.append_to("Item", id, check, events).await.unwrap();
+            }
+        };
+        append(
+            "a",
+            vec![(1, "Created"), (2, "Ignored"), (3, "Renamed")],
+            VersionCheck::New,
+        )
+        .await;
+        append("b", vec![(1, "Created")], VersionCheck::New).await;
+
+        let applied = Arc::new(AtomicUsize::new(0));
+        let read_models: Arc<dyn ReadModelStore> = Arc::new(read_models);
+        let mut engine = ProjectionEngine::new(Box::new(store.clone()));
+        engine.register_projector(
+            Box::new(PgCounting(applied.clone())),
+            read_models.clone(),
+            "pg_counting_view",
+        );
+        let report = engine.sync_all().await.unwrap();
+        assert_eq!(report.rebuilt, ["PgCounting"]);
+        assert_eq!(applied.load(Ordering::SeqCst), 3);
+        let key = |id: &str| CheckpointKey::new("PgCounting", "Item", id);
+        assert_eq!(
+            read_models.checkpoint(&key("a")).await.unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 3
+            })
+        );
+
+        let handles = vec!["Created".to_string(), "Renamed".to_string()];
+        let after = ProjectionRead::AfterCheckpoints {
+            projection: "PgCounting",
+        };
+        assert!(store
+            .stream_for_projection(&handles, after)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .stream_for_projection(&handles, ProjectionRead::All)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        let report = engine.sync_all().await.unwrap();
+        assert!(report.rebuilt.is_empty());
+        assert_eq!(applied.load(Ordering::SeqCst), 3);
+
+        append("a", vec![(4, "Renamed")], VersionCheck::Expected(3)).await;
+        let report = engine.sync_all().await.unwrap();
+        assert_eq!(report.caught_up_events, 1);
+        let a4 = store.load_event("Item", "a", 4).await.unwrap().unwrap();
+        engine.process(&a4).await.unwrap();
+        assert_eq!(applied.load(Ordering::SeqCst), 4, "a redelivery is skipped");
+
+        append(
+            "b",
+            vec![(2, "Ignored"), (3, "Renamed")],
+            VersionCheck::Expected(1),
+        )
+        .await;
+        let b3 = store.load_event("Item", "b", 3).await.unwrap().unwrap();
+        engine.process(&b3).await.unwrap();
+        assert_eq!(applied.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            read_models.checkpoint(&key("b")).await.unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 3
+            })
+        );
+
+        engine.rebuild_all().await.unwrap();
+        assert_eq!(applied.load(Ordering::SeqCst), 10);
+        assert_eq!(
+            read_models.checkpoint_versions("PgCounting").await.unwrap(),
+            Some((1, 1))
+        );
+        sqlx::raw_sql(
+            "DROP TABLE pg_counting_view; DELETE FROM projection_checkpoints WHERE projection = 'PgCounting';",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

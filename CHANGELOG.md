@@ -10,8 +10,108 @@
   `.agents/resume` gives each server its own keys and starts the app on
   127.0.0.1:8080; `.agents/services` starts and stops it. See
   `docs/firebrik-environment.md`.
+- Projection checkpoints (ADR 0006). A new `projection_checkpoints` table
+  keeps, per projection and aggregate, the projector version and the last
+  applied sequence, plus one reserved marker row per projection
+  (`aggregate_type = ''`, `aggregate_id = ''`) that only a rebuild writes, at
+  the projector version it rebuilt with. `ProjectionEngine::sync_all()` is the
+  new startup entry point: it rebuilds a projection only when its marker is
+  missing or older than the projector version (or an aggregate row is older
+  than the marker), then reads only the events past each aggregate's
+  checkpoint. A projection that was built with no handled events yet is not
+  rebuilt again. A projection whose marker or any checkpoint is at a newer
+  projector version (an older binary during a rolling deploy) is left
+  untouched and reported as a `VersionAhead` failure. New API: `Projector::version()` (default 1),
+  `EventStore::stream_for_projection` with `ProjectionRead`,
+  `ReadModelStore::{supports_checkpoints, checkpoint, checkpoint_versions,
+  projection_checkpoints, commit_batch}` with
+  `ReadModelBatch`/`CheckpointWrite`/`ProjectionReset`/`ResetCondition`/`ProjectionCheckpoints`,
+  `CheckpointKey::projection_marker`,
+  the staged `ReadModelTransaction`, `Projection::{version,
+  checkpoint_target, apply_in, apply_authoritative_in}`, and
+  `SyncReport`/`SyncFailure`. Every new trait method has a default, so custom
+  stores and projections compile unchanged and keep clear-and-replay.
+- `ARC_PROJECTIONS_REBUILD` operator switch (comma-separated projection names,
+  or `all`): `arc serve` force-rebuilds those projections at startup in both
+  bus modes, replacing rows and checkpoints a newer projector version wrote and
+  writing the marker at the running version. This is the recovery after
+  rolling a projector back. An unknown name, or a failing forced rebuild, fails
+  startup. New API: `ProjectionEngine::sync_all_with(&ForcedRebuild)` and
+  `ForcedRebuild::{parse, includes, unknown}`.
+- Periodic projection catch-up: while it serves, `arc serve` runs the new
+  `ProjectionEngine::catch_up_all()` every `ARC_PROJECTIONS_CATCH_UP_SECS`
+  seconds (default 60, `0` disables it), in both bus modes and for supplied
+  stacks. It applies stored events that live delivery missed (an older
+  instance's `VersionAhead` skip during a rolling deploy, a dead-lettered
+  Benthos delivery) without waiting for the aggregate's next event or a
+  restart. It only catches up, with the startup catch-up's transactional
+  checkpoint rules, never resets or rebuilds, and leaves a projection a newer
+  projector owns alone. Passes never overlap; an error or panic is logged and
+  the next pass runs; the loop stops with the server. An invalid value fails
+  startup. On SQLite a pass (and the startup catch-up) reads in statements of
+  10,000 event ids, so commands commit between them instead of waiting for
+  the whole read in rollback-journal mode.
 
 ### Changed
+
+- **Breaking:** `arc serve` no longer clears and replays every read model at
+  every start; it calls `sync_all()`, with the in-process bus and with
+  `EVENT_BUS=nats` alike, before the bus is connected. Under NATS this is what
+  applies a projector version bump and catches up events Benthos
+  dead-lettered; Benthos deliveries during the sync stay safe because every
+  write is a checkpoint compare-and-set. Each
+  read-model change and its checkpoint commit in one transaction, so a reader
+  never sees an empty or half-built table and a failed rebuild leaves the
+  previous rows. Startup now **fails** (non-zero exit) on duplicate projection
+  names, a missing `projection_checkpoints` table, or a failed checkpoint or
+  event read; a projector error for one projection or aggregate is logged and
+  startup continues.
+- **Breaking:** `ProjectionEngine::process` (and so the in-process bus and the
+  Benthos endpoint `process_external_delivery`) is checkpoint-aware: a
+  redelivered event (sequence at or below the checkpoint) is acknowledged
+  without being applied, a gap is filled from the event store first, and a
+  checkpoint written by a newer projector version returns the new
+  `ProjectionError::VersionAhead` (HTTP 500 at the projection endpoint, so
+  Benthos retries). New error variants `ReadModelError::{Conflict,
+  Unsupported}` and `ProjectionError::VersionAhead` break exhaustive matches.
+- The in-process live path (`ProjectionEngineHandler`, now calling the new
+  `ProjectionEngine::process_live`) no longer fails a command whose events are
+  already stored when a projection is owned by a newer projector version: it
+  logs a warning (projection, aggregate, both versions), writes nothing for
+  that projection, and the other projections still get the event; an
+  it is applied by the next periodic catch-up pass of an up-to-date instance, the aggregate's next event, or the next start of an up-to-date instance. `process` and the Benthos
+  endpoint still return `VersionAhead` (HTTP 500, retried by Benthos).
+- **Breaking:** `arc serve` fails at startup, before any connection, when two
+  aggregate registrations (or one registration twice) register projectors
+  with the same name, naming the projection and both aggregates: a
+  projection's name is its checkpoint identity, so they would share one
+  marker and one set of checkpoints. Covers `register_projector(s)` and
+  `register_aggregate_with_stack`. `arc-ffi`'s `CoreRegistry::open` applies
+  the same rule per database: a core whose engine runs a projection name that
+  another aggregate's core on the same `CoreKey` already runs (or runs one
+  twice) fails with the new `FfiError::ProjectionNameConflict` and is never
+  handed out (breaks exhaustive matches). The shared check is
+  `arc_core::projection::find_shared_projection_name`.
+- **Breaking:** `Projector::init` is now called, as documented: the engine
+  runs it once per engine, before a projection's first sync, catch-up, rebuild
+  or processed event (new `Projection::init`, delegated by `ProjectionUnit`).
+  It must be idempotent. A failure returns the new
+  `ProjectionError::InitFailed` (breaks exhaustive matches) and is retried by
+  the next call.
+- `process` and catch-up check an aggregate with no checkpoint yet against the
+  projection's marker, so an older projector no longer starts a row under a
+  rebuild by a newer version.
+- **Breaking:** every built-in event store refuses at append an event whose
+  `aggregate_type` or `aggregate_id` is empty or whitespace-only (new
+  `EventStoreError::InvalidStreamIdentity`, raised by `validate_audit_batch`):
+  the empty pair is the reserved projection marker key. See Upgrading for the
+  SQL that finds legacy rows.
+- **Breaking:** `rebuild_all()` and `rebuild_projection()` still always
+  rebuild, now atomically, and write checkpoints at the current projector
+  version.
+- `PostgresReadModelStore::initialize_schema` creates `projection_checkpoints`
+  and runs its DDL (with `users_view`) in one transaction behind an advisory
+  lock, so concurrent starts do not race.
 
 - **Breaking:** `arc-es-postgres` now uses `sqlx-core` and `sqlx-postgres`
   **0.9** (0.9.1 in `Cargo.lock`) instead of 0.8.6, so its `PgPool`,
@@ -59,6 +159,15 @@
 
 ### Upgrade notes
 
+- **SQLite apps add one migration** (web and Android):
+  `migrations/2026-12-20-000001_create_projection_checkpoints/` with the SQL in
+  `docs/upgrading.md`, then `make migrate`. Without it `arc serve` exits with
+  a message naming the migration. Postgres apps need nothing: the next start
+  creates the table. The first start after the upgrade rebuilds every
+  projection once, atomically, in both bus modes. A database that already has
+  checkpoint rows from a pre-release build of this change but no marker rows
+  is also rebuilt once, at its next start. Supplied-stack and FFI callers should call
+  `projection_engine.sync_all()` at startup instead of `rebuild_all()`.
 - An application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection`
   to `PostgresEventStore::with_pool`, `PostgresReadModelStore::with_pool`,
   `with_write_guard` or `PostgresSessionStore`: the types come from a different

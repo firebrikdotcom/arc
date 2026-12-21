@@ -13,7 +13,8 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, VersionCheck,
+    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, ProjectionRead,
+    VersionCheck,
 };
 use arc_core::integrity::{EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError};
 use arc_core::snapshot::Snapshot;
@@ -249,9 +250,23 @@ mod schema {
             created_at -> BigInt,
         }
     }
+
+    // Owned by `SqliteReadModelStore` (ADR 0006); the event store only reads
+    // it to stream events past each aggregate's checkpoint.
+    diesel::table! {
+        projection_checkpoints (projection, aggregate_type, aggregate_id) {
+            projection -> Text,
+            version -> BigInt,
+            aggregate_type -> Text,
+            aggregate_id -> Text,
+            last_sequence -> BigInt,
+        }
+    }
+
+    diesel::allow_tables_to_appear_in_same_query!(events, projection_checkpoints);
 }
 
-use schema::{events, snapshots};
+use schema::{events, projection_checkpoints, snapshots};
 
 type Pool = r2d2::Pool<ConnectionManager<SqliteConnection>>;
 
@@ -261,6 +276,7 @@ pub struct SqliteEventStore {
     pool: Arc<Pool>,
     gate: Arc<file_gate::FileGate>,
     integrity: Option<Arc<IntegrityConfig>>,
+    paging: ProjectionPaging,
 }
 
 struct IntegrityConfig {
@@ -395,6 +411,7 @@ impl SqliteEventStore {
         Ok(SqliteEventStore {
             pool: Arc::new(pool),
             gate: file_gate::FileGate::new(),
+            paging: ProjectionPaging::default(),
             integrity: None,
         })
     }
@@ -418,6 +435,7 @@ impl SqliteEventStore {
         SqliteEventStore {
             pool: Arc::new(pool),
             gate: file_gate::FileGate::new(),
+            paging: ProjectionPaging::default(),
             integrity: None,
         }
     }
@@ -432,11 +450,26 @@ impl SqliteEventStore {
         Ok(SqliteEventStore {
             pool: Arc::new(pool),
             gate: file_gate::FileGate::new(),
+            paging: ProjectionPaging::default(),
             integrity: Some(Arc::new(IntegrityConfig {
                 chain: Arc::new(HmacSha256Chain::new(key).map_err(EventStoreError::from)?),
                 key_id: key_id.into(),
             })),
         })
+    }
+}
+
+#[cfg(test)]
+impl SqliteEventStore {
+    /// Read `AfterCheckpoints` in ranges of `ids`, calling `between_pages`
+    /// after each range but the last.
+    fn with_projection_paging(
+        mut self,
+        ids: i32,
+        between_pages: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.paging = ProjectionPaging { ids, between_pages };
+        self
     }
 }
 
@@ -558,6 +591,258 @@ fn verify_stream_integrity_records(
     }
 
     Ok(events)
+}
+
+/// `last_sequence` of the projection's checkpoint for one aggregate, 0 when
+/// it has none.
+fn checkpoint_floor(
+    conn: &mut SqliteConnection,
+    projection: &str,
+    (aggregate_type, aggregate_id): &(String, String),
+) -> EventStoreResult<i64> {
+    projection_checkpoints::table
+        .filter(projection_checkpoints::projection.eq(projection))
+        .filter(projection_checkpoints::aggregate_type.eq(aggregate_type))
+        .filter(projection_checkpoints::aggregate_id.eq(aggregate_id))
+        .select(projection_checkpoints::last_sequence)
+        .first::<i64>(conn)
+        .optional()
+        .map(|floor| floor.unwrap_or(0))
+        .map_err(|e| EventStoreError::database(e.to_string()))
+}
+
+/// Chain-verify the stored events of one aggregate with sequences `from..=to`
+/// (events a type-filtered read skipped) and return the last one's signature,
+/// the predecessor of the event at `to + 1`.
+fn verify_skipped_records(
+    conn: &mut SqliteConnection,
+    integrity: &IntegrityConfig,
+    (aggregate_type, aggregate_id): &(String, String),
+    from: i64,
+    to: i64,
+) -> EventStoreResult<EventSignature> {
+    let skipped: Vec<EventRecord> = events::table
+        .filter(events::aggregate_type.eq(aggregate_type))
+        .filter(events::aggregate_id.eq(aggregate_id))
+        .filter(events::sequence.between(from, to))
+        .order(events::sequence.asc())
+        .load(conn)
+        .map_err(|e| EventStoreError::database(e.to_string()))?;
+    let mut previous =
+        previous_signature_for_aggregate(conn, Some(aggregate_type), aggregate_id, from)?;
+    for record in &skipped {
+        let event = record.to_event()?;
+        let claimed = required_signature(record, aggregate_id, event.sequence)?;
+        if integrity.chain.sign_event(&previous, &event)? != claimed {
+            return Err(EventStoreError::from(IntegrityError::BrokenAt {
+                aggregate_id: event.aggregate_id,
+                sequence: event.sequence,
+            }));
+        }
+        previous = claimed;
+    }
+    Ok(previous)
+}
+
+/// Verifies a stream read that may skip sequences within an aggregate (events
+/// of other types filtered out), one page of records after another. Every
+/// event is checked against its immediate predecessor, and so is every stored
+/// event the read skipped between the aggregate's floor (its checkpoint for
+/// `projection`, else 0) and the last event returned: a handled event retyped
+/// to an unhandled type fails the read instead of being passed over. The last
+/// event verified per aggregate is kept across pages, so a predecessor read in
+/// an earlier page is still the one the next event is chained to.
+struct FilteredStreamVerifier<'a> {
+    integrity: &'a IntegrityConfig,
+    projection: Option<&'a str>,
+    last_by_aggregate: std::collections::HashMap<(String, String), (i64, EventSignature)>,
+}
+
+impl<'a> FilteredStreamVerifier<'a> {
+    fn new(integrity: &'a IntegrityConfig, projection: Option<&'a str>) -> Self {
+        Self {
+            integrity,
+            projection,
+            last_by_aggregate: std::collections::HashMap::new(),
+        }
+    }
+
+    fn verify(
+        &mut self,
+        conn: &mut SqliteConnection,
+        records: &[EventRecord],
+    ) -> EventStoreResult<Vec<Event>> {
+        let integrity = self.integrity;
+        let mut events = Vec::with_capacity(records.len());
+        for record in records {
+            let event = record.to_event()?;
+            let stream = (event.aggregate_type.clone(), event.aggregate_id.clone());
+            let (after, signature) = match self.last_by_aggregate.get(&stream) {
+                Some((sequence, signature)) => (*sequence, Some(signature.clone())),
+                None => match self.projection {
+                    Some(projection) => (checkpoint_floor(conn, projection, &stream)?, None),
+                    None => (0, None),
+                },
+            };
+            let previous = match signature {
+                Some(signature) if after + 1 == event.sequence => signature,
+                _ if after + 1 < event.sequence => {
+                    verify_skipped_records(conn, integrity, &stream, after + 1, event.sequence - 1)?
+                }
+                _ => previous_signature_for_aggregate(
+                    conn,
+                    Some(&event.aggregate_type),
+                    &event.aggregate_id,
+                    event.sequence,
+                )?,
+            };
+
+            let expected = integrity.chain.sign_event(&previous, &event)?;
+            let claimed = required_signature(record, &event.aggregate_id, event.sequence)?;
+            if expected != claimed {
+                return Err(EventStoreError::from(IntegrityError::BrokenAt {
+                    aggregate_id: event.aggregate_id,
+                    sequence: event.sequence,
+                }));
+            }
+
+            self.last_by_aggregate
+                .insert(stream, (event.sequence, claimed));
+            events.push(event);
+        }
+        Ok(events)
+    }
+}
+
+/// Width, in `events.id` values, of one statement of an `AfterCheckpoints`
+/// read. In rollback-journal mode a running SELECT holds the file's shared
+/// lock and every commit waits for it, so the periodic catch-up pass reads in
+/// short statements instead of one scan of the log; writers commit between
+/// them. A range, not a `LIMIT`: a keyset page that matches nothing still
+/// scans to the end of the table, a range stops at its upper id.
+pub(crate) const PROJECTION_READ_PAGE: i32 = 10_000;
+
+/// How `stream_for_projection` splits an `AfterCheckpoints` read.
+#[derive(Clone)]
+struct ProjectionPaging {
+    /// Ids per statement.
+    ids: i32,
+    /// Called after each page, with no statement running (tests only).
+    #[cfg(test)]
+    between_pages: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for ProjectionPaging {
+    fn default() -> Self {
+        Self {
+            ids: PROJECTION_READ_PAGE,
+            #[cfg(test)]
+            between_pages: None,
+        }
+    }
+}
+
+fn map_projection_read_error(error: diesel::result::Error) -> EventStoreError {
+    let message = error.to_string();
+    if message.contains("no such table: projection_checkpoints") {
+        EventStoreError::database(read_model_store::MISSING_CHECKPOINTS_TABLE.to_string())
+    } else {
+        EventStoreError::database(message)
+    }
+}
+
+/// Handled events with `low < id <= high` past `projection`'s checkpoint for
+/// their aggregate (every event of aggregates without one), in id order.
+fn load_after_checkpoints_page(
+    conn: &mut SqliteConnection,
+    event_types: &[String],
+    projection: &str,
+    (low, high): (i32, i32),
+) -> EventStoreResult<Vec<EventRecord>> {
+    events::table
+        .left_join(
+            projection_checkpoints::table.on(projection_checkpoints::projection
+                .eq(projection)
+                .and(projection_checkpoints::aggregate_type.eq(events::aggregate_type))
+                .and(projection_checkpoints::aggregate_id.eq(events::aggregate_id))
+                .and(projection_checkpoints::aggregate_type.ne(""))),
+        )
+        .filter(events::event_type.eq_any(event_types))
+        .filter(events::id.gt(low))
+        .filter(events::id.le(high))
+        .filter(
+            projection_checkpoints::last_sequence
+                .nullable()
+                .is_null()
+                .or(events::sequence
+                    .nullable()
+                    .gt(projection_checkpoints::last_sequence.nullable())),
+        )
+        .select(events::all_columns)
+        .order(events::id.asc())
+        .load(conn)
+        .map_err(map_projection_read_error)
+}
+
+/// An `AfterCheckpoints` read in id ranges of `paging.ids`, from the lowest id
+/// to the highest one stored when the read starts, each its own statement and
+/// read permit, so the file is never held for the whole read. Events appended
+/// meanwhile are left to the next pass. Ranges are read in order and their
+/// results concatenated, so the result is ordered by id as a single read's.
+///
+/// Correctness does not depend on ids being commit order: an event committed
+/// below a range already read is missed by this read only. The checkpoint
+/// join is evaluated per range, so one aggregate's rows can be filtered
+/// against different checkpoints and the result can have holes. Neither
+/// matters: the engine uses this read only to pick aggregates with pending
+/// events and loads each one's events again from its checkpoint before
+/// applying them (an aggregate with no event in this read waits for the next
+/// pass, its checkpoint unmoved).
+fn read_after_checkpoints_paged(
+    conn: &mut SqliteConnection,
+    gate: &file_gate::FileGate,
+    integrity: Option<&IntegrityConfig>,
+    event_types: &[String],
+    projection: &str,
+    paging: &ProjectionPaging,
+) -> EventStoreResult<Vec<Event>> {
+    let (first, last) = {
+        let _reading = gate.read(conn);
+        events::table
+            .select((diesel::dsl::min(events::id), diesel::dsl::max(events::id)))
+            .first::<(Option<i32>, Option<i32>)>(conn)
+            .map_err(|e| EventStoreError::database(e.to_string()))?
+    };
+    let mut verifier =
+        integrity.map(|integrity| FilteredStreamVerifier::new(integrity, Some(projection)));
+    let mut events = Vec::new();
+    // An empty log still runs one (empty) statement, so a missing checkpoints
+    // table is reported as for a non-empty one.
+    let last = last.unwrap_or(0);
+    let mut low = first.map_or(0, |first| first.saturating_sub(1));
+    loop {
+        let high = low.saturating_add(paging.ids.max(1)).min(last);
+        {
+            let _reading = gate.read(conn);
+            let records = load_after_checkpoints_page(conn, event_types, projection, (low, high))?;
+            match verifier.as_mut() {
+                Some(verifier) => events.extend(verifier.verify(conn, &records)?),
+                None => {
+                    for record in &records {
+                        events.push(record.to_event()?);
+                    }
+                }
+            }
+        }
+        if high >= last {
+            return Ok(events);
+        }
+        #[cfg(test)]
+        if let Some(between_pages) = &paging.between_pages {
+            between_pages();
+        }
+        low = high;
+    }
 }
 
 #[async_trait]
@@ -859,6 +1144,58 @@ impl EventStore for SqliteEventStore {
                 Some(integrity) => verify_stream_integrity_records(&mut conn, integrity, &records),
                 None => records.iter().map(|r| r.to_event()).collect(),
             }
+        })
+        .await
+        .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
+    }
+
+    async fn stream_for_projection(
+        &self,
+        event_types: &[String],
+        read: ProjectionRead<'_>,
+    ) -> EventStoreResult<Vec<Event>> {
+        if event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let event_types = event_types.to_vec();
+        let projection = match read {
+            ProjectionRead::All => None,
+            ProjectionRead::AfterCheckpoints { projection } => Some(projection.to_string()),
+        };
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+        let integrity = self.integrity.clone();
+        let paging = self.paging.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mut conn = pool.get().map_err(|e| {
+                EventStoreError::database(format!("Failed to get connection: {}", e))
+            })?;
+            let Some(projection) = projection else {
+                // `All` is a rebuild's read (startup or forced), not the
+                // periodic pass: one statement, so it is one snapshot of the
+                // log whatever order ids were committed in.
+                let _reading = gate.read(&mut conn);
+                let records: Vec<EventRecord> = events::table
+                    .filter(events::event_type.eq_any(&event_types))
+                    .order(events::id.asc())
+                    .load(&mut conn)
+                    .map_err(map_projection_read_error)?;
+                return match integrity.as_deref() {
+                    Some(integrity) => {
+                        FilteredStreamVerifier::new(integrity, None).verify(&mut conn, &records)
+                    }
+                    None => records.iter().map(|r| r.to_event()).collect(),
+                };
+            };
+            read_after_checkpoints_paged(
+                &mut conn,
+                &gate,
+                integrity.as_deref(),
+                &event_types,
+                &projection,
+                &paging,
+            )
         })
         .await
         .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
@@ -1495,6 +1832,534 @@ mod tests {
             assert_eq!(row.integrity_signature.as_deref().map(str::len), Some(64));
             assert_eq!(row.integrity_key_id.as_deref(), Some("test-key"));
         }
+    }
+
+    #[tokio::test]
+    async fn stream_for_projection_filters_by_type_and_checkpoint_and_verifies_gaps() {
+        let store = setup_integrity_test_store().await;
+        let events = [
+            (1, "Created"),
+            (2, "Ignored"),
+            (3, "Renamed"),
+            (4, "Renamed"),
+        ]
+        .into_iter()
+        .map(|(sequence, ty)| stamped_event("Item", "a", sequence, ty, json!({})))
+        .collect();
+        store.append("a", VersionCheck::New, events).await.unwrap();
+        let handles = vec!["Created".to_string(), "Renamed".to_string()];
+        let sequences = |events: Vec<Event>| events.iter().map(|e| e.sequence).collect::<Vec<_>>();
+
+        // Sequence 3 follows an unhandled 2: it is verified against 2's signature.
+        let all = store
+            .stream_for_projection(&handles, ProjectionRead::All)
+            .await
+            .unwrap();
+        assert_eq!(sequences(all), [1, 3, 4]);
+        assert!(store
+            .stream_for_projection(&[], ProjectionRead::All)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let pool = store.pool.clone();
+        let exec = move |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    diesel::sql_query(sql)
+                        .execute(&mut *pool.get().unwrap())
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+            }
+        };
+        exec("INSERT INTO projection_checkpoints VALUES ('P', 1, 'Item', 'a', 3)").await;
+        let after = ProjectionRead::AfterCheckpoints { projection: "P" };
+        assert_eq!(
+            sequences(store.stream_for_projection(&handles, after).await.unwrap()),
+            [4]
+        );
+        let other = ProjectionRead::AfterCheckpoints {
+            projection: "Other",
+        };
+        assert_eq!(
+            sequences(store.stream_for_projection(&handles, other).await.unwrap()),
+            [1, 3, 4]
+        );
+
+        exec("UPDATE events SET payload = '{\"x\": 1}' WHERE sequence = 4").await;
+        assert!(matches!(
+            store.stream_for_projection(&handles, after).await,
+            Err(EventStoreError::Integrity { .. })
+        ));
+
+        exec("DROP TABLE projection_checkpoints").await;
+        let error = store
+            .stream_for_projection(&handles, after)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("create_projection_checkpoints"),
+            "{error}"
+        );
+    }
+
+    async fn exec_sql(store: &SqliteEventStore, sql: String) {
+        let pool = store.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            diesel::sql_query(sql)
+                .execute(&mut *pool.get().unwrap())
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    fn identities(events: &[Event]) -> Vec<(String, i64)> {
+        events
+            .iter()
+            .map(|e| (e.aggregate_id.clone(), e.sequence))
+            .collect()
+    }
+
+    /// Three aggregates interleaved by id, handled and unhandled types, ids
+    /// with a gap of 1000 after the fifth event, and checkpoints for two of
+    /// the aggregates.
+    async fn seed_projection_log(store: &SqliteEventStore) {
+        let plan = [
+            ("a", 1, "Created"),
+            ("b", 1, "Created"),
+            ("a", 2, "Ignored"),
+            ("c", 1, "Ignored"),
+            ("a", 3, "Renamed"),
+            ("b", 2, "Renamed"),
+            ("c", 2, "Created"),
+            ("a", 4, "Renamed"),
+            ("b", 3, "Ignored"),
+            ("c", 3, "Renamed"),
+            ("b", 4, "Renamed"),
+        ];
+        for (id, sequence, ty) in plan {
+            let check = if sequence == 1 {
+                VersionCheck::New
+            } else {
+                VersionCheck::Expected(sequence - 1)
+            };
+            store
+                .append_to(
+                    "Item",
+                    id,
+                    check,
+                    vec![stamped_event("Item", id, sequence, ty, json!({}))],
+                )
+                .await
+                .unwrap();
+        }
+        exec_sql(
+            store,
+            "UPDATE events SET id = id + 1000 WHERE id > 5".into(),
+        )
+        .await;
+        exec_sql(
+            store,
+            "INSERT INTO projection_checkpoints VALUES \
+             ('P', 1, 'Item', 'a', 3), ('P', 1, 'Item', 'b', 1)"
+                .into(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn paged_after_checkpoints_read_returns_what_one_statement_returns() {
+        let handles = vec!["Created".to_string(), "Renamed".to_string()];
+        let after = ProjectionRead::AfterCheckpoints { projection: "P" };
+        for integrity in [true, false] {
+            let store = if integrity {
+                setup_integrity_test_store().await
+            } else {
+                setup_test_store().await
+            };
+            seed_projection_log(&store).await;
+            let pool = store.pool.clone();
+            let paged = |ids: i32| {
+                SqliteEventStore {
+                    pool: pool.clone(),
+                    gate: store.gate.clone(),
+                    integrity: store.integrity.clone(),
+                    paging: ProjectionPaging::default(),
+                }
+                .with_projection_paging(ids, None)
+            };
+            let single = paged(i32::MAX)
+                .stream_for_projection(&handles, after)
+                .await
+                .unwrap();
+            assert_eq!(
+                identities(&single),
+                [("b", 2), ("c", 2), ("a", 4), ("c", 3), ("b", 4)]
+                    .map(|(id, sequence)| (id.to_string(), sequence)),
+                "integrity {integrity}"
+            );
+            // 1 puts a page edge at every id; 5 ends a page right before the
+            // gap; 3 and 7 land pages inside it (empty ranges).
+            for ids in [1, 2, 3, 5, 7, 1000, PROJECTION_READ_PAGE] {
+                let events = paged(ids)
+                    .stream_for_projection(&handles, after)
+                    .await
+                    .unwrap();
+                assert_eq!(events, single, "integrity {integrity}, page {ids}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paged_read_of_an_empty_log_is_empty_and_still_names_a_missing_table() {
+        let store = setup_integrity_test_store()
+            .await
+            .with_projection_paging(2, None);
+        let handles = vec!["Created".to_string()];
+        let after = ProjectionRead::AfterCheckpoints { projection: "P" };
+        assert!(store
+            .stream_for_projection(&handles, after)
+            .await
+            .unwrap()
+            .is_empty());
+        exec_sql(&store, "DROP TABLE projection_checkpoints".into()).await;
+        let error = store
+            .stream_for_projection(&handles, after)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("create_projection_checkpoints"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_read_verifies_integrity_across_page_boundaries() {
+        let handles = vec!["Created".to_string(), "Renamed".to_string()];
+        let after = ProjectionRead::AfterCheckpoints {
+            projection: "Fresh",
+        };
+        let store = setup_integrity_test_store()
+            .await
+            .with_projection_paging(1, None);
+        seed_projection_log(&store).await;
+        // Every event is its own page: each one's predecessor was verified in
+        // an earlier page (or skipped by the type filter) and still chains.
+        assert_eq!(
+            store
+                .stream_for_projection(&handles, after)
+                .await
+                .unwrap()
+                .len(),
+            8
+        );
+        // `b` 2 (id 1006) is read in a later page than `b` 1 (id 2); retyped
+        // to an unhandled type, it is skipped by the filter and must still be
+        // verified before `b` 4 is accepted.
+        exec_sql(
+            &store,
+            "UPDATE events SET event_type = 'Ignored' \
+             WHERE aggregate_id = 'b' AND sequence = 2"
+                .into(),
+        )
+        .await;
+        assert!(matches!(
+            store.stream_for_projection(&handles, after).await,
+            Err(EventStoreError::Integrity { .. })
+        ));
+        exec_sql(
+            &store,
+            "UPDATE events SET event_type = 'Renamed' \
+             WHERE aggregate_id = 'b' AND sequence = 2"
+                .into(),
+        )
+        .await;
+        // A handled event whose predecessor was returned in the previous page.
+        exec_sql(
+            &store,
+            "UPDATE events SET payload = '{\"x\": 1}' \
+             WHERE aggregate_id = 'c' AND sequence = 3"
+                .into(),
+        )
+        .await;
+        assert!(matches!(
+            store.stream_for_projection(&handles, after).await,
+            Err(EventStoreError::Integrity { .. })
+        ));
+    }
+
+    /// The catch-up pass's read holds the file only one page at a time: a
+    /// writer that will not wait at all commits between pages. An event
+    /// committed meanwhile below the ranges already read is not in this read
+    /// and is returned by the next one, as the next catch-up pass would read
+    /// it.
+    #[tokio::test]
+    async fn writers_commit_between_pages_and_a_late_lower_id_is_read_next_pass() {
+        use diesel::connection::SimpleConnection;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = std::env::temp_dir().join(format!("arc-paging-{}.sqlite", Uuid::new_v4()));
+        let _cleanup = RemoveDatabase(path.clone());
+        let url = path.to_str().unwrap().to_string();
+        let seeded = SqliteEventStore::new(&url).await.unwrap();
+        {
+            let mut conn = seeded.pool.get().unwrap();
+            crate::test_support::migrate(&mut conn);
+            let mode: Vec<JournalMode> = diesel::sql_query("PRAGMA journal_mode")
+                .load(&mut *conn)
+                .unwrap();
+            assert_eq!(mode[0].journal_mode, "delete");
+        }
+        seed_projection_log(&seeded).await;
+        // Free ids below every event, for the late commit.
+        exec_sql(&seeded, "UPDATE events SET id = id + 100".into()).await;
+        let pages = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let (url, pages) = (url.clone(), pages.clone());
+            Arc::new(move || {
+                if pages.fetch_add(1, Ordering::SeqCst) != 0 {
+                    return;
+                }
+                // No busy wait: this fails with `database is locked` if any
+                // statement of the read still holds the shared lock.
+                let mut other = SqliteConnection::establish(&url).unwrap();
+                other
+                    .batch_execute(
+                        "PRAGMA busy_timeout = 0;
+                         BEGIN IMMEDIATE;
+                         INSERT INTO events (id, event_id, aggregate_type, aggregate_id,
+                             sequence, event_type, payload, timestamp, actor_id,
+                             timestamp_utc_us, correlation_id)
+                         VALUES (50, '00000000-0000-4000-8000-000000000050', 'Item', 'd', 1, 'Created',
+                             '{}', 0, 'test', 0, '00000000-0000-4000-8000-000000000051');
+                         COMMIT;",
+                    )
+                    .expect("a writer commits between pages");
+            }) as Arc<dyn Fn() + Send + Sync>
+        };
+        let store = SqliteEventStore::new(&url)
+            .await
+            .unwrap()
+            .with_projection_paging(2, Some(hook));
+        let handles = vec!["Created".to_string(), "Renamed".to_string()];
+        let after = ProjectionRead::AfterCheckpoints { projection: "P" };
+        let first = store.stream_for_projection(&handles, after).await.unwrap();
+        assert!(pages.load(Ordering::SeqCst) >= 2, "the read was paged");
+        assert_eq!(
+            identities(&first),
+            [("b", 2), ("c", 2), ("a", 4), ("c", 3), ("b", 4)]
+                .map(|(id, sequence)| (id.to_string(), sequence))
+        );
+        let next = store.stream_for_projection(&handles, after).await.unwrap();
+        assert_eq!(
+            identities(&next),
+            [("d", 1), ("b", 2), ("c", 2), ("a", 4), ("c", 3), ("b", 4)]
+                .map(|(id, sequence)| (id.to_string(), sequence))
+        );
+    }
+
+    /// Records each applied sequence and writes one row per aggregate.
+    #[derive(Clone)]
+    struct Recorder {
+        table: String,
+        applied: Arc<std::sync::Mutex<Vec<(String, i64)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl arc_core::projection::Projector for Recorder {
+        fn name(&self) -> &str {
+            "Hole"
+        }
+        fn handles(&self) -> Vec<String> {
+            vec!["Created".to_string()]
+        }
+        fn version(&self) -> i64 {
+            1
+        }
+        async fn apply(
+            &self,
+            event: &Event,
+            store: &dyn arc_core::read_model_store::ReadModelStore,
+        ) -> arc_core::projection::ProjectionResult<()> {
+            self.applied
+                .lock()
+                .unwrap()
+                .push((event.aggregate_id.clone(), event.sequence));
+            store
+                .upsert(arc_core::read_model_store::Upsert::new(
+                    &self.table,
+                    &event.aggregate_id,
+                    json!({"id": event.aggregate_id, "version": event.sequence}),
+                ))
+                .await
+                .map_err(|e| arc_core::projection::ProjectionError::other(e.to_string()))
+        }
+    }
+
+    /// Each range of the paged catch-up read is filtered against the
+    /// checkpoint as it is then. Range 1 reads `a` 6 and 7 at checkpoint 5;
+    /// the live path then applies 8 to 11 (checkpoint 11), so range 2 returns
+    /// only 12; a reset that read the log before range 1 then lowers the
+    /// checkpoint back to 5 before the catch-up commits. The catch-up must
+    /// apply 6 to 12 and end at 12, not apply 6, 7 and 12 and skip 8 to 11.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_moved_between_pages_skips_no_event_of_the_aggregate() {
+        use arc_core::projection::ProjectionEngine;
+        use arc_core::read_model_store::{
+            Checkpoint, CheckpointKey, CheckpointWrite, ProjectionReset, ReadModelBatch,
+            ReadModelStore, ResetCondition, RowOp, Upsert,
+        };
+        use diesel::connection::SimpleConnection;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = std::env::temp_dir().join(format!("arc-hole-{}.sqlite", Uuid::new_v4()));
+        let _cleanup = RemoveDatabase(path.clone());
+        let url = path.to_str().unwrap().to_string();
+        {
+            let mut conn = SqliteConnection::establish(&url).unwrap();
+            crate::test_support::migrate(&mut conn);
+            conn.batch_execute(
+                "CREATE TABLE hole_view (id TEXT NOT NULL PRIMARY KEY, \
+                 version BIGINT NOT NULL, data TEXT NOT NULL)",
+            )
+            .unwrap();
+        }
+        let table = "hole_view".to_string();
+        let events = SqliteEventStore::new(&url).await.unwrap();
+        let rm: Arc<dyn ReadModelStore> = Arc::new(SqliteReadModelStore::new(&url).await.unwrap());
+        let append = |id: &'static str, sequences: std::ops::RangeInclusive<i64>| {
+            let events = events.clone();
+            async move {
+                for sequence in sequences {
+                    let check = if sequence == 1 {
+                        VersionCheck::New
+                    } else {
+                        VersionCheck::Expected(sequence - 1)
+                    };
+                    let event = stamped_event("Item", id, sequence, "Created", json!({}));
+                    events
+                        .append_to("Item", id, check, vec![event])
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let engine_with = |store: SqliteEventStore, recorder: Recorder| {
+            let mut engine = ProjectionEngine::new(Box::new(store));
+            engine.register_projector(Box::new(recorder), rm.clone(), table.clone());
+            engine
+        };
+        let recorder = |table: &str| Recorder {
+            table: table.to_string(),
+            applied: Arc::default(),
+        };
+        append("a", 1..=5).await;
+        let startup = engine_with(events.clone(), recorder(&table));
+        let report = startup.sync_all().await.unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        append("a", 6..=12).await;
+        // `z` far past `a`'s ids, so the read has a third range after `a`'s.
+        append("z", 1..=1).await;
+        exec_sql(
+            &events,
+            "UPDATE events SET id = 20 WHERE aggregate_id = 'z'".into(),
+        )
+        .await;
+        let key = CheckpointKey::new("Hole", "Item", "a");
+        let checkpoint = |rm: Arc<dyn ReadModelStore>| {
+            let key = key.clone();
+            async move {
+                rm.checkpoint(&key)
+                    .await
+                    .unwrap()
+                    .map(|cp| cp.last_sequence)
+            }
+        };
+        assert_eq!(checkpoint(rm.clone()).await, Some(5));
+
+        let live = Arc::new(engine_with(events.clone(), recorder(&table)));
+        let pages = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let (events, live, rm, pages, table, key) = (
+                events.clone(),
+                live.clone(),
+                rm.clone(),
+                pages.clone(),
+                table.clone(),
+                key.clone(),
+            );
+            Arc::new(move || {
+                let runtime = tokio::runtime::Handle::current();
+                match pages.fetch_add(1, Ordering::SeqCst) {
+                    // After range 1: the live path applies 8 to 11.
+                    0 => runtime.block_on(async {
+                        for sequence in 8..=11 {
+                            let event = events
+                                .load_event("Item", "a", sequence)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            live.process(&event).await.unwrap();
+                        }
+                    }),
+                    // After range 2: a reset that had read `a` up to 5.
+                    1 => runtime.block_on(async {
+                        rm.commit_batch(ReadModelBatch {
+                            reset: Some(ProjectionReset {
+                                projection: "Hole".to_string(),
+                                table: table.clone(),
+                                version: 1,
+                                condition: ResetCondition::Always,
+                            }),
+                            checkpoints: vec![CheckpointWrite {
+                                key: key.clone(),
+                                expected: None,
+                                next: Checkpoint {
+                                    version: 1,
+                                    last_sequence: 5,
+                                },
+                            }],
+                            ops: vec![RowOp::Upsert(Upsert::new(
+                                &table,
+                                "a",
+                                json!({"id": "a", "version": 5}),
+                            ))],
+                        })
+                        .await
+                        .unwrap();
+                    }),
+                    _ => {}
+                }
+            }) as Arc<dyn Fn() + Send + Sync>
+        };
+        let paged = SqliteEventStore::new(&url)
+            .await
+            .unwrap()
+            .with_projection_paging(7, Some(hook));
+        let catching_up = recorder(&table);
+        let report = engine_with(paged, catching_up.clone())
+            .catch_up_all()
+            .await
+            .unwrap();
+        assert_eq!(pages.load(Ordering::SeqCst), 2, "the read had three ranges");
+        assert_eq!(checkpoint(rm.clone()).await, Some(12));
+        assert!(report.failures.is_empty(), "{report:?}");
+        let expected: Vec<(String, i64)> = (6..=12)
+            .map(|sequence| ("a".to_string(), sequence))
+            .chain([("z".to_string(), 1)])
+            .collect();
+        assert_eq!(*catching_up.applied.lock().unwrap(), expected);
+        assert_eq!(report.caught_up_events, 8, "a 6 to 12 and z 1");
+        let row = rm.get(&table, "a").await.unwrap().unwrap();
+        assert_eq!(row["version"], 12);
+    }
+
+    #[derive(QueryableByName)]
+    struct JournalMode {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        journal_mode: String,
     }
 
     #[tokio::test]

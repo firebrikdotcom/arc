@@ -89,8 +89,13 @@ type AggregateBuildFuture = Pin<
             + 'static,
     >,
 >;
-type AggregateBuildFn =
-    dyn FnOnce(Vec<ProjectorReg>, Option<SnapshotPolicy>) -> AggregateBuildFuture + Send + 'static;
+type AggregateBuildFn = dyn FnOnce(
+        Vec<ProjectorReg>,
+        Option<SnapshotPolicy>,
+        commands::serve::ProjectionStartup,
+    ) -> AggregateBuildFuture
+    + Send
+    + 'static;
 
 struct AggregateRegistration {
     type_id: TypeId,
@@ -99,6 +104,26 @@ struct AggregateRegistration {
     snapshot_policy: Option<SnapshotPolicy>,
     build: Box<AggregateBuildFn>,
     supplied_stack: bool,
+    /// Projection names of a supplied stack's engine (its projectors are not
+    /// in `projectors`).
+    supplied_projections: Vec<String>,
+}
+
+impl AggregateRegistration {
+    /// Names of the projections this registration's engine runs.
+    pub(crate) fn projection_names(&self) -> Vec<&str> {
+        if self.supplied_stack {
+            self.supplied_projections
+                .iter()
+                .map(String::as_str)
+                .collect()
+        } else {
+            self.projectors
+                .iter()
+                .map(|reg| reg.projector.name())
+                .collect()
+        }
+    }
 }
 
 impl AggregateRegistration {
@@ -109,10 +134,12 @@ impl AggregateRegistration {
             projectors: Vec::new(),
             snapshot_policy: None,
             supplied_stack: false,
-            build: Box::new(|projectors, snapshot_policy| {
+            supplied_projections: Vec::new(),
+            build: Box::new(|projectors, snapshot_policy, startup| {
                 Box::pin(commands::serve::build_aggregate_runtime::<A>(
                     projectors,
                     snapshot_policy,
+                    startup,
                 ))
             }),
         }
@@ -220,7 +247,13 @@ impl ArcAppBuilder {
     }
 
     /// Register a caller-built stack for this aggregate, sharing its handles
-    /// with HTTP handlers. The caller must rebuild projections at startup.
+    /// with HTTP handlers. The caller must sync projections at startup
+    /// (`stack.projection_engine.sync_all()`). The one exception is
+    /// `ARC_PROJECTIONS_REBUILD`: [`Self::serve`] force-rebuilds the stack's
+    /// projections it names (or all of them for `all`) before serving. While
+    /// serving, the stack's engine also gets the periodic catch-up pass
+    /// (`ARC_PROJECTIONS_CATCH_UP_SECS`, catch-up only, never a rebuild), and
+    /// its projection names must not repeat another registration's.
     /// Projectors and snapshot policy must be configured when building the stack.
     ///
     /// A supplied stack uses the in-process event bus only. When `EVENT_BUS`
@@ -249,13 +282,25 @@ impl ArcAppBuilder {
             projectors: Vec::new(),
             snapshot_policy: None,
             supplied_stack: true,
-            build: Box::new(move |_, _| {
+            supplied_projections: stack.projection_engine.projection_names(),
+            build: Box::new(move |_, _, startup| {
                 Box::pin(async move {
                     commands::serve::ensure_supplied_stack_event_bus(A::aggregate_type())?;
+                    commands::serve::force_supplied_rebuilds(
+                        A::aggregate_type(),
+                        &stack.projection_engine,
+                        &startup.forced,
+                    )
+                    .await?;
                     Ok(commands::serve::BuiltAggregateRuntime::new(
                         stack.command_bus,
                         stack.read_model_store,
+                        stack.projection_engine.clone(),
+                    )
+                    .with_projection_catch_up(
+                        A::aggregate_type(),
                         stack.projection_engine,
+                        startup.catch_up_every,
                     ))
                 })
             }),

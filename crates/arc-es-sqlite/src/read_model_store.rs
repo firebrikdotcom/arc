@@ -35,8 +35,9 @@
 //! lets `diesel migration run` control schema evolution.
 
 use arc_core::read_model_store::{
-    CollectionOrder, CollectionPage, CollectionQuery, ReadModelError, ReadModelResult,
-    ReadModelStore, Row, Upsert,
+    reset_conflict, Checkpoint, CheckpointKey, CollectionOrder, CollectionPage, CollectionQuery,
+    ProjectionCheckpoints, ReadModelBatch, ReadModelError, ReadModelResult, ReadModelStore, Row,
+    RowOp, Upsert,
 };
 use async_trait::async_trait;
 use diesel::prelude::*;
@@ -113,6 +114,224 @@ fn extract_version(row: &Row) -> ReadModelResult<i64> {
     })
 }
 
+/// Startup and commit error when the checkpoint migration was not applied.
+pub const MISSING_CHECKPOINTS_TABLE: &str = "projection_checkpoints table is missing; apply the Arc migration create_projection_checkpoints (docs/upgrading.md)";
+
+/// Map a database error, naming the migration when the checkpoint table is
+/// missing.
+fn checkpoint_error(
+    error: impl std::fmt::Display,
+    otherwise: impl Fn(String) -> ReadModelError,
+) -> ReadModelError {
+    let message = error.to_string();
+    if message.contains("no such table: projection_checkpoints") {
+        ReadModelError::schema_failed(MISSING_CHECKPOINTS_TABLE)
+    } else {
+        otherwise(message)
+    }
+}
+
+#[derive(QueryableByName)]
+struct CheckpointRow {
+    #[diesel(sql_type = BigInt)]
+    version: i64,
+    #[diesel(sql_type = BigInt)]
+    last_sequence: i64,
+}
+
+#[derive(QueryableByName)]
+struct VersionRange {
+    #[diesel(sql_type = BigInt)]
+    rows: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    min_version: Option<i64>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    max_version: Option<i64>,
+}
+
+impl VersionRange {
+    fn versions(&self) -> Option<(i64, i64)> {
+        match (self.rows, self.min_version, self.max_version) {
+            (rows, Some(min), Some(max)) if rows > 0 => Some((min, max)),
+            _ => None,
+        }
+    }
+}
+
+fn load_version_range(
+    conn: &mut SqliteConnection,
+    projection: &str,
+) -> ReadModelResult<VersionRange> {
+    diesel::sql_query(
+        "SELECT COUNT(*) AS rows, MIN(version) AS min_version, MAX(version) AS max_version \
+         FROM projection_checkpoints WHERE projection = ? AND aggregate_type <> ''",
+    )
+    .bind::<Text, _>(projection)
+    .get_result::<VersionRange>(conn)
+    .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))
+}
+
+/// The marker version and aggregate version range of a projection.
+fn load_projection_checkpoints(
+    conn: &mut SqliteConnection,
+    projection: &str,
+) -> ReadModelResult<ProjectionCheckpoints> {
+    let versions = load_version_range(conn, projection)?.versions();
+    let marker = CheckpointKey::projection_marker(projection);
+    let built: Vec<CheckpointRow> = diesel::sql_query(
+        "SELECT version, last_sequence FROM projection_checkpoints \
+         WHERE projection = ? AND aggregate_type = ? AND aggregate_id = ?",
+    )
+    .bind::<Text, _>(&marker.projection)
+    .bind::<Text, _>(&marker.aggregate_type)
+    .bind::<Text, _>(&marker.aggregate_id)
+    .load(conn)
+    .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))?;
+    Ok(ProjectionCheckpoints {
+        built: built.first().map(|row| row.version),
+        versions,
+    })
+}
+
+/// A row operation with its identifier checked and its row serialized, ready
+/// to run on the blocking thread.
+struct PreparedOp {
+    sql: String,
+    key: Option<String>,
+    version: Option<i64>,
+    data: Option<String>,
+}
+
+fn upsert_sql(table: &str) -> String {
+    format!(
+        "INSERT INTO {table} (id, version, data) VALUES (?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET version = excluded.version, data = excluded.data \
+         WHERE {table}.version < excluded.version"
+    )
+}
+
+fn prepare_ops(ops: Vec<RowOp>) -> ReadModelResult<Vec<PreparedOp>> {
+    ops.into_iter()
+        .map(|op| match op {
+            RowOp::Upsert(upsert) => {
+                check_ident("table name", &upsert.table)?;
+                let version = extract_version(&upsert.row)?;
+                let data = serde_json::to_string(&upsert.row).map_err(|e| {
+                    ReadModelError::write_failed(format!("Failed to serialize row: {e}"))
+                })?;
+                Ok(PreparedOp {
+                    sql: upsert_sql(&upsert.table),
+                    key: Some(upsert.key),
+                    version: Some(version),
+                    data: Some(data),
+                })
+            }
+            RowOp::Delete { table, key } => {
+                check_ident("table name", &table)?;
+                Ok(PreparedOp {
+                    sql: format!("DELETE FROM {table} WHERE id = ?"),
+                    key: Some(key),
+                    version: None,
+                    data: None,
+                })
+            }
+            RowOp::Truncate { table } => {
+                check_ident("table name", &table)?;
+                Ok(PreparedOp {
+                    sql: format!("DELETE FROM {table}"),
+                    key: None,
+                    version: None,
+                    data: None,
+                })
+            }
+        })
+        .collect()
+}
+
+fn run_op(conn: &mut SqliteConnection, op: &PreparedOp) -> ReadModelResult<()> {
+    let result = match (&op.key, op.version, &op.data) {
+        (Some(key), Some(version), Some(data)) => diesel::sql_query(&op.sql)
+            .bind::<Text, _>(key)
+            .bind::<BigInt, _>(version)
+            .bind::<Text, _>(data)
+            .execute(conn),
+        (Some(key), _, _) => diesel::sql_query(&op.sql)
+            .bind::<Text, _>(key)
+            .execute(conn),
+        _ => diesel::sql_query(&op.sql).execute(conn),
+    };
+    result
+        .map(drop)
+        .map_err(|e| ReadModelError::write_failed(e.to_string()))
+}
+
+/// Steps 1 and 2 of [`ReadModelStore::commit_batch`] inside the open
+/// transaction.
+fn apply_checkpoints(conn: &mut SqliteConnection, batch: &ReadModelBatch) -> ReadModelResult<()> {
+    if let Some(reset) = &batch.reset {
+        let state = load_projection_checkpoints(conn, &reset.projection)?;
+        if !reset.condition.holds(reset.version, state) {
+            return Err(reset_conflict(&reset.projection));
+        }
+        diesel::sql_query("DELETE FROM projection_checkpoints WHERE projection = ?")
+            .bind::<Text, _>(&reset.projection)
+            .execute(conn)
+            .map_err(|e| checkpoint_error(e, ReadModelError::write_failed))?;
+        let marker = CheckpointKey::projection_marker(&reset.projection);
+        diesel::sql_query(
+            "INSERT INTO projection_checkpoints \
+             (projection, version, aggregate_type, aggregate_id, last_sequence) \
+             VALUES (?, ?, ?, ?, 0)",
+        )
+        .bind::<Text, _>(&marker.projection)
+        .bind::<BigInt, _>(reset.version)
+        .bind::<Text, _>(&marker.aggregate_type)
+        .bind::<Text, _>(&marker.aggregate_id)
+        .execute(conn)
+        .map_err(|e| checkpoint_error(e, ReadModelError::write_failed))?;
+        diesel::sql_query(format!("DELETE FROM {}", reset.table))
+            .execute(conn)
+            .map_err(|e| ReadModelError::write_failed(e.to_string()))?;
+    }
+    for write in batch.sorted_checkpoints() {
+        let changed = match write.expected {
+            None => diesel::sql_query(
+                "INSERT INTO projection_checkpoints \
+                 (projection, version, aggregate_type, aggregate_id, last_sequence) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT (projection, aggregate_type, aggregate_id) DO NOTHING",
+            )
+            .bind::<Text, _>(&write.key.projection)
+            .bind::<BigInt, _>(write.next.version)
+            .bind::<Text, _>(&write.key.aggregate_type)
+            .bind::<Text, _>(&write.key.aggregate_id)
+            .bind::<BigInt, _>(write.next.last_sequence)
+            .execute(conn),
+            Some(expected) => diesel::sql_query(
+                "UPDATE projection_checkpoints SET version = ?, last_sequence = ? \
+                 WHERE projection = ? AND aggregate_type = ? AND aggregate_id = ? \
+                 AND version = ? AND last_sequence = ?",
+            )
+            .bind::<BigInt, _>(write.next.version)
+            .bind::<BigInt, _>(write.next.last_sequence)
+            .bind::<Text, _>(&write.key.projection)
+            .bind::<Text, _>(&write.key.aggregate_type)
+            .bind::<Text, _>(&write.key.aggregate_id)
+            .bind::<BigInt, _>(expected.version)
+            .bind::<BigInt, _>(expected.last_sequence)
+            .execute(conn),
+        }
+        .map_err(|e| checkpoint_error(e, ReadModelError::write_failed))?;
+        if changed == 0 {
+            return Err(ReadModelError::conflict(format!(
+                "checkpoint {}/{}/{} changed concurrently",
+                write.key.projection, write.key.aggregate_type, write.key.aggregate_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_data_row(raw: &str) -> ReadModelResult<Row> {
     serde_json::from_str(raw).map_err(|e| {
         ReadModelError::query_failed(format!("Failed to parse projection row JSON: {e}"))
@@ -137,11 +356,7 @@ impl ReadModelStore for SqliteReadModelStore {
                 ReadModelError::write_failed(format!("Failed to get connection: {e}"))
             })?;
 
-            let sql = format!(
-                "INSERT INTO {table} (id, version, data) VALUES (?, ?, ?) \
-                 ON CONFLICT(id) DO UPDATE SET version = excluded.version, data = excluded.data \
-                 WHERE {table}.version < excluded.version"
-            );
+            let sql = upsert_sql(&table);
 
             let result = crate::connection::write_transaction(
                 &mut conn,
@@ -357,6 +572,105 @@ impl ReadModelStore for SqliteReadModelStore {
         .await
         .map_err(|e| ReadModelError::other(format!("Task join error: {e}")))?
     }
+    fn supports_checkpoints(&self) -> bool {
+        true
+    }
+
+    async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>> {
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || -> ReadModelResult<Option<Checkpoint>> {
+            let mut conn = pool.get().map_err(|e| {
+                ReadModelError::query_failed(format!("Failed to get connection: {e}"))
+            })?;
+            let _reading = gate.read(&mut conn);
+            let rows: Vec<CheckpointRow> = diesel::sql_query(
+                "SELECT version, last_sequence FROM projection_checkpoints \
+                 WHERE projection = ? AND aggregate_type = ? AND aggregate_id = ?",
+            )
+            .bind::<Text, _>(&key.projection)
+            .bind::<Text, _>(&key.aggregate_type)
+            .bind::<Text, _>(&key.aggregate_id)
+            .load(&mut *conn)
+            .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))?;
+            Ok(rows.into_iter().next().map(|row| Checkpoint {
+                version: row.version,
+                last_sequence: row.last_sequence,
+            }))
+        })
+        .await
+        .map_err(|e| ReadModelError::other(format!("Task join error: {e}")))?
+    }
+
+    async fn checkpoint_versions(&self, projection: &str) -> ReadModelResult<Option<(i64, i64)>> {
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+        let projection = projection.to_string();
+        tokio::task::spawn_blocking(move || -> ReadModelResult<Option<(i64, i64)>> {
+            let mut conn = pool.get().map_err(|e| {
+                ReadModelError::query_failed(format!("Failed to get connection: {e}"))
+            })?;
+            let _reading = gate.read(&mut conn);
+            Ok(load_version_range(&mut conn, &projection)?.versions())
+        })
+        .await
+        .map_err(|e| ReadModelError::other(format!("Task join error: {e}")))?
+    }
+
+    async fn projection_checkpoints(
+        &self,
+        projection: &str,
+    ) -> ReadModelResult<ProjectionCheckpoints> {
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+        let projection = projection.to_string();
+        tokio::task::spawn_blocking(move || -> ReadModelResult<ProjectionCheckpoints> {
+            let mut conn = pool.get().map_err(|e| {
+                ReadModelError::query_failed(format!("Failed to get connection: {e}"))
+            })?;
+            let _reading = gate.read(&mut conn);
+            load_projection_checkpoints(&mut conn, &projection)
+        })
+        .await
+        .map_err(|e| ReadModelError::other(format!("Task join error: {e}")))?
+    }
+
+    /// One `spawn_blocking` closure: the write slot, then one `BEGIN
+    /// IMMEDIATE` transaction for the reset, the checkpoints and the row
+    /// operations; the permit is released on the same thread.
+    async fn commit_batch(&self, mut batch: ReadModelBatch) -> ReadModelResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.validate()?;
+        if let Some(reset) = &batch.reset {
+            check_ident("table name", &reset.table)?;
+        }
+        let ops = prepare_ops(std::mem::take(&mut batch.ops))?;
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+
+        tokio::task::spawn_blocking(move || -> ReadModelResult<()> {
+            let permit = gate.write(&pool);
+            let mut conn = pool.get().map_err(|e| {
+                ReadModelError::write_failed(format!("Failed to get connection: {e}"))
+            })?;
+            let result = crate::connection::write_transaction(
+                &mut conn,
+                &permit,
+                ReadModelError::write_failed,
+                |conn| {
+                    apply_checkpoints(conn, &batch)?;
+                    ops.iter().try_for_each(|op| run_op(conn, op))
+                },
+            );
+            permit.finish(&result);
+            result
+        })
+        .await
+        .map_err(|e| ReadModelError::other(format!("Task join error: {e}")))?
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +738,124 @@ mod tests {
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0]["id"], "b");
         assert!(!page.has_next);
+    }
+
+    #[tokio::test]
+    async fn commit_batch_is_all_or_nothing_and_names_a_missing_migration() {
+        use arc_core::read_model_store::{CheckpointWrite, ProjectionReset, ResetCondition, RowOp};
+        let store = setup().await;
+        let key = CheckpointKey::new("P", "User", "u1");
+        let write = |expected, last_sequence| CheckpointWrite {
+            key: key.clone(),
+            expected,
+            next: Checkpoint {
+                version: 1,
+                last_sequence,
+            },
+        };
+        store
+            .commit_batch(ReadModelBatch {
+                checkpoints: vec![write(None, 1)],
+                ops: vec![RowOp::Upsert(Upsert::new(
+                    "users_view",
+                    "u1",
+                    user_row("u1", "Alice", "a@b.c", 1),
+                ))],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.checkpoint(&key).await.unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 1
+            })
+        );
+        assert_eq!(store.checkpoint_versions("P").await.unwrap(), Some((1, 1)));
+        assert_eq!(store.checkpoint_versions("Q").await.unwrap(), None);
+
+        // A stale compare-and-set rolls back the row written before it.
+        let error = store
+            .commit_batch(ReadModelBatch {
+                checkpoints: vec![write(None, 2)],
+                ops: vec![RowOp::Upsert(Upsert::new(
+                    "users_view",
+                    "u1",
+                    user_row("u1", "Bob", "a@b.c", 2),
+                ))],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is_conflict(), "{error:?}");
+        assert_eq!(
+            store.get("users_view", "u1").await.unwrap().unwrap()["name"],
+            "Alice"
+        );
+
+        // Aggregate rows but no marker (a live write after a failed first
+        // rebuild): a startup reset proceeds and writes the marker.
+        let reset = ProjectionReset {
+            projection: "P".into(),
+            table: "users_view".into(),
+            version: 1,
+            condition: ResetCondition::UnlessBuilt,
+        };
+        store
+            .commit_batch(ReadModelBatch {
+                reset: Some(reset.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(store.list("users_view").await.unwrap().is_empty());
+        assert_eq!(store.checkpoint(&key).await.unwrap(), None);
+        let marker = CheckpointKey::projection_marker("P");
+        assert_eq!(
+            store.checkpoint(&marker).await.unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 0
+            })
+        );
+        assert_eq!(store.checkpoint_versions("P").await.unwrap(), None);
+
+        // Built at its version: a second startup reset is refused.
+        let error = store
+            .commit_batch(ReadModelBatch {
+                reset: Some(reset.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is_conflict());
+        store
+            .commit_batch(ReadModelBatch {
+                reset: Some(ProjectionReset {
+                    version: 2,
+                    condition: ResetCondition::Always,
+                    ..reset
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.projection_checkpoints("P").await.unwrap().built,
+            Some(2)
+        );
+
+        let mut conn = store.pool.get().unwrap();
+        diesel::sql_query("DROP TABLE projection_checkpoints")
+            .execute(&mut *conn)
+            .unwrap();
+        drop(conn);
+        let error = store.checkpoint_versions("P").await.unwrap_err();
+        assert!(
+            matches!(&error, ReadModelError::SchemaFailed { message } if message == MISSING_CHECKPOINTS_TABLE),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

@@ -267,4 +267,76 @@ mod tests {
         assert_eq!(row["version"], 1);
         std::env::remove_var("INTERNAL_PROJECTION_TOKEN");
     }
+
+    /// A newer `UserProjector` rebuilt `users_view` (marker at version 2):
+    /// this older instance must refuse the delivery with a status Benthos
+    /// retries (500, listed in the projection output's `backoff_on`), write
+    /// nothing, and never acknowledge it with 204.
+    #[actix_web::test]
+    #[serial]
+    async fn a_delivery_for_a_newer_projection_is_retried_not_acknowledged() {
+        use arc_core::read_model_store::{
+            CheckpointKey, ProjectionReset, ReadModelBatch, ResetCondition,
+        };
+        std::env::set_var("INTERNAL_PROJECTION_TOKEN", "test-token");
+        let store: Arc<dyn ReadModelStore> = Arc::new(InMemoryReadModelStore::new());
+        store
+            .commit_batch(ReadModelBatch {
+                reset: Some(ProjectionReset {
+                    projection: "UserProjector".into(),
+                    table: USERS_VIEW.into(),
+                    version: 2,
+                    condition: ResetCondition::Always,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let event_store = InMemoryEventStore::new();
+        let event = test_event();
+        event_store
+            .append_to(
+                "User",
+                &event.aggregate_id,
+                VersionCheck::New,
+                vec![event.clone()],
+            )
+            .await
+            .expect("authoritative event append");
+        let app = test::init_service(
+            App::new()
+                .app_data(build_projection_engine(
+                    Box::new(event_store),
+                    store.clone(),
+                ))
+                .service(handle_user_projection),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/users/handle")
+            .insert_header(("Authorization", "Bearer test-token"))
+            .set_json(&event)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        std::env::remove_var("INTERNAL_PROJECTION_TOKEN");
+
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(store
+            .get(USERS_VIEW, &event.aggregate_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .checkpoint(&CheckpointKey::new(
+                    "UserProjector",
+                    "User",
+                    &event.aggregate_id
+                ))
+                .await
+                .unwrap(),
+            None
+        );
+    }
 }
