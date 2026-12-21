@@ -1500,6 +1500,62 @@ enum OnVersionAhead {
     Skip,
 }
 
+/// A projection name run by more than one engine over one database, or
+/// registered twice by one aggregate. A projection's name is its checkpoint
+/// identity: engines sharing one would share one marker and one set of
+/// checkpoints, so one engine's rebuild would count as the other's and its
+/// events would never be replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedProjectionName {
+    /// The projection name.
+    pub name: String,
+    /// The aggregates that register it, in registration order (the same one
+    /// twice for a name registered twice by one aggregate).
+    pub aggregates: Vec<String>,
+}
+
+impl std::fmt::Display for SharedProjectionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let registered_by = if self.aggregates.windows(2).all(|pair| pair[0] == pair[1]) {
+            format!("twice by aggregate {}", self.aggregates[0])
+        } else {
+            format!("by aggregates {}", self.aggregates.join(" and "))
+        };
+        write!(
+            f,
+            "projection {} is registered {registered_by}; a projection's name is its \
+             checkpoint identity, so each registration needs projectors with their own names",
+            self.name
+        )
+    }
+}
+
+impl std::error::Error for SharedProjectionName {}
+
+/// The first projection name in `registrations` (pairs of aggregate and
+/// projection name, one per projection an aggregate's engine runs) that more
+/// than one registration uses, if any. Every engine over one database must
+/// run projections with their own names; `arc serve` and the FFI core
+/// registry refuse a shared one.
+pub fn find_shared_projection_name<'a>(
+    registrations: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<SharedProjectionName> {
+    let mut owners: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (aggregate, name) in registrations {
+        match owners.iter_mut().find(|(owned, _)| *owned == name) {
+            Some((_, aggregates)) => aggregates.push(aggregate),
+            None => owners.push((name, vec![aggregate])),
+        }
+    }
+    owners
+        .into_iter()
+        .find(|(_, aggregates)| aggregates.len() > 1)
+        .map(|(name, aggregates)| SharedProjectionName {
+            name: name.to_string(),
+            aggregates: aggregates.into_iter().map(str::to_string).collect(),
+        })
+}
+
 /// Group events by aggregate, keeping the order of first appearance.
 fn group_by_aggregate(events: Vec<Event>) -> Vec<((String, String), Vec<Event>)> {
     let mut groups: Vec<((String, String), Vec<Event>)> = Vec::new();

@@ -165,6 +165,14 @@ names a projection that a newer projector version owns (`VersionAhead`, expected
 deploy) or an aggregate whose projector failed; the other aggregates were caught up, and the next
 pass retries the failed one.
 
+## SQLite commands slow down once per catch-up interval
+
+On SQLite a running read holds the database file and commits wait for it. The periodic catch-up
+pass reads in statements of 10,000 event ids, so a commit waits at most for one of them, but on a
+very large log the pass still runs for a while each interval. Raise
+`ARC_PROJECTIONS_CATCH_UP_SECS` (or set `0`) so passes run less often; see
+[Periodic projection catch-up](configuration.md#periodic-projection-catch-up).
+
 ## `ProjectionError::InitFailed`
 
 A projector's `init` (schema setup) failed. The call that needed it (startup sync, catch-up,

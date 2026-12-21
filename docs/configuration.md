@@ -119,12 +119,21 @@ cost grows with that projection's events, not with the whole log (about 20 ms on
 60 ms on SQLite for 100,000 handled events in a 2,000,000-event log). Raise the interval or set
 `0` for very large logs. A value that is not a whole number of seconds fails startup.
 
+On SQLite (rollback-journal mode, Arc's default) a running read holds the database file and
+commits wait for it, so the pass reads in short statements of 10,000 event ids each and commands
+commit between them: on a 1,000,000-event log a pass takes about 0.4 s, and commits made during it
+wait a few milliseconds instead of up to the whole pass. The pass still costs that read time and
+adds a short wait to the commits that overlap it, so raise `ARC_PROJECTIONS_CATCH_UP_SECS` when
+the log is large enough that a pass takes a noticeable share of the interval. PostgreSQL reads
+never block writers.
+
 ## Projection names
 
 A projection's name (`Projector::name()`) is its checkpoint identity. `arc serve` fails at
 startup, before any connection, when two aggregate registrations (or one registration twice)
 register projectors with the same name, naming the projection and both aggregates; this covers
 `register_projector`, `register_projectors` and the engine of `register_aggregate_with_stack`.
+Native hosts get the same rule from `arc-ffi`'s `CoreRegistry` (see [FFI](ffi.md)).
 
 ## Change the port
 

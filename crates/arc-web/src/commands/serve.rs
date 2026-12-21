@@ -211,31 +211,21 @@ pub(crate) fn catch_up_interval_from_env() -> io::Result<Option<StdDuration>> {
 pub(crate) fn ensure_distinct_projection_names(
     registrations: &[AggregateRegistration],
 ) -> io::Result<()> {
-    let mut owners: Vec<(&str, Vec<&str>)> = Vec::new();
-    for registration in registrations {
-        for name in registration.projection_names() {
-            match owners.iter_mut().find(|(owned, _)| *owned == name) {
-                Some((_, aggregates)) => aggregates.push(registration.aggregate_type),
-                None => owners.push((name, vec![registration.aggregate_type])),
-            }
-        }
+    let shared = arc_core::projection::find_shared_projection_name(registrations.iter().flat_map(
+        |registration| {
+            registration
+                .projection_names()
+                .into_iter()
+                .map(|name| (registration.aggregate_type, name))
+        },
+    ));
+    match shared {
+        Some(shared) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            shared.to_string(),
+        )),
+        None => Ok(()),
     }
-    let Some((name, aggregates)) = owners.iter().find(|(_, aggregates)| aggregates.len() > 1)
-    else {
-        return Ok(());
-    };
-    let registered_by = if aggregates.windows(2).all(|pair| pair[0] == pair[1]) {
-        format!("twice by aggregate {}", aggregates[0])
-    } else {
-        format!("by aggregates {}", aggregates.join(" and "))
-    };
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "projection {name} is registered {registered_by}; a projection's name is its \
-             checkpoint identity, so each registration needs projectors with their own names"
-        ),
-    ))
 }
 
 /// Start the periodic catch-up pass for one aggregate's engine. Passes run

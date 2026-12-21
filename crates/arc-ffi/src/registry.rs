@@ -54,11 +54,15 @@ struct Entry<A: Aggregate + 'static> {
     cell: Mutex<Cell<A>>,
 }
 type Entries = HashMap<(TypeId, CoreKey), Arc<dyn Any + Send + Sync>>;
+/// Per database: each projection name its ready cores run, and the aggregate
+/// (`TypeId`, type name) whose core runs it.
+type ProjectionOwners = HashMap<CoreKey, HashMap<String, (TypeId, &'static str)>>;
 
 /// One retained core per aggregate/database in this registry. No cross-process lock.
 pub struct CoreRegistry {
     runtime: Arc<FfiRuntime>,
     entries: Mutex<Entries>,
+    projections: Arc<Mutex<ProjectionOwners>>,
 }
 
 impl CoreRegistry {
@@ -78,6 +82,7 @@ impl CoreRegistry {
         Arc::new(Self {
             runtime,
             entries: Mutex::new(HashMap::new()),
+            projections: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -131,6 +136,8 @@ impl CoreRegistry {
                     cell.state = State::Running(sender.clone());
                     let entry = entry.clone();
                     let runtime = self.runtime.clone();
+                    let projections = self.projections.clone();
+                    let database = key.clone();
                     // Supervisor and initializer are detached from the opener. User code
                     // executes only in the inner task, whose panic cannot strand the cell.
                     self.runtime.handle.spawn(async move {
@@ -139,7 +146,12 @@ impl CoreRegistry {
                             .spawn(async move { initialize(key).await })
                             .await;
                         let result = match initialized {
-                            Ok(Ok(stack)) => Ok(Arc::new(FfiCore { runtime, stack })),
+                            Ok(Ok(stack)) => claim_projection_names::<A>(
+                                &projections,
+                                database,
+                                &stack.projection_engine.projection_names(),
+                            )
+                            .map(|()| Arc::new(FfiCore { runtime, stack })),
                             Ok(Err(error)) => Err(error.logged("core_initialization")),
                             Err(error) if error.is_panic() => {
                                 Err(FfiError::InitializationPanicked.logged("core_initialization"))
@@ -167,4 +179,43 @@ impl CoreRegistry {
                 .map_err(|_| FfiError::TaskCancelled.logged("core_wait"))?;
         }
     }
+}
+
+/// Record the projection names of an aggregate's new core on `database`, or
+/// refuse them when another aggregate's core on the same database already
+/// runs one of them, or the core runs one twice. A projection's name is its
+/// checkpoint identity, so two engines sharing one would share one rebuild
+/// marker and one set of checkpoints (ADR 0006); this is the rule `arc serve`
+/// enforces across its aggregate registrations.
+fn claim_projection_names<A: 'static>(
+    projections: &Mutex<ProjectionOwners>,
+    database: CoreKey,
+    names: &[String],
+) -> Result<(), FfiError> {
+    let aggregate = TypeId::of::<A>();
+    let aggregate_name = std::any::type_name::<A>();
+    let mut projections = projections.lock().unwrap();
+    let owners = projections.entry(database).or_default();
+    let others = owners
+        .iter()
+        .filter(|(_, (owner, _))| *owner != aggregate)
+        .map(|(name, (_, owner_name))| (*owner_name, name.as_str()));
+    let opening = names.iter().map(|name| (aggregate_name, name.as_str()));
+    if let Some(shared) = arc_core::projection::find_shared_projection_name(others.chain(opening)) {
+        // Projection and aggregate names are application identifiers, never
+        // paths, DSNs or data.
+        tracing::error!(
+            projection = %shared.name,
+            aggregates = ?shared.aggregates,
+            "projection name already used on this database"
+        );
+        return Err(FfiError::ProjectionNameConflict.logged("core_initialization"));
+    }
+    owners.retain(|_, (owner, _)| *owner != aggregate);
+    owners.extend(
+        names
+            .iter()
+            .map(|name| (name.clone(), (aggregate, aggregate_name))),
+    );
+    Ok(())
 }

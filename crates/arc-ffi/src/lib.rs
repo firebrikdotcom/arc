@@ -37,6 +37,8 @@ pub enum FfiError {
     OperationPanicked,
     #[error("native task cancelled")]
     TaskCancelled,
+    #[error("a projection name is already used by another aggregate on this database")]
+    ProjectionNameConflict,
 }
 
 impl FfiError {

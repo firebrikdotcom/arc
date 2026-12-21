@@ -640,7 +640,15 @@ aggregate.
   events would then never be replayed. `serve` refuses it at startup, before
   any connection (`InvalidInput` naming the projection and both aggregates),
   for `register_projector(s)` and supplied stacks alike, even when name, view
-  and version match (closing open question 2).
+  and version match (closing open question 2). `arc-ffi`'s `CoreRegistry`
+  applies the same rule per `CoreKey` with the same check
+  (`arc_core::projection::find_shared_projection_name`): `open` records the
+  projection names of each ready core and fails a core of another aggregate
+  that runs one of them (or runs one twice) with
+  `FfiError::ProjectionNameConflict`, before the core is handed out. Its
+  names are only known once the host's initializer returns the stack, so a
+  `sync_all()` the initializer already ran is not prevented; `docs/ffi.md`
+  tells hosts to rename and force one rebuild then.
 - **Periodic catch-up**: `catch_up_all` follows the catch-up rules above, so
   it is safe beside live writes, Benthos deliveries, other instances' passes
   and another instance's startup reset (criterion 25 applies to it too).
@@ -696,6 +704,16 @@ log; no new index was needed. (When the handled types are about half the
 log, both planners choose a sequential scan instead, which is then cheaper;
 200,000 events took about 55-130 ms on SQLite and 50 ms on PostgreSQL.)
 Operators with very large projections raise the interval or set `0`.
+
+On SQLite that read is split by `events.id` range (see Implementation
+notes), because in rollback-journal mode a running SELECT holds the shared
+lock and every commit waits for it: `FileGate` gives running readers only
+`DRAIN_GRACE` (20 ms), then the commit waits in SQLite's busy handler (up to
+`BUSY_TIMEOUT_MS`, 5 s, then `database is locked`). Measured on a
+1,000,000-event log with every event handled and nothing pending, a pass took
+about 0.38 s either way; commits made while passes ran back to back waited
+p50 349 ms (max 350 ms) with the single statement and p50 1.9 ms (max 39 ms)
+with ranges of 10,000 ids.
 
 Under `EVENT_BUS=nats` the same sync applies projector version bumps and
 catches up events Benthos dead-lettered; it runs before the NATS connection,
@@ -1017,6 +1035,32 @@ Where the implementation had to be more precise than the text above:
   arc-stack assembly test syncs once at its first start (before it dispatches)
   instead of only after a live write: rows a live write created without a
   prior build are not a build, so a sync after them alone rebuilds once.
+
+- **Paged SQLite catch-up read.** `SqliteEventStore::stream_for_projection`
+  with `AfterCheckpoints` reads `MIN(id)` and `MAX(id)` first, then runs the
+  query above once per range `id > lo AND id <= lo + 10_000`
+  (`PROJECTION_READ_PAGE`) up to that `MAX(id)`, each statement under its own
+  `FileGate` read permit, concatenating the results in id order. Between
+  statements no lock is held, so writers commit. A range, not a `LIMIT`: a
+  keyset page that matches nothing (the usual case, nothing pending) still
+  scans to the end of the table. SQLite plans each range as `SEARCH events
+  USING INDEX idx_events_type (event_type=? AND rowid>? AND rowid<?)`, so a
+  small projection still reads only its own events. Correctness does not
+  depend on ids being commit order: an event committed meanwhile below a range
+  already read is missed by this pass only; the engine's checkpoint rules
+  catch it up (the gap rule in `catch_up_aggregate` when a later event of its
+  aggregate was read, otherwise the next pass, since the checkpoint has not
+  moved past it). The checkpoint join is evaluated per range, so a checkpoint
+  that another engine advanced meanwhile only drops events it already
+  applied. The integrity verifier keeps the last verified event per aggregate
+  across ranges, so the skipped-event chain check works when a predecessor
+  was read in an earlier range. An empty log still runs one empty statement,
+  so a missing table is reported as before. `All` (a rebuild's read, at
+  startup or forced) stays one statement: the rebuild has no gap rule, and one
+  statement is one snapshot whatever order ids were committed in. Postgres is
+  unchanged: under MVCC its read never blocks writers, and ranges would give
+  each its own snapshot while its sequence-assigned ids are not commit order,
+  so the result would not be identical to the single read.
 
 ## Open questions (owner)
 

@@ -48,7 +48,9 @@
   checkpoint rules, never resets or rebuilds, and leaves a projection a newer
   projector owns alone. Passes never overlap; an error or panic is logged and
   the next pass runs; the loop stops with the server. An invalid value fails
-  startup.
+  startup. On SQLite a pass (and the startup catch-up) reads in statements of
+  10,000 event ids, so commands commit between them instead of waiting for
+  the whole read in rollback-journal mode.
 
 ### Changed
 
@@ -84,7 +86,12 @@
   with the same name, naming the projection and both aggregates: a
   projection's name is its checkpoint identity, so they would share one
   marker and one set of checkpoints. Covers `register_projector(s)` and
-  `register_aggregate_with_stack`.
+  `register_aggregate_with_stack`. `arc-ffi`'s `CoreRegistry::open` applies
+  the same rule per database: a core whose engine runs a projection name that
+  another aggregate's core on the same `CoreKey` already runs (or runs one
+  twice) fails with the new `FfiError::ProjectionNameConflict` and is never
+  handed out (breaks exhaustive matches). The shared check is
+  `arc_core::projection::find_shared_projection_name`.
 - **Breaking:** `Projector::init` is now called, as documented: the engine
   runs it once per engine, before a projection's first sync, catch-up, rebuild
   or processed event (new `Projection::init`, delegated by `ProjectionUnit`).

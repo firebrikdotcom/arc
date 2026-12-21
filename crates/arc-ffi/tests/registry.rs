@@ -325,3 +325,109 @@ async fn disabled_postgres_returns_safe_stack_error() {
         Err(FfiError::StackInitializationFailed)
     ));
 }
+
+struct Named(&'static str);
+#[async_trait::async_trait]
+impl arc_core::projection::Projector for Named {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn handles(&self) -> Vec<String> {
+        vec!["Created".into()]
+    }
+    async fn apply(
+        &self,
+        _: &arc_core::event::Event,
+        _: &dyn arc_core::read_model_store::ReadModelStore,
+    ) -> arc_core::projection::ProjectionResult<()> {
+        Ok(())
+    }
+}
+
+fn stack_with<A: Aggregate>(projections: &[&'static str]) -> SharedStack<A> {
+    let stack = stack::<A>();
+    let mut engine = ProjectionEngine::new(Box::new(InMemoryEventStore::new()));
+    for name in projections {
+        engine.register_projector(
+            Box::new(Named(name)),
+            stack.read_model_store.clone(),
+            format!("{name}_view"),
+        );
+    }
+    SharedStack {
+        projection_engine: Arc::new(engine),
+        ..stack
+    }
+}
+
+/// A projection's name is its checkpoint identity (ADR 0006): two
+/// aggregates' cores on one database must not both run a projection of the
+/// same name, as `arc serve` refuses for its registrations.
+#[tokio::test]
+async fn a_projection_name_is_refused_for_a_second_aggregate_on_the_same_database() {
+    let registry = CoreRegistry::new(FfiRuntime::new().unwrap());
+    let first = registry
+        .open::<Example, _, _>(key(), "v1".into(), |_| async {
+            Ok(stack_with(&["shared", "examples"]))
+        })
+        .await
+        .unwrap();
+    let conflict = registry
+        .open::<Other, _, _>(key(), "v1".into(), |_| async {
+            Ok(stack_with(&["others", "shared"]))
+        })
+        .await;
+    assert_eq!(conflict.err(), Some(FfiError::ProjectionNameConflict));
+
+    // Nothing was claimed by the refused core: corrected, it opens, and its
+    // own names stay distinct from the first aggregate's.
+    registry
+        .open::<Other, _, _>(key(), "v2".into(), |_| async {
+            Ok(stack_with(&["others"]))
+        })
+        .await
+        .unwrap();
+    // Re-opening the first aggregate returns its core.
+    let reopened = registry
+        .open::<Example, _, _>(key(), "v1".into(), |_| async {
+            panic!("must not reinitialize")
+        })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &reopened));
+    // Another database may reuse the name.
+    registry
+        .open::<Other, _, _>(
+            CoreKey::postgres("another-database".into()).unwrap(),
+            "v1".into(),
+            |_| async { Ok(stack_with(&["shared"])) },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_aggregate_whose_initialization_failed_reopens_with_the_same_projection_names() {
+    let registry = CoreRegistry::new(FfiRuntime::new().unwrap());
+    let failed = registry
+        .open::<Example, _, _>(key(), "v1".into(), |_| async {
+            Err::<SharedStack<Example>, _>(FfiError::SchemaInitializationFailed)
+        })
+        .await;
+    assert_eq!(failed.err(), Some(FfiError::SchemaInitializationFailed));
+    registry
+        .open::<Example, _, _>(key(), "v1".into(), |_| async {
+            Ok(stack_with(&["shared"]))
+        })
+        .await
+        .unwrap();
+    // One aggregate's core running a name twice is refused too.
+    let twice = registry
+        .open::<Other, _, _>(
+            CoreKey::postgres("another-database".into()).unwrap(),
+            "v1".into(),
+            |_| async { Ok(stack_with(&["twice", "twice"])) },
+        )
+        .await;
+    assert_eq!(twice.err(), Some(FfiError::ProjectionNameConflict));
+}

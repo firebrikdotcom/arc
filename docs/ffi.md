@@ -145,6 +145,18 @@ code or await. `new(runtime)` deliberately creates an isolated registry for test
 or other hosts. This is neither a cross-process lock nor a registry shared by
 separately loaded native libraries, and it cannot prevent unmanaged app stacks.
 
+A projection's name (`Projector::name()`) is its checkpoint identity (ADR 0006),
+so the cores of different aggregates on one database need projectors with their
+own names, as `arc serve` requires of its registrations. When an initializer
+returns a stack whose engine runs a projection name that another aggregate's
+ready core on the same key already runs (or runs one name twice), `open` fails
+with `ProjectionNameConflict` and the core is never handed out; nothing is
+recorded, so a corrected configuration opens on the next attempt. Re-opening
+the same aggregate is unaffected, and another key may reuse the name. The check
+runs when the initializer returns, after any `sync_all()` it made: rename the
+projector, then force one rebuild of each affected projection
+(`rebuild_projection`) if that sync already ran against the shared name.
+
 ## Runtime, errors and cancellation
 
 The owned multithread Tokio runtime uses one worker and enables I/O/time drivers.
@@ -165,10 +177,12 @@ cancelled wait. Re-read authoritative state before resubmitting a mutation.
 `FfiError` has fixed safe unit variants: `InvalidDatabasePath`,
 `InvalidConfiguration`, `ConfigurationConflict`, `RuntimeUnavailable`,
 `SchemaInitializationFailed`, `StackInitializationFailed`,
-`ProjectionRebuildFailed`, `InitializationPanicked`, `OperationPanicked`, and
-`TaskCancelled`. It implements Clone/Debug/Eq/PartialEq and thiserror::Error.
-Infrastructure logs include stage/category only; errors never expose raw
-path, DSN, SQL or panic payloads. Rust's host panic hook is separate from this
+`ProjectionRebuildFailed`, `InitializationPanicked`, `OperationPanicked`,
+`TaskCancelled`, and `ProjectionNameConflict`. It implements
+Clone/Debug/Eq/PartialEq and thiserror::Error.
+Infrastructure logs include stage/category only (a projection name conflict
+also logs the projection and aggregate type names, which are application
+identifiers); errors never expose raw path, DSN, SQL or panic payloads. Rust's host panic hook is separate from this
 error boundary; hosts control their panic logging policy.
 
 ## UniFFI application wrapper and bindings
