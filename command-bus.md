@@ -74,7 +74,7 @@ Next, follow a complete request through [Application Workflows](workflows.md).
 
 ## Sharing one stack with other adapters
 
-Build a stack once with the headless `arc-stack` crate and share its handles with the HTTP server and other adapters. The caller must rebuild projections before serving; Arc does not rebuild a supplied stack or accept separate projector or snapshot configuration for it.
+Build a stack once with the headless `arc-stack` crate and share its handles with the HTTP server and other adapters. The caller must bring projections up to date before serving, with `projection_engine.sync_all()` (it catches up from checkpoints and rebuilds only a projection that was never built or whose projector version changed; see [ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Arc does not sync a supplied stack or accept separate projector or snapshot configuration for it.
 
 ```rust,ignore
 use arc_stack::{config::DatabaseDriver, es_stack};
@@ -83,7 +83,7 @@ use arc_web::ArcApp;
 let stack: es_stack::SharedStack<ProductAggregate> = es_stack::build_with_driver(
     DatabaseDriver::Sqlite, database_url, projectors, snapshot_policy,
 ).await?.into();
-stack.projection_engine.rebuild_all().await?;
+let report = stack.projection_engine.sync_all().await?; // log report.failures
 let app = ArcApp::builder()
     .register_aggregate_with_stack::<ProductAggregate>(stack.clone())
     .register_routes(product_routes);

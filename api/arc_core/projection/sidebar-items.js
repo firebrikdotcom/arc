@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ExternalProjectionError","ProjectionError"],"struct":["ProjectionEngine","ProjectionEngineHandler","ProjectionUnit"],"trait":["Projection","Projector"],"type":["ProjectionResult"]};
+window.SIDEBAR_ITEMS = {"enum":["ExternalProjectionError","ForcedRebuild","ProjectionError"],"fn":["find_shared_projection_name"],"struct":["CheckpointTarget","ProjectionEngine","ProjectionEngineHandler","ProjectionUnit","SharedProjectionName","SyncFailure","SyncReport"],"trait":["Projection","Projector"],"type":["ProjectionResult"]};

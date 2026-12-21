@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["SqliteReadModelStore"]};
+window.SIDEBAR_ITEMS = {"constant":["MISSING_CHECKPOINTS_TABLE"],"struct":["SqliteReadModelStore"]};

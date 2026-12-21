@@ -75,6 +75,60 @@ CREATE TABLE products_view (
 PostgreSQL applications use `CREATE TABLE IF NOT EXISTS ... data JSONB NOT NULL` (the generator
 writes it). Add the migration, then run `make migrate`.
 
+## Startup fails: `projection_checkpoints table is missing`
+
+A SQLite application upgraded from a release before projection checkpoints has not applied the
+checkpoint migration. Add `migrations/2026-12-20-000001_create_projection_checkpoints/` with the
+SQL in [Upgrading](upgrading.md), then run `make migrate`. Arc does not fall back to rebuilding
+every read model at every start. PostgreSQL applications create the table themselves. The check
+runs with `EVENT_BUS=nats` too: `arc serve` syncs projections at startup in both bus modes,
+before it connects to NATS.
+
+## A projection reports `VersionAhead`
+
+A checkpoint row, or the projection's marker row (`aggregate_type = ''`, written by the last
+rebuild), was written by a newer `Projector::version()` than the running code, usually during a
+rolling deploy. The older instance writes nothing for that projection, also not for an aggregate
+it has never seen:
+
+- **In-process** (`EVENT_BUS=inprocess`): the event is skipped with a `warn` log line naming the
+  projection, aggregate and both versions. The command still succeeds; the event is stored, and
+  the next periodic catch-up pass of an up-to-date instance (`ARC_PROJECTIONS_CATCH_UP_SECS`,
+  default 60 s), the aggregate's next event, or the next start of an up-to-date instance applies
+  it, whichever comes first.
+- **Benthos endpoint** (`EVENT_BUS=nats`): the endpoint returns 500. The projection output's
+  `http_client` retries 500 (`backoff_on`), and after its retries the fallback dead-letters the
+  delivery; the next periodic catch-up pass of an up-to-date instance, the aggregate's next event,
+  or the next start of an up-to-date instance applies it. It is never acknowledged with 204.
+- **Startup sync and periodic catch-up**: the projection is reported as a `VersionAhead` failure
+  and left unchanged (the periodic pass logs it at `warn` once per pass while the older instance
+  runs).
+
+After a rolling deploy, the up-to-date instances' periodic pass applies skipped events within
+one interval. With `ARC_PROJECTIONS_CATCH_UP_SECS=0`, restart one up-to-date instance to apply
+them at once; otherwise each is applied on its aggregate's next event. If you
+rolled back on purpose and want the older version's read model, rebuild it at the running version
+with the operator switch, then remove it:
+
+```bash
+ARC_PROJECTIONS_REBUILD=UserProjector make serve   # or a comma-separated list, or `all`
+```
+
+At startup, in both bus modes, each named projection is rebuilt in one transaction, replacing
+the newer rows and checkpoints and writing the marker at the running version; readers keep the
+old rows until it commits. A name that matches no registered projection fails startup. While the
+variable is set, every start rebuilds again, so unset it after one successful start.
+
+Without restarting through the switch, the same effect in SQL is to delete the projection's
+checkpoints and restart; the next start rebuilds it, since its marker is missing:
+
+```sql
+DELETE FROM projection_checkpoints WHERE projection = 'UserProjector';
+```
+
+Do this while no newer instance is running, or that instance's next start rebuilds it at its own
+version again.
+
 ## The application exits without serving
 
 The generated entry point reports the cause. Check:
@@ -88,3 +142,39 @@ The generated entry point reports the cause. Check:
 ## Authentication examples are missing
 
 This is intentional rather than hidden: a complete generated authentication feature is not shipped yet. Session infrastructure alone is not authentication.
+
+## Startup fails: "projection … is registered by aggregates …"
+
+Two aggregate registrations register projectors with the same `Projector::name()` (or one
+registration registers it twice). A projection's name is its checkpoint identity, so they would
+share one marker and one set of checkpoints, and a rebuild by one would count as built for the
+other. Give each projector its own name. Renaming a projector rebuilds it under the new name at
+the next start; the old name's rows stay in `projection_checkpoints` until you delete them.
+
+## Startup fails: "ARC_PROJECTIONS_CATCH_UP_SECS must be a whole number of seconds"
+
+Set the variable to a whole number of seconds, `0` to disable the periodic catch-up pass, or
+remove it for the default of 60.
+
+## The periodic projection catch-up logs errors
+
+`Periodic projection catch-up failed; the next pass retries` means a pass could not read
+checkpoints or events (for example the database was unreachable); nothing was written, and the
+next pass tries again. `Periodic projection catch-up left a projection or aggregate behind`
+names a projection that a newer projector version owns (`VersionAhead`, expected during a rolling
+deploy) or an aggregate whose projector failed; the other aggregates were caught up, and the next
+pass retries the failed one.
+
+## SQLite commands slow down once per catch-up interval
+
+On SQLite a running read holds the database file and commits wait for it. The periodic catch-up
+pass reads in statements of 10,000 event ids, so a commit waits at most for one of them, but on a
+very large log the pass still runs for a while each interval. Raise
+`ARC_PROJECTIONS_CATCH_UP_SECS` (or set `0`) so passes run less often; see
+[Periodic projection catch-up](configuration.md#periodic-projection-catch-up).
+
+## `ProjectionError::InitFailed`
+
+A projector's `init` (schema setup) failed. The call that needed it (startup sync, catch-up,
+rebuild or a processed event) fails before anything is applied, and the next call runs `init`
+again. `init` must be idempotent: every engine calls it once, at every start.

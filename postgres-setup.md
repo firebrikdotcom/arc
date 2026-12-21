@@ -25,6 +25,7 @@ The application pins the backend (`const DATABASE` in `src/main.rs`, arc-web's
 |---|---|---|
 | Event log, publications, snapshots | `events`, `event_publications`, `snapshots` | arc-web at startup |
 | User read model | `users_view` | arc-web at startup and the generated migration |
+| Projection checkpoints ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)) | `projection_checkpoints` | arc-web at startup (`PostgresReadModelStore`) |
 | Resource read models | `<name>_view` (`data JSONB`) | `arc generate resource` migration |
 | JWT session registry | `jwt_sessions` | arc-web at startup (`PostgresSessionStore`) |
 | Identities and roles (with `arc plugin add auth-db`) | `users`, `roles`, `user_roles`, `browser_sessions` | `DbIdentityPlugin` setup |
@@ -64,6 +65,11 @@ The `initialize_schema()` method is called during application startup (in `build
 - `snapshots`: The aggregate snapshots table.
 - `event_publications`: Durable publication queue entries.
 - `users_view`: The default projection table for users.
+- `projection_checkpoints`: Per projection and aggregate, the projector
+  version and the last applied sequence, so startup catches up instead of
+  rebuilding ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)).
+  `PostgresReadModelStore::initialize_schema()` creates it (with `users_view`)
+  in one transaction behind an advisory lock, so concurrent starts do not race.
 
 `ArcAppBuilder::serve` also creates `jwt_sessions` (the JWT session-revocation
 registry) through `PostgresSessionStore::initialize_schema()`.

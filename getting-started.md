@@ -4,7 +4,9 @@ Create a self-contained application without cloning the Arc repository.
 
 ## Requirements
 
-- Stable Rust
+- Stable Rust 1.95 or newer. Arc's own minimum is 1.94, but a new app resolves
+  current dependencies without a lockfile, and some (such as `parking_lot` 0.13,
+  through Diesel's `r2d2` pool) need 1.95
 - `make`
 - SQLite development libraries (default backend), or for `--database postgres`
   the libpq client library (`libpq-dev` on Debian/Ubuntu, `postgresql-libs` on

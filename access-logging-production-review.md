@@ -204,7 +204,7 @@ Run both browser phases with `bash tests/durable-audit/run-browser.sh` after
 uses a lane-specific cache, checks the synthetic process marker, restarts the
 fixture, and removes its labeled containers on exit. Override
 `ARC_AUDIT_TEST_IMAGE`, `ARC_AUDIT_TEST_CACHE` and `ARC_AUDIT_TEST_PROJECT` when
-needed. The runner builds its verifier from the checked-in Dockerfile (Rust 1.90
+needed. The runner builds its verifier from the checked-in Dockerfile (Rust 1.94
 and native SQLite/OpenSSL dependencies) and uses Cargo `--locked`; no private
 prebuilt image is required. The default cache is the checkout’s `target/verification-cache` on disk.
 Port 18784 must be free. Test receipts are written to a private temporary

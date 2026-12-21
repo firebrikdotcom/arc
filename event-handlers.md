@@ -187,6 +187,23 @@ the same `(aggregate_type, aggregate_id, sequence)` in the authoritative event s
 modified event is rejected before any projection write; store lookup or integrity failures fail
 closed. The endpoint projects the stored event value after this comparison.
 
+Checkpointed projections (every `Projector` over a built-in read-model store) apply the same
+rules on this endpoint as in-process ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)).
+The projection's checkpoint for the event's aggregate is read, and then:
+
+| Case | What happens | HTTP |
+|---|---|---|
+| **Duplicate**: `sequence` at or below the checkpoint | Nothing is applied or written; Benthos acks it | 204 |
+| **Next**: `sequence` = checkpoint + 1 | The event is applied and the checkpoint advances in the same transaction | 204 |
+| **Gap**: `sequence` beyond checkpoint + 1 (filtered types, dead-lettered events) | The missing handled events are first read from the event store and applied, then the event; one commit | 204 |
+| **Version ahead**: the checkpoint (or, for an aggregate with none yet, the projection's marker) was written by a newer projector version | Nothing is written; Benthos retries (500 is in `backoff_on`), then dead-letters it; the next periodic catch-up pass of an up-to-date instance (`ARC_PROJECTIONS_CATCH_UP_SECS`, default 60 s), the aggregate's next event, or the next start of an up-to-date instance applies it | 500 |
+| Conflict that survives three attempts, or a projector error | Nothing is written; Benthos retries | 500 |
+| Missing or mismatched event | Rejected before any read-model or checkpoint write | 400 |
+
+Gaps are normal on this path: manifests select event types and failures go to the DLQ, so the next
+delivered event of an aggregate repairs what was missed. Redeliveries are skipped by sequence, not
+only by the dedupe window.
+
 `CommandBus` canonicalizes the event's millisecond `timestamp` to whole-second milliseconds before
 it appends, publishes, applies to snapshots, or returns the event. This matches the persisted event
 format; the separate audit `timestamp_utc_us` keeps its microsecond precision. Keep external
@@ -272,6 +289,11 @@ A delivery **fails** when the target returns non-2xx (HTTP), errors (NATS), or t
 
 Guarantee: **no event is lost and no poison event blocks the stream.** Either the handler succeeds,
 or the event lands in a DLQ you can inspect and redrive.
+
+For the Arc projection endpoint, a dead-lettered delivery does not leave the read model behind
+for long: the event is already stored, so `arc serve`'s periodic catch-up pass
+(`ARC_PROJECTIONS_CATCH_UP_SECS`, default 60 s) applies it from the event store, and a later
+redrive of it is acknowledged as a duplicate.
 
 DLQ messages carry the original envelope plus an `x_arc_dlq` object:
 

@@ -41,6 +41,7 @@
   * [Event Handlers](event-handlers.md)
   * [Benthos DLQ and Redrive](benthos-dlq-redrive.md)
   * [Browser E2E Tests](e2e.md)
+  * [Firebrik Environment](firebrik-environment.md)
   * [Upgrading](upgrading.md)
   * [Publishing Crates](publishing-crates.md)
 
@@ -50,6 +51,7 @@
   * [ADR 0003: Shared Stack UI Adapters](architecture-decisions/0003-shared-stack-ui-adapters.md)
   * [ADR 0004: Android Scaffold](architecture-decisions/0004-android-scaffold.md)
   * [ADR 0005: One Database Backend](architecture-decisions/0005-single-database-backend-per-app.md)
+  * [ADR 0006: Projection Checkpoints](architecture-decisions/0006-projection-checkpoints.md)
 
 * Help
   * [Troubleshooting](troubleshooting.md)
