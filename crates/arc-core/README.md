@@ -16,7 +16,10 @@ storage adapters. It has no web framework or database dependency.
 - `Projector` and `ProjectionEngine`: rebuildable projections with per-aggregate checkpoints.
   `ProjectionEngine::sync_all()` is the startup entry point: it rebuilds a projection only when
   it was never built (no marker row) or its `Projector::version()` changed, then catches up from each
-  aggregate's checkpoint. `process()` skips redeliveries and fills sequence gaps. Each
+  aggregate's checkpoint. `catch_up_all()` is the catch-up step alone (no rebuilds), which
+  `arc serve` runs periodically to apply events live delivery missed. `process()` skips
+  redeliveries and fills sequence gaps. Each projector's `init()` runs once per engine before
+  the projection's first use. Each
   read-model change commits with its checkpoint through the staged `ReadModelTransaction` and
   `ReadModelStore::commit_batch`, so readers never see an empty or half-built table. A custom
   `Projection`, or a store without checkpoint support, keeps clear-and-replay. See ADR 0006.

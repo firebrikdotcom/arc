@@ -558,6 +558,11 @@ join) exclude it.
   its checkpoint through `EventStore::stream_for_projection(.., AfterCheckpoints)`, committing on
   its own. Duplicate names, a missing table or a failed read return `Err`; projector errors are
   reported in `SyncReport::failures`.
+- **Periodic catch-up** (`ProjectionEngine::catch_up_all`, run by `arc serve` every
+  `ARC_PROJECTIONS_CATCH_UP_SECS`, default 60, `0` off): the catch-up step alone, never a reset or
+  rebuild. It applies events live delivery missed (an older instance's `VersionAhead` skip during
+  a rolling deploy, a dead-lettered Benthos delivery); a projection a newer projector owns is left
+  untouched with a `VersionAhead` failure. Non-checkpointed projections are skipped.
 - **Live** (`process`, in-process bus and the Benthos endpoint): a duplicate (`sequence <=
   last_sequence`) is skipped, a gap is filled from `load_stream_from` first, a newer checkpoint
   version returns `VersionAhead`; the event and its checkpoint commit together, with up to three
@@ -568,7 +573,8 @@ join) exclude it.
   `await`s. A rebuild deletes the projection's checkpoints and its whole table inside that one
   transaction, so readers keep seeing the old rows until it commits.
 - **Versioning**: bump `Projector::version()` when `apply` changes so that rows must be rebuilt.
-  A projection's name is its checkpoint identity.
+  A projection's name is its checkpoint identity: one engine refuses two projections with one
+  name, and `arc serve` refuses a name registered by two aggregate registrations.
 - **Fallback**: a custom `Projection` (no `checkpoint_target()`), or a store without checkpoint
   support, keeps the clear-and-replay behaviour on every path.
 
@@ -577,7 +583,11 @@ join) exclude it.
 - **`&self` throughout**: All projection methods take `&self`, not `&mut self`. Mutable state lives in the `ReadModelStore` via interior mutability (connection pools, `Mutex`, etc.)
 - **Projectors are stateless**: Same events + empty store = same read model. Safe to share across threads
 - **`apply()` must be idempotent**: Use UPSERT, check event_id, or make operations naturally idempotent (SET vs INCREMENT)
-- **`init()` for schema setup**: Called once on registration and before rebuilds. Default is no-op
+- **`init()` for schema setup**: The engine calls it once per engine, on the projector's store,
+  before the projection's first sync, catch-up, rebuild or processed event (not at registration,
+  which is synchronous). It must be idempotent (`CREATE TABLE IF NOT EXISTS`): every engine runs it
+  at every start. A failure returns `ProjectionError::InitFailed` and the next call tries again.
+  Default is no-op
 - **`clear()` delegates to store.truncate()**: Clean separation between the "what to clear" and "how to clear"
 - **Composable backends**: Swap `InMemoryReadModelStore` for `SqliteReadModelStore` without changing projector logic
 

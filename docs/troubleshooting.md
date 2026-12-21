@@ -93,16 +93,20 @@ it has never seen:
 
 - **In-process** (`EVENT_BUS=inprocess`): the event is skipped with a `warn` log line naming the
   projection, aggregate and both versions. The command still succeeds; the event is stored, and
-  the aggregate's next event or the next start of an up-to-date instance
-  applies it.
+  the next periodic catch-up pass of an up-to-date instance (`ARC_PROJECTIONS_CATCH_UP_SECS`,
+  default 60 s), the aggregate's next event, or the next start of an up-to-date instance applies
+  it, whichever comes first.
 - **Benthos endpoint** (`EVENT_BUS=nats`): the endpoint returns 500. The projection output's
   `http_client` retries 500 (`backoff_on`), and after its retries the fallback dead-letters the
-  delivery; the aggregate's next event or the next start of an up-to-date instance
-  applies it. It is never acknowledged with 204.
-- **Startup sync**: the projection is reported as a `VersionAhead` failure and left unchanged.
+  delivery; the next periodic catch-up pass of an up-to-date instance, the aggregate's next event,
+  or the next start of an up-to-date instance applies it. It is never acknowledged with 204.
+- **Startup sync and periodic catch-up**: the projection is reported as a `VersionAhead` failure
+  and left unchanged (the periodic pass logs it at `warn` once per pass while the older instance
+  runs).
 
-After a rolling deploy, restart one up-to-date instance to apply skipped events at once;
-otherwise each is applied on its aggregate's next event. If you
+After a rolling deploy, the up-to-date instances' periodic pass applies skipped events within
+one interval. With `ARC_PROJECTIONS_CATCH_UP_SECS=0`, restart one up-to-date instance to apply
+them at once; otherwise each is applied on its aggregate's next event. If you
 rolled back on purpose and want the older version's read model, rebuild it at the running version
 with the operator switch, then remove it:
 
@@ -138,3 +142,31 @@ The generated entry point reports the cause. Check:
 ## Authentication examples are missing
 
 This is intentional rather than hidden: a complete generated authentication feature is not shipped yet. Session infrastructure alone is not authentication.
+
+## Startup fails: "projection … is registered by aggregates …"
+
+Two aggregate registrations register projectors with the same `Projector::name()` (or one
+registration registers it twice). A projection's name is its checkpoint identity, so they would
+share one marker and one set of checkpoints, and a rebuild by one would count as built for the
+other. Give each projector its own name. Renaming a projector rebuilds it under the new name at
+the next start; the old name's rows stay in `projection_checkpoints` until you delete them.
+
+## Startup fails: "ARC_PROJECTIONS_CATCH_UP_SECS must be a whole number of seconds"
+
+Set the variable to a whole number of seconds, `0` to disable the periodic catch-up pass, or
+remove it for the default of 60.
+
+## The periodic projection catch-up logs errors
+
+`Periodic projection catch-up failed; the next pass retries` means a pass could not read
+checkpoints or events (for example the database was unreachable); nothing was written, and the
+next pass tries again. `Periodic projection catch-up left a projection or aggregate behind`
+names a projection that a newer projector version owns (`VersionAhead`, expected during a rolling
+deploy) or an aggregate whose projector failed; the other aggregates were caught up, and the next
+pass retries the failed one.
+
+## `ProjectionError::InitFailed`
+
+A projector's `init` (schema setup) failed. The call that needed it (startup sync, catch-up,
+rebuild or a processed event) fails before anything is applied, and the next call runs `init`
+again. `init` must be idempotent: every engine calls it once, at every start.

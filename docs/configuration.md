@@ -95,6 +95,37 @@ also fails startup. Every start rebuilds again while the variable is set, so rem
 successful start. Stacks registered with `register_aggregate_with_stack` get the same forced
 rebuild through `rebuild_projection`.
 
+## Periodic projection catch-up
+
+While it serves, `arc serve` runs a catch-up pass for every registered projection every
+`ARC_PROJECTIONS_CATCH_UP_SECS` seconds (default `60`), in both bus modes and for supplied stacks
+too. It applies events that are stored past their aggregate's checkpoint but were never applied:
+an event an older instance skipped during a rolling deploy (`VersionAhead`), or a Benthos
+delivery that was dead-lettered. Without it such an event waits for its aggregate's next event or
+the next start.
+
+```dotenv
+ARC_PROJECTIONS_CATCH_UP_SECS=60   # 0 disables the periodic pass
+```
+
+A pass only catches up: it never resets or rebuilds a projection (a `Projector::version()` bump
+is still rebuilt at the next start), each aggregate commits its rows and checkpoint together with
+the same compare-and-set as the live path, and a projection owned by a newer projector version is
+left alone. Passes of one aggregate registration run one after another, never overlapping; an
+error or a panic in a pass is logged and the next pass runs; the loop stops with the server.
+Custom projections without checkpoints are skipped. A pass with nothing pending reads the
+projection's handled event types through the `event_type` index joined to its checkpoints, so its
+cost grows with that projection's events, not with the whole log (about 20 ms on PostgreSQL and
+60 ms on SQLite for 100,000 handled events in a 2,000,000-event log). Raise the interval or set
+`0` for very large logs. A value that is not a whole number of seconds fails startup.
+
+## Projection names
+
+A projection's name (`Projector::name()`) is its checkpoint identity. `arc serve` fails at
+startup, before any connection, when two aggregate registrations (or one registration twice)
+register projectors with the same name, naming the projection and both aggregates; this covers
+`register_projector`, `register_projectors` and the engine of `register_aggregate_with_stack`.
+
 ## Change the port
 
 ```dotenv

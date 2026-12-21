@@ -438,6 +438,7 @@ pub async fn sync_all_with(&self, forced: &ForcedRebuild)
     -> ProjectionResult<SyncReport>;                            // ARC_PROJECTIONS_REBUILD
 pub async fn process_external_delivery(&self, submitted: &Event)
     -> Result<(), ExternalProjectionError>;                     // signature unchanged
+pub async fn catch_up_all(&self) -> ProjectionResult<SyncReport>; // periodic catch-up-only pass
 
 #[derive(Debug, Default)]
 pub struct SyncReport {
@@ -454,7 +455,19 @@ pub struct SyncFailure {
 }
 ```
 
-New `ProjectionError::VersionAhead { name: String, stored: i64, current: i64 }`.
+New `ProjectionError::VersionAhead { name: String, stored: i64, current: i64 }`
+and `ProjectionError::InitFailed { name: String, message: String }`.
+
+**Initialization.** Every entry point above (`sync_all_with`, `catch_up_all`,
+`rebuild_all`, `rebuild_projection`, `process`, `process_live`) first runs
+the projection's `Projection::init` (`ProjectionUnit` calls `Projector::init`
+on its base store, outside any read-model transaction) unless it already
+succeeded on this engine: once per engine and projection, guarded by a
+`tokio::sync::OnceCell`, so concurrent first calls run it once. A failure
+returns `InitFailed` before anything is read or applied and is retried by the
+next call; the sync entry points therefore treat it as fatal. `init` must be
+idempotent: every engine runs it at every start. This makes the documented
+contract ("called before rebuilds") true; earlier the engine never called it.
 
 Let `P` be a checkpointed projection with version `V`, handled types `H`,
 table `T`, and `es` the engine's event store.
@@ -534,8 +547,9 @@ projections; the result is `Ok`. The command that produced the event has
 already appended it, so failing the handler would only turn a stored event
 into a failed command (`CommandBus` returns `PublishFailed` after the append)
 without writing anything. The event is not lost: it is past the aggregate's
-checkpoint, so the aggregate's next event or the next start of an up-to-date instance
-applies it, or the forced rebuild below after a rollback. `process` itself keeps returning
+checkpoint, so the next periodic catch-up pass of an up-to-date instance
+(`catch_up_all`, below), the aggregate's next event or the next start of an
+up-to-date instance applies it, or the forced rebuild below after a rollback. `process` itself keeps returning
 `VersionAhead` for retrying paths.
 
 **`sync_all_with(forced)`** (`sync_all()` is `sync_all_with(&None)`):
@@ -557,6 +571,17 @@ untouched, and the `UnlessBuilt` reset condition is refused by every
 backend's `commit_batch` when the marker or any row is newer than `V`.
 Only a forced rebuild (`ResetCondition::Always`) replaces newer rows; that is
 the deliberate path after an intended rollback.
+
+**`catch_up_all()`**, the periodic pass `arc serve` runs while serving: step 0
+(duplicate names), then, for each checkpointed `P` only, read
+`projection_checkpoints(P)` (`Err` returns `Err`); if the marker or any row is
+newer than `V`, record a projection-level `VersionAhead` failure and leave `P`
+untouched (logged at `debug` by the engine; `serve` logs the failure at
+`warn`); otherwise run step 4 (catch-up) exactly as `sync_all` does. It never
+resets: no rebuild for a missing or older marker, no forced rebuild; a
+version bump is still rebuilt by the next `sync_all`. Non-checkpointed
+projections are skipped (their only catch-up is clear-and-replay). Per
+aggregate failures go into `failures`, and the next pass retries them.
 
 **Benthos path**: `process_external_delivery` keeps its verification and calls
 `process(&stored)`, so the duplicate, gap and version rules above are the same
@@ -597,11 +622,11 @@ aggregate.
   `VersionAhead` on aggregates the newer one rebuilt, and writes nothing
   there; its `sync_all` reports the projection as a `VersionAhead` failure and
   leaves it untouched. In-process, `process_live` skips that event with a
-  warning and the command succeeds; it is applied by the
-  aggregate's next event or the next start of an up-to-date instance. Under Benthos the endpoint returns 500, which the projection
-  output retries (`backoff_on`) and then dead-letters; the same rule applies: the
-  next event of that aggregate or the next start of an up-to-date instance
-  catches it up.
+  warning and the command succeeds; it is applied by the next periodic
+  catch-up pass of an up-to-date instance, the aggregate's next event, or the
+  next start of an up-to-date instance, whichever comes first. Under Benthos
+  the endpoint returns 500, which the projection output retries (`backoff_on`)
+  and then dead-letters; the same rule applies.
 - **Rollback (`V+1` back to `V`)**: no instance at `V+1` is left to own the
   projection, so it would stay frozen at `V+1` rows with every live event
   skipped. Recovery is the operator switch `ARC_PROJECTIONS_REBUILD=<name>`
@@ -609,9 +634,16 @@ aggregate.
   projection_checkpoints WHERE projection = '<name>'` and a restart (no marker
   → rebuild at `V`).
 - **Several aggregate registrations**: each engine syncs only its own
-  projections; a projection name registered in two engines shares one set of
-  checkpoints. That is correct only when both are the same projection (same
-  table, version and logic); see open question 2.
+  projections, and a projection's name is its checkpoint identity, so a name
+  registered in two engines would share one marker and one set of
+  checkpoints: one engine's rebuild would count as built for the other, whose
+  events would then never be replayed. `serve` refuses it at startup, before
+  any connection (`InvalidInput` naming the projection and both aggregates),
+  for `register_projector(s)` and supplied stacks alike, even when name, view
+  and version match (closing open question 2).
+- **Periodic catch-up**: `catch_up_all` follows the catch-up rules above, so
+  it is safe beside live writes, Benthos deliveries, other instances' passes
+  and another instance's startup reset (criterion 25 applies to it too).
 - **Startup order**: `sync_all` runs first, in both bus modes, then the bus
   is built (and, in-process, the engine subscribed), before the HTTP server
   starts. No command runs before the server starts, so the in-process engine
@@ -637,6 +669,34 @@ both bus modes, before it builds the event bus:
   sync stays caller-owned.
 - `Err(error)`: return `io::Error` and startup fails.
 
+Before any connection, `serve` also checks that no projection name is
+registered by two aggregate registrations (or twice by one), and reads
+`ARC_PROJECTIONS_CATCH_UP_SECS` (unset: 60; `0`: off; anything else that is
+not a whole number of seconds fails startup).
+
+After the sync, in both bus modes and for supplied stacks too, `serve` starts
+one background loop per aggregate registration that calls `catch_up_all()`
+every `ARC_PROJECTIONS_CATCH_UP_SECS`, first one interval after startup. Its
+passes run one after another (`MissedTickBehavior::Delay`), so they never
+overlap; an `Err` or a panic (caught with `catch_unwind`) is logged at
+`error` and the next pass runs; failures in the report are logged at `warn`,
+and applied events at `info`. `run` holds the loops' handles and drops them
+(aborting the loops) when the HTTP server stops; an interrupted pass has
+committed only whole aggregates.
+
+The default of 60 s was chosen from the query plans of the pass's only
+read, `stream_for_projection(H, AfterCheckpoints)`, on a seeded log (2,000,000
+events, 100,000 of the projection's two handled types over 10,000
+aggregates, all checkpointed, nothing pending): SQLite `SEARCH events USING
+INDEX idx_events_type (event_type=?)` with a primary-key probe of
+`projection_checkpoints` per row, about 60 ms; PostgreSQL a bitmap index scan
+on `idx_events_type` hash-joined to the checkpoints, about 21 ms. Both are
+index-backed and grow with the projection's handled events, not with the
+log; no new index was needed. (When the handled types are about half the
+log, both planners choose a sequential scan instead, which is then cheaper;
+200,000 events took about 55-130 ms on SQLite and 50 ms on PostgreSQL.)
+Operators with very large projections raise the interval or set `0`.
+
 Under `EVENT_BUS=nats` the same sync applies projector version bumps and
 catches up events Benthos dead-lettered; it runs before the NATS connection,
 so a missing table fails startup with the migration message in both modes
@@ -649,9 +709,11 @@ Today any rebuild error is logged and startup continues, possibly with an
 empty table. The new rule:
 
 - **Fatal** (`sync_all` returns `Err`, `serve` exits non-zero): duplicate
-  projection names, a missing `projection_checkpoints` table, a failed
-  `checkpoint_versions` / `stream_for_projection` read, an unknown name in
-  `ARC_PROJECTIONS_REBUILD`, or a failed forced rebuild. Then the database or
+  projection names (in one engine, or across aggregate registrations), a
+  missing `projection_checkpoints` table, a failed
+  `checkpoint_versions` / `stream_for_projection` read, a failed
+  `Projector::init`, an unknown name in `ARC_PROJECTIONS_REBUILD`, an invalid
+  `ARC_PROJECTIONS_CATCH_UP_SECS`, or a failed forced rebuild. Then the database or
   schema is unusable: with no table, every live event would fail too, and the
   app would serve a read model that never updates.
 - **Not fatal** (logged in `SyncReport.failures`): a projector error or
@@ -659,7 +721,9 @@ empty table. The new rule:
   committed, so the read model is still a consistent earlier state, never
   empty. Refusing to start because of one bad event would turn one projector
   bug into a full outage; the failed aggregate is retried by the gap rule on
-  its next event and by the next start.
+  its next event, by the next periodic catch-up pass and by the next start.
+  While serving, a failing pass (`Err`, panic) is never fatal either: it is
+  logged and the next pass runs.
 
 ## Rejected alternatives
 
@@ -842,6 +906,19 @@ backend. "Apply count" means a counting test projector.
     of a new aggregate writes no row and no checkpoint.
 28. Every store refuses at append an event with an empty or whitespace-only
     `aggregate_type` or `aggregate_id` (the marker's key).
+29. Periodic catch-up: an event a version-`V` engine skipped under a
+    `V+1` marker (an existing aggregate and a new one) is applied by the
+    `V+1` engine's `catch_up_all` without a restart and without a rebuild;
+    the `V` engine's pass reports `VersionAhead` and writes nothing. In
+    `serve`, the loop applies it within one interval; a failing pass is
+    logged at `error` and the next pass runs; `0` starts no loop, an invalid
+    value fails startup; dropping the handle stops the loop.
+30. `serve` fails before any connection when two aggregate registrations
+    (plain or supplied stack), or one registration twice, register a
+    projection of the same name, naming the projection and the aggregates.
+31. `Projector::init` runs once per engine before the projection's first
+    sync, catch-up, rebuild or processed event; a failing `init` returns
+    `InitFailed` before anything is applied and is retried by the next call.
 22. `ReadModelTransaction`: `get`, `find_by` and `list` reflect staged
     upserts, deletes, tombstones and truncates; `collection` returns
     `Unsupported`; dropping it writes nothing; `begin` on a store without
@@ -887,6 +964,9 @@ and run on InMemory (`crates/arc-core/tests/projection_checkpoints.rs`), SQLite
 | 26 | `the_in_process_live_path_skips_an_aggregate_a_newer_projector_owns`, `a_forced_rebuild_recovers_a_rolled_back_projector`; unit `the_in_process_handler_skips_a_newer_projection_with_a_warning` (log captured); arc-web `a_newer_projection_does_not_fail_commands_and_the_switch_rebuilds_it`, `an_unknown_projection_in_the_rebuild_switch_fails_startup`; arc-app `a_delivery_for_a_newer_projection_is_retried_not_acknowledged` |
 | 27 | `a_new_aggregate_under_a_newer_marker_is_not_written`, and the arc-app 500 test above (its user has no checkpoint) |
 | 28 | `an_event_with_a_blank_stream_identity_is_refused`; unit `test_validate_audit_batch_rejects_a_blank_stream_identity` |
+| 29 | `the_catch_up_pass_applies_skipped_events_without_rebuilding` (InMemory, SQLite, Postgres); units `the_catch_up_pass_applies_an_event_an_older_engine_skipped`, `the_catch_up_pass_never_rebuilds_and_retries_failures`; arc-web `the_periodic_catch_up_applies_a_skipped_event_without_a_restart`, `a_failing_catch_up_pass_is_logged_and_the_next_one_runs` (log captured), `the_catch_up_interval_defaults_to_a_minute_and_zero_disables_it`, `a_disabled_catch_up_starts_no_loop`, `a_bad_catch_up_interval_fails_startup_before_any_connection` |
+| 30 | arc-web `two_registrations_sharing_a_projection_name_fail_startup` |
+| 31 | units `init_runs_once_per_engine_before_the_first_use`, `a_failed_init_fails_the_call_and_is_retried` |
 
 ## Implementation notes
 
@@ -943,9 +1023,12 @@ Where the implementation had to be more precise than the text above:
 1. ~~**Should NATS mode also run `sync_all` at startup?**~~ Closed: the
    owner decided yes, in this change. `arc serve` syncs in both bus modes
    (sections 7 and 8, criterion 19).
-2. **Projection names across aggregate registrations.** Two registrations
-   with projectors of the same name share checkpoints. *Recommendation:*
-   reject it at `serve` startup unless the name, view and version all match,
-   in a follow-up; this change checks only within one engine.
-3. **Follow-up:** a periodic catch-up-only pass in `serve` would apply such
-   events without a restart.
+2. ~~**Projection names across aggregate registrations.**~~ Closed: `serve`
+   rejects any projection name registered by two aggregate registrations (or
+   twice by one) at startup, even when name, view and version match: two
+   engines over one name would share the marker, so one engine's rebuild
+   would count as the other's and its events would never be replayed
+   (sections 7, 8 and 9).
+3. ~~**Follow-up:** a periodic catch-up-only pass in `serve`.~~ Closed:
+   `ProjectionEngine::catch_up_all` and the `ARC_PROJECTIONS_CATCH_UP_SECS`
+   loop (default 60 s, `0` disables it) in both bus modes (sections 6 to 9).

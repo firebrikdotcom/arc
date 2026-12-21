@@ -121,6 +121,11 @@ pub enum ProjectionError {
         current: i64,
     },
 
+    /// [`Projector::init`] (or [`Projection::init`]) failed. The engine
+    /// tries it again on the projection's next call.
+    #[error("Projection '{name}' failed to initialize: {message}")]
+    InitFailed { name: String, message: String },
+
     /// Other errors
     #[error("Projection error: {message}")]
     Other { message: String },
@@ -282,7 +287,14 @@ pub trait Projector: Send + Sync {
 
     /// Initialize the read model schema (CREATE TABLE IF NOT EXISTS, etc.).
     ///
-    /// Called once when the projector is first registered and before rebuilds.
+    /// The [`ProjectionEngine`] calls it once per engine, on the store the
+    /// projector was registered with (not inside a read-model transaction),
+    /// before the projection's first sync, catch-up, rebuild or processed
+    /// event. It must be idempotent: every engine, in every process and at
+    /// every start, calls it again on the same database. When it returns
+    /// `Err`, that engine call fails with [`ProjectionError::InitFailed`] and
+    /// the next call tries `init` again.
+    ///
     /// Default implementation does nothing (for stores that don't need schema setup).
     async fn init(&self, _store: &dyn ReadModelStore) -> ProjectionResult<()> {
         Ok(())
@@ -315,6 +327,13 @@ pub trait Projection: Send + Sync {
 
     /// Handle a single event by applying it through the projector to the store.
     async fn handle(&self, event: &Event) -> ProjectionResult<()>;
+
+    /// One-time setup before the projection's first use (see
+    /// [`Projector::init`]); the engine calls it once per engine. Must be
+    /// idempotent. Default: nothing.
+    async fn init(&self) -> ProjectionResult<()> {
+        Ok(())
+    }
 
     async fn handle_authoritative(
         &self,
@@ -442,6 +461,10 @@ impl Projection for ProjectionUnit {
         self.projector.apply(event, self.store.as_ref()).await
     }
 
+    async fn init(&self) -> ProjectionResult<()> {
+        self.projector.init(self.store.as_ref()).await
+    }
+
     async fn handle_authoritative(
         &self,
         event: &Event,
@@ -518,6 +541,9 @@ impl Projection for ProjectionUnit {
 /// ```
 pub struct ProjectionEngine {
     projections: Vec<Box<dyn Projection>>,
+    /// One cell per projection, in `projections` order: set once its
+    /// [`Projection::init`] has succeeded on this engine.
+    initialized: Vec<tokio::sync::OnceCell<()>>,
     event_store: Box<dyn EventStore>,
 }
 
@@ -526,6 +552,7 @@ impl ProjectionEngine {
     pub fn new(event_store: Box<dyn EventStore>) -> Self {
         Self {
             projections: Vec::new(),
+            initialized: Vec::new(),
             event_store,
         }
     }
@@ -534,6 +561,7 @@ impl ProjectionEngine {
     pub fn register(&mut self, projection: Box<dyn Projection>) {
         tracing::info!("Registering projection: {}", projection.name());
         self.projections.push(projection);
+        self.initialized.push(tokio::sync::OnceCell::new());
     }
 
     /// Convenience: register a projector + store as a [`ProjectionUnit`].
@@ -588,10 +616,11 @@ impl ProjectionEngine {
     }
 
     async fn process_with(&self, event: &Event, on_ahead: OnVersionAhead) -> ProjectionResult<()> {
-        for projection in &self.projections {
+        for (index, projection) in self.projections.iter().enumerate() {
             if !projection.handles().contains(&event.event_type) {
                 continue;
             }
+            self.ensure_initialized(index).await?;
             tracing::debug!(
                 "Processing event {} ({}) in projection {}",
                 event.event_type,
@@ -802,6 +831,7 @@ impl ProjectionEngine {
     /// and replayed at every sync anyway.
     pub async fn sync_all_with(&self, forced: &ForcedRebuild) -> ProjectionResult<SyncReport> {
         self.ensure_unique_names()?;
+        self.initialize_all().await?;
         let mut report = SyncReport::default();
 
         let mut all_events: Option<Vec<Event>> = None;
@@ -841,6 +871,67 @@ impl ProjectionEngine {
                 continue;
             };
             self.sync_checkpointed(projection.as_ref(), target, forced, &mut report)
+                .await?;
+        }
+        Ok(report)
+    }
+
+    /// A catch-up-only pass, for running periodically while serving (`arc
+    /// serve` runs it every `ARC_PROJECTIONS_CATCH_UP_SECS`). It applies
+    /// events that are past their aggregate's checkpoint but were never
+    /// applied: an event an older instance skipped during a rolling deploy
+    /// ([`Self::process_live`]), or a Benthos delivery that was dead-lettered.
+    ///
+    /// For each checkpointed projection it runs only the catch-up step of
+    /// [`Self::sync_all`], with the same rules: each aggregate commits its
+    /// rows and checkpoint together, on its own, with a compare-and-set, so a
+    /// pass is safe beside live writes, Benthos deliveries and other
+    /// instances. It never resets or rebuilds anything, whatever the marker
+    /// says; a version bump is still applied by the next start. A projection
+    /// whose marker or any checkpoint is newer than its projector is left
+    /// untouched and reported as a [`ProjectionError::VersionAhead`] failure.
+    /// Non-checkpointed projections are skipped (their only catch-up is a
+    /// clear and replay).
+    ///
+    /// Duplicate projection names and failing checkpoint or event reads
+    /// return `Err`; projector errors and repeated conflicts are recorded in
+    /// [`SyncReport::failures`] and retried by the next pass.
+    pub async fn catch_up_all(&self) -> ProjectionResult<SyncReport> {
+        self.ensure_unique_names()?;
+        self.initialize_all().await?;
+        let mut report = SyncReport::default();
+        for projection in &self.projections {
+            let Some(target) = projection.checkpoint_target() else {
+                continue;
+            };
+            let name = projection.name();
+            let version = projection.version();
+            let state = target
+                .store
+                .projection_checkpoints(name)
+                .await
+                .map_err(|e| ProjectionError::read_model_error(name, e.to_string()))?;
+            if let Some(stored) = state.newest().filter(|newest| *newest > version) {
+                tracing::debug!(
+                    projection = name,
+                    stored,
+                    current = version,
+                    "checkpoints were written by a newer projector; the catch-up pass leaves the \
+                     projection unchanged"
+                );
+                report.failures.push(SyncFailure {
+                    projection: name.to_string(),
+                    aggregate: None,
+                    error: ProjectionError::VersionAhead {
+                        name: name.to_string(),
+                        stored,
+                        current: version,
+                    }
+                    .to_string(),
+                });
+                continue;
+            }
+            self.catch_up_checkpointed(projection.as_ref(), target, &mut report)
                 .await?;
         }
         Ok(report)
@@ -1184,6 +1275,7 @@ impl ProjectionEngine {
     /// at their current version. Use [`Self::sync_all`] at startup.
     pub async fn rebuild_all(&self) -> ProjectionResult<()> {
         tracing::info!("Rebuilding all projections");
+        self.initialize_all().await?;
         let mut all_events = None;
         for projection in &self.projections {
             self.force_rebuild(projection.as_ref(), &mut all_events)
@@ -1194,12 +1286,40 @@ impl ProjectionEngine {
 
     /// Rebuild a specific projection by name, always (see [`Self::rebuild_all`]).
     pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()> {
-        let projection = self
+        let index = self
             .projections
             .iter()
-            .find(|p| p.name() == name)
+            .position(|p| p.name() == name)
             .ok_or_else(|| ProjectionError::other(format!("Projection not found: {}", name)))?;
-        self.force_rebuild(projection.as_ref(), &mut None).await
+        self.ensure_initialized(index).await?;
+        self.force_rebuild(self.projections[index].as_ref(), &mut None)
+            .await
+    }
+
+    /// Run the projection's [`Projection::init`] unless it already succeeded
+    /// on this engine. Concurrent first calls run it once; a failure is
+    /// returned and the next call tries again.
+    async fn ensure_initialized(&self, index: usize) -> ProjectionResult<()> {
+        let projection = self.projections[index].as_ref();
+        self.initialized[index]
+            .get_or_try_init(|| async {
+                projection
+                    .init()
+                    .await
+                    .map_err(|error| ProjectionError::InitFailed {
+                        name: projection.name().to_string(),
+                        message: error.to_string(),
+                    })
+            })
+            .await
+            .map(drop)
+    }
+
+    async fn initialize_all(&self) -> ProjectionResult<()> {
+        for index in 0..self.projections.len() {
+            self.ensure_initialized(index).await?;
+        }
+        Ok(())
     }
 
     fn ensure_unique_names(&self) -> ProjectionResult<()> {
@@ -2197,5 +2317,236 @@ mod tests {
         assert_eq!(handled.load(Ordering::SeqCst), 2);
         engine.sync_all().await.unwrap();
         assert_eq!(cleared.load(Ordering::SeqCst), 1);
+    }
+
+    /// An older (version 1) instance skips a live event because a newer
+    /// projector (version 2) owns the projection. The catch-up pass of the
+    /// up-to-date engine applies it without a restart; the older engine's
+    /// own pass leaves the projection alone.
+    #[tokio::test]
+    async fn the_catch_up_pass_applies_an_event_an_older_engine_skipped() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created")]);
+        let newer = fixture.engine(2, None);
+        newer.sync_all().await.unwrap();
+        assert_eq!(fixture.applied(), 1);
+
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .push(event("a", 2, "Renamed"));
+        let older = fixture.engine(1, None);
+        older
+            .process_live(&event("a", 2, "Renamed"))
+            .await
+            .expect("the live path skips a newer projection");
+        assert_eq!(fixture.applied(), 1, "the older engine wrote nothing");
+
+        let report = older.catch_up_all().await.unwrap();
+        assert_eq!(report.caught_up_events, 0);
+        assert_eq!(report.failures.len(), 1);
+        assert!(
+            report.failures[0].error.contains("version 2"),
+            "{:?}",
+            report.failures
+        );
+        assert_eq!(fixture.applied(), 1);
+
+        let report = newer.catch_up_all().await.unwrap();
+        assert_eq!(report.caught_up_events, 1);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(report.rebuilt.is_empty());
+        assert_eq!(fixture.applied(), 2);
+        assert_eq!(
+            fixture
+                .store
+                .checkpoint(&checkpoint_key("a"))
+                .await
+                .unwrap(),
+            Some(Checkpoint {
+                version: 2,
+                last_sequence: 2
+            })
+        );
+
+        let report = newer.catch_up_all().await.unwrap();
+        assert_eq!(report.caught_up_events, 0, "nothing is applied twice");
+        assert_eq!(fixture.applied(), 2);
+    }
+
+    /// The pass only catches up: a version bump is not rebuilt there (that
+    /// is the next start's job), and a failing aggregate is retried by the
+    /// next pass.
+    #[tokio::test]
+    async fn the_catch_up_pass_never_rebuilds_and_retries_failures() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created"), event("b", 1, "Created")]);
+        fixture.engine(1, None).sync_all().await.unwrap();
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .extend([event("a", 2, "Renamed"), event("b", 2, "Renamed")]);
+
+        let report = fixture.engine(2, None).catch_up_all().await.unwrap();
+        assert!(report.rebuilt.is_empty());
+        assert_eq!(report.caught_up_events, 2);
+        assert_eq!(
+            fixture
+                .store
+                .projection_checkpoints("Counting")
+                .await
+                .unwrap()
+                .built,
+            Some(1),
+            "the marker stays at the version it was built at"
+        );
+
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .extend([event("a", 3, "Renamed"), event("b", 3, "Renamed")]);
+        let failing = fixture.engine(1, Some("a"));
+        let report = failing.catch_up_all().await.unwrap();
+        assert_eq!(report.caught_up_events, 1);
+        assert_eq!(report.failures.len(), 1);
+        let report = fixture.engine(1, None).catch_up_all().await.unwrap();
+        assert_eq!(report.caught_up_events, 1, "the next pass applies it");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+
+    struct Initializing {
+        inits: Arc<AtomicUsize>,
+        fail_inits: Arc<AtomicUsize>,
+        applied_before_init: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Projector for Initializing {
+        fn name(&self) -> &str {
+            "Initializing"
+        }
+        fn handles(&self) -> Vec<String> {
+            vec!["Created".into()]
+        }
+        async fn init(&self, _store: &dyn ReadModelStore) -> ProjectionResult<()> {
+            if self.fail_inits.load(Ordering::SeqCst) > 0 {
+                self.fail_inits.fetch_sub(1, Ordering::SeqCst);
+                return Err(ProjectionError::other("schema unavailable"));
+            }
+            self.inits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn apply(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+            if self.inits.load(Ordering::SeqCst) == 0 {
+                self.applied_before_init.fetch_add(1, Ordering::SeqCst);
+            }
+            store
+                .upsert(Upsert::new(
+                    "initialized",
+                    &event.aggregate_id,
+                    serde_json::json!({ "id": event.aggregate_id.clone() }),
+                ))
+                .await
+                .map_err(|e| ProjectionError::other(e.to_string()))
+        }
+    }
+
+    struct InitFixture {
+        events: Arc<Mutex<Vec<Event>>>,
+        store: Arc<InMemoryReadModelStore>,
+        inits: Arc<AtomicUsize>,
+        fail_inits: Arc<AtomicUsize>,
+        applied_before_init: Arc<AtomicUsize>,
+    }
+
+    impl InitFixture {
+        fn new() -> Self {
+            Self {
+                events: Arc::new(Mutex::new(vec![event("a", 1, "Created")])),
+                store: Arc::new(InMemoryReadModelStore::new()),
+                inits: Arc::default(),
+                fail_inits: Arc::default(),
+                applied_before_init: Arc::default(),
+            }
+        }
+
+        fn engine(&self) -> ProjectionEngine {
+            let mut engine = ProjectionEngine::new(Box::new(MockEventStore {
+                events: self.events.clone(),
+            }));
+            engine.register_projector(
+                Box::new(Initializing {
+                    inits: self.inits.clone(),
+                    fail_inits: self.fail_inits.clone(),
+                    applied_before_init: self.applied_before_init.clone(),
+                }),
+                self.store.clone(),
+                "initialized",
+            );
+            engine
+        }
+    }
+
+    /// `Projector::init` runs once per engine, before the projection's first
+    /// use, whichever entry point comes first.
+    #[tokio::test]
+    async fn init_runs_once_per_engine_before_the_first_use() {
+        let fixture = InitFixture::new();
+        let engine = fixture.engine();
+        assert_eq!(
+            fixture.inits.load(Ordering::SeqCst),
+            0,
+            "not at registration"
+        );
+        engine.process(&event("b", 1, "Created")).await.unwrap();
+        assert_eq!(fixture.inits.load(Ordering::SeqCst), 1);
+        engine.sync_all().await.unwrap();
+        engine.catch_up_all().await.unwrap();
+        engine.rebuild_all().await.unwrap();
+        engine.rebuild_projection("Initializing").await.unwrap();
+        engine
+            .process_live(&event("c", 1, "Created"))
+            .await
+            .unwrap();
+        assert_eq!(fixture.inits.load(Ordering::SeqCst), 1, "once per engine");
+
+        for first_use in ["sync", "catch_up", "rebuild_all", "rebuild_projection"] {
+            let before = fixture.inits.load(Ordering::SeqCst);
+            let engine = fixture.engine();
+            match first_use {
+                "sync" => drop(engine.sync_all().await.unwrap()),
+                "catch_up" => drop(engine.catch_up_all().await.unwrap()),
+                "rebuild_all" => engine.rebuild_all().await.unwrap(),
+                _ => engine.rebuild_projection("Initializing").await.unwrap(),
+            }
+            assert_eq!(
+                fixture.inits.load(Ordering::SeqCst),
+                before + 1,
+                "{first_use} initializes a new engine"
+            );
+        }
+        assert_eq!(fixture.applied_before_init.load(Ordering::SeqCst), 0);
+    }
+
+    /// A failing `init` fails the call before anything is applied, and the
+    /// next call tries it again.
+    #[tokio::test]
+    async fn a_failed_init_fails_the_call_and_is_retried() {
+        let fixture = InitFixture::new();
+        fixture.fail_inits.store(1, Ordering::SeqCst);
+        let engine = fixture.engine();
+        let error = engine.sync_all().await.unwrap_err();
+        assert!(
+            matches!(&error, ProjectionError::InitFailed { name, .. } if name == "Initializing"),
+            "{error}"
+        );
+        assert!(fixture.store.list("initialized").await.unwrap().is_empty());
+        assert!(fixture.store.checkpoints_of("Initializing").is_empty());
+
+        engine.sync_all().await.unwrap();
+        assert_eq!(fixture.inits.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.store.list("initialized").await.unwrap().len(), 1);
+        assert_eq!(fixture.applied_before_init.load(Ordering::SeqCst), 0);
     }
 }

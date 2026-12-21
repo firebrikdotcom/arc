@@ -38,6 +38,17 @@
   rolling a projector back. An unknown name, or a failing forced rebuild, fails
   startup. New API: `ProjectionEngine::sync_all_with(&ForcedRebuild)` and
   `ForcedRebuild::{parse, includes, unknown}`.
+- Periodic projection catch-up: while it serves, `arc serve` runs the new
+  `ProjectionEngine::catch_up_all()` every `ARC_PROJECTIONS_CATCH_UP_SECS`
+  seconds (default 60, `0` disables it), in both bus modes and for supplied
+  stacks. It applies stored events that live delivery missed (an older
+  instance's `VersionAhead` skip during a rolling deploy, a dead-lettered
+  Benthos delivery) without waiting for the aggregate's next event or a
+  restart. It only catches up, with the startup catch-up's transactional
+  checkpoint rules, never resets or rebuilds, and leaves a projection a newer
+  projector owns alone. Passes never overlap; an error or panic is logged and
+  the next pass runs; the loop stops with the server. An invalid value fails
+  startup.
 
 ### Changed
 
@@ -66,8 +77,20 @@
   already stored when a projection is owned by a newer projector version: it
   logs a warning (projection, aggregate, both versions), writes nothing for
   that projection, and the other projections still get the event; an
-  it is applied by the aggregate's next event or the next start of an up-to-date instance (restart one up-to-date instance to apply it at once). `process` and the Benthos
+  it is applied by the next periodic catch-up pass of an up-to-date instance, the aggregate's next event, or the next start of an up-to-date instance. `process` and the Benthos
   endpoint still return `VersionAhead` (HTTP 500, retried by Benthos).
+- **Breaking:** `arc serve` fails at startup, before any connection, when two
+  aggregate registrations (or one registration twice) register projectors
+  with the same name, naming the projection and both aggregates: a
+  projection's name is its checkpoint identity, so they would share one
+  marker and one set of checkpoints. Covers `register_projector(s)` and
+  `register_aggregate_with_stack`.
+- **Breaking:** `Projector::init` is now called, as documented: the engine
+  runs it once per engine, before a projection's first sync, catch-up, rebuild
+  or processed event (new `Projection::init`, delegated by `ProjectionUnit`).
+  It must be idempotent. A failure returns the new
+  `ProjectionError::InitFailed` (breaks exhaustive matches) and is retried by
+  the next call.
 - `process` and catch-up check an aggregate with no checkpoint yet against the
   projection's marker, so an older projector no longer starts a row under a
   rebuild by a newer version.

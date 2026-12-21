@@ -1564,6 +1564,49 @@ pub async fn a_new_aggregate_under_a_newer_marker_is_not_written<B: Backend>(b: 
     assert_eq!(c.cp(&rm, "n").await, Some((2, 1)));
 }
 
+// Follow-up (ADR 0006 open question 3): the periodic catch-up pass of an
+// up-to-date engine applies events an older instance skipped, for an
+// existing aggregate and for a new one, without rebuilding; the older
+// engine's pass leaves the projection alone.
+pub async fn the_catch_up_pass_applies_skipped_events_without_rebuilding<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let (events, rm, _) = c.synced(1).await;
+    let before = c.rebuilt_by_newer(&events, &rm, 2).await;
+    c.append(&events, "a", &[(4, 'r')]).await;
+    c.append(&events, "n", &[(1, 'c')]).await;
+    let older = c.probe(1);
+    let older_engine = c.engine(&events, vec![(older.clone(), rm.clone())]);
+    for (id, sequence) in [("a", 4), ("n", 1)] {
+        older_engine
+            .process_live(&c.load(&events, id, sequence).await)
+            .await
+            .unwrap();
+    }
+    assert_eq!(c.rows(&rm).await, before, "the older instance skipped both");
+
+    let report = older_engine.catch_up_all().await.unwrap();
+    assert_eq!(report.caught_up_events, 0);
+    assert_eq!(report.failures.len(), 1, "{report:?}");
+    assert!(report.failures[0].aggregate.is_none());
+    assert_eq!(older.apply_count(), 0);
+    assert_eq!(c.rows(&rm).await, before);
+
+    let newer = c.probe(2);
+    let newer_engine = c.engine(&events, vec![(newer.clone(), rm.clone())]);
+    let report = newer_engine.catch_up_all().await.unwrap();
+    assert!(report.rebuilt.is_empty(), "{report:?}");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(report.caught_up_events, 2);
+    assert_eq!(newer.apply_count(), 2, "only the skipped events");
+    assert_eq!(c.cp(&rm, "a").await, Some((2, 4)));
+    assert_eq!(c.cp(&rm, "n").await, Some((2, 1)));
+    assert_eq!(c.rows(&rm).await.len(), before.len() + 1);
+
+    let report = newer_engine.catch_up_all().await.unwrap();
+    assert_eq!(report.caught_up_events, 0, "nothing is applied twice");
+    assert_eq!(newer.apply_count(), 2);
+}
+
 // Round 3, N3: an empty aggregate type or id collides with the reserved
 // projection marker, so every store refuses it at append.
 pub async fn an_event_with_a_blank_stream_identity_is_refused<B: Backend>(b: B) {
@@ -1658,6 +1701,7 @@ macro_rules! all_checkpoint_tests {
             a_forced_rebuild_recovers_a_rolled_back_projector,
             a_new_aggregate_under_a_newer_marker_is_not_written,
             an_event_with_a_blank_stream_identity_is_refused,
+            the_catch_up_pass_applies_skipped_events_without_rebuilding,
         );
     };
 }

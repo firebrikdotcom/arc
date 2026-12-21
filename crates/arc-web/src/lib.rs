@@ -17,7 +17,7 @@ use std::{env, fs};
 use actix_web::web::{self, ServiceConfig};
 use arc_core::aggregate::Aggregate;
 use arc_core::command_bus::SnapshotPolicy;
-use arc_core::projection::{ForcedRebuild, Projector};
+use arc_core::projection::Projector;
 use tracing::{debug, error, info};
 
 pub mod helpers {
@@ -89,7 +89,11 @@ type AggregateBuildFuture = Pin<
             + 'static,
     >,
 >;
-type AggregateBuildFn = dyn FnOnce(Vec<ProjectorReg>, Option<SnapshotPolicy>, ForcedRebuild) -> AggregateBuildFuture
+type AggregateBuildFn = dyn FnOnce(
+        Vec<ProjectorReg>,
+        Option<SnapshotPolicy>,
+        commands::serve::ProjectionStartup,
+    ) -> AggregateBuildFuture
     + Send
     + 'static;
 
@@ -131,11 +135,11 @@ impl AggregateRegistration {
             snapshot_policy: None,
             supplied_stack: false,
             supplied_projections: Vec::new(),
-            build: Box::new(|projectors, snapshot_policy, forced| {
+            build: Box::new(|projectors, snapshot_policy, startup| {
                 Box::pin(commands::serve::build_aggregate_runtime::<A>(
                     projectors,
                     snapshot_policy,
-                    forced,
+                    startup,
                 ))
             }),
         }
@@ -246,7 +250,10 @@ impl ArcAppBuilder {
     /// with HTTP handlers. The caller must sync projections at startup
     /// (`stack.projection_engine.sync_all()`). The one exception is
     /// `ARC_PROJECTIONS_REBUILD`: [`Self::serve`] force-rebuilds the stack's
-    /// projections it names (or all of them for `all`) before serving.
+    /// projections it names (or all of them for `all`) before serving. While
+    /// serving, the stack's engine also gets the periodic catch-up pass
+    /// (`ARC_PROJECTIONS_CATCH_UP_SECS`, catch-up only, never a rebuild), and
+    /// its projection names must not repeat another registration's.
     /// Projectors and snapshot policy must be configured when building the stack.
     ///
     /// A supplied stack uses the in-process event bus only. When `EVENT_BUS`
@@ -276,19 +283,24 @@ impl ArcAppBuilder {
             snapshot_policy: None,
             supplied_stack: true,
             supplied_projections: stack.projection_engine.projection_names(),
-            build: Box::new(move |_, _, forced| {
+            build: Box::new(move |_, _, startup| {
                 Box::pin(async move {
                     commands::serve::ensure_supplied_stack_event_bus(A::aggregate_type())?;
                     commands::serve::force_supplied_rebuilds(
                         A::aggregate_type(),
                         &stack.projection_engine,
-                        &forced,
+                        &startup.forced,
                     )
                     .await?;
                     Ok(commands::serve::BuiltAggregateRuntime::new(
                         stack.command_bus,
                         stack.read_model_store,
+                        stack.projection_engine.clone(),
+                    )
+                    .with_projection_catch_up(
+                        A::aggregate_type(),
                         stack.projection_engine,
+                        startup.catch_up_every,
                     ))
                 })
             }),

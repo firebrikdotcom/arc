@@ -155,17 +155,30 @@ projector version bumps and catches up events Benthos dead-lettered.
   start rebuilds that projection once. A projection's `name()` is its
   checkpoint identity: renaming it rebuilds it under the new name, and the old
   name's rows stay in `projection_checkpoints` until you delete them.
+- **Periodic catch-up:** `arc serve` now runs `ProjectionEngine::catch_up_all()`
+  every `ARC_PROJECTIONS_CATCH_UP_SECS` (default 60; `0` disables it) in both
+  bus modes, including supplied stacks. It only catches up (no rebuilds); see
+  [Configuration](configuration.md#periodic-projection-catch-up).
+- **`Projector::init` is now called:** the engine runs it once per engine
+  before a projection's first sync, catch-up, rebuild or processed event (it
+  was documented but never called). Make an `init` you implemented idempotent
+  (`CREATE TABLE IF NOT EXISTS`); a failure returns the new
+  `ProjectionError::InitFailed`, which breaks exhaustive matches.
 - **Supplied stacks and FFI hosts** that call `rebuild_all()` at startup
   should call `sync_all()` instead and log its `SyncReport`. `rebuild_all()`
   still forces a full rebuild, now atomically.
 - **Startup failures:** `sync_all()` returns `Err` (and `arc serve` exits) on
   duplicate projection names in one registration, a missing checkpoint table,
-  or a failed read. A projector error for one projection or aggregate is
+  a failed read, or a failing `Projector::init`. `arc serve` also fails
+  before any connection when two aggregate registrations register projectors
+  with the same name (they would share checkpoints): rename one of them. A projector error for one projection or aggregate is
   reported in `SyncReport::failures`, logged, and startup continues with the
   last committed state.
 - **Rolling back a projector version:** an older binary never overwrites rows
   a newer `Projector::version()` wrote. In-process it skips those events with
-  a warning (the command still succeeds; the event is applied by the aggregate's next event or the next start of an up-to-date instance); its startup sync reports the
+  a warning (the command still succeeds; the event is applied by the next
+  periodic catch-up pass of an up-to-date instance, the aggregate's next
+  event, or the next start of an up-to-date instance); its startup sync reports the
   projection as `VersionAhead` and leaves it alone. To serve the older
   version's read model, start once with `ARC_PROJECTIONS_REBUILD=<name>` (or
   `all`), then remove the variable; see
