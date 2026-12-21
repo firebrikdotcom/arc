@@ -1,0 +1,55 @@
+[package]
+name = "arc-laravel"
+version = "0.11.2"
+edition = "2024"
+rust-version = "1.99"
+authors = ["Savio Resende <savio@savioresende.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/firebrikdotcom/arc"
+description = "Arc event store and event bus running on Laravel for Rust's SQLite or PostgreSQL connection"
+readme = "README.md"
+keywords = ["event-sourcing", "laravel", "sqlite", "postgres", "cqrs"]
+categories = ["database", "asynchronous"]
+publish = false
+
+# Kept out of Arc's workspace on purpose: Laravel for Rust needs edition 2024 and
+# Rust 1.99, and it brings the `sqlx` facade, which Arc's workspace security check
+# forbids. This crate has its own lockfile and CI job.
+[workspace]
+
+[features]
+default = ["sqlite"]
+# The database backends the store supports. The driver of the configured Laravel connection
+# picks one at run time; its feature must be on. At least one is required.
+sqlite = ["laravel-rust/database-sqlite", "laravel-core/database-sqlite", "dep:libsqlite3-sys"]
+postgres = ["laravel-rust/database-postgres", "laravel-core/database-postgres"]
+
+[dependencies]
+arc-core = { path = "../arc-core", version = "0.11.2" }
+laravel-rust = { version = "=0.2.0", default-features = false, features = ["database"] }
+# The same crate `laravel-rust` builds on, for `db::callbacks::current()` (the task's open
+# transaction) and `errors::panic::catch` (a grouped command's delivery panic), which the
+# `laravel` facade doesn't re-export. Pinned with `laravel-rust`.
+laravel-core = { package = "laravel-rust-core", version = "=0.2.0", default-features = false, features = ["database"] }
+# Not used directly: raises the floor of the SQLite build that `sqlx-sqlite` links to a
+# release patched for RUSTSEC-2026-0459, the same floor Arc's workspace keeps.
+libsqlite3-sys = { version = ">=0.39, <0.41", default-features = false, optional = true }
+async-trait = "0.1"
+serde_json = "1"
+# The lane and wait helper of after-response delivery and the group-commit writer; already in
+# the tree through Laravel.
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+arc-core = { path = "../arc-core", version = "0.11.2", features = ["test-utils"] }
+arc-es-sqlite = { path = "../arc-es-sqlite" }
+# Postgres schema parity and cross-store reads (`--features postgres`). It builds on the same
+# sqlx 0.9 driver crates as Laravel's sqlx facade, so the lockfile has one sqlx version.
+arc-es-postgres = { path = "../arc-es-postgres" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+# Applies Arc's Diesel migrations in the schema parity test.
+diesel = { version = "2.2.6", default-features = false, features = ["sqlite"] }

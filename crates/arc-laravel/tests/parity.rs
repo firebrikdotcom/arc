@@ -1,0 +1,454 @@
+//! One SQLite file shared with `arc_es_sqlite::SqliteEventStore`: same schema, same rows,
+//! same integrity chain, in both directions.
+#[macro_use]
+mod common;
+
+#[cfg(feature = "sqlite")]
+use arc_core::event_store::{EventStore, EventStoreError, VersionCheck};
+#[cfg(feature = "sqlite")]
+use arc_es_sqlite::SqliteEventStore;
+#[cfg(feature = "sqlite")]
+use arc_laravel::LaravelEventStore;
+use common::*;
+#[cfg(feature = "sqlite")]
+use diesel::connection::SimpleConnection;
+#[cfg(feature = "sqlite")]
+use diesel::{Connection, SqliteConnection};
+#[cfg(feature = "sqlite")]
+use laravel::db::sqlx::Row;
+#[cfg(feature = "sqlite")]
+use serde_json::json;
+
+#[cfg(feature = "sqlite")]
+/// Apply every `up.sql` under Arc's `migrations/`, in order, as `diesel migration run` does.
+fn diesel_migrate(path: &str) {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations");
+    let mut dirs: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("up.sql").exists())
+        .collect();
+    dirs.sort();
+    let mut connection = SqliteConnection::establish(path).unwrap();
+    for dir in dirs {
+        let sql = std::fs::read_to_string(dir.join("up.sql")).unwrap();
+        connection
+            .transaction(|conn| conn.batch_execute(&sql))
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+    }
+}
+
+#[cfg(feature = "sqlite")]
+/// Columns, indexes (with their columns) and foreign keys of Arc's tables.
+async fn schema() -> Vec<String> {
+    let connection = laravel::db::default_connection_for::<laravel::db::sqlx::Sqlite>().unwrap();
+    let mut lines = Vec::new();
+    for table in [
+        "events",
+        "snapshots",
+        "event_publications",
+        "event_publication_cursors",
+        "event_publication_acks",
+    ] {
+        for row in connection
+            .query("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?)")
+            .bind(table)
+            .select()
+            .await
+            .unwrap()
+        {
+            lines.push(format!(
+                "{table} column {} {} notnull={} default={:?} pk={}",
+                row.get::<String, _>(0),
+                row.get::<String, _>(1),
+                row.get::<i64, _>(2),
+                row.get::<Option<String>, _>(3),
+                row.get::<i64, _>(4),
+            ));
+        }
+        let mut indexes = connection
+            .query("SELECT name, \"unique\", origin, partial FROM pragma_index_list(?)")
+            .bind(table)
+            .select()
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>(0),
+                    row.get::<i64, _>(1),
+                    row.get::<String, _>(2),
+                    row.get::<i64, _>(3),
+                )
+            })
+            .collect::<Vec<_>>();
+        indexes.sort();
+        for (name, unique, origin, partial) in indexes {
+            let columns = connection
+                .query("SELECT name FROM pragma_index_info(?) ORDER BY seqno")
+                .bind(name.clone())
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get::<Option<String>, _>(0).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(format!(
+                "{table} index {name} unique={unique} origin={origin} partial={partial} ({columns})"
+            ));
+        }
+        for row in connection
+            .query("SELECT \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?)")
+            .bind(table)
+            .select()
+            .await
+            .unwrap()
+        {
+            lines.push(format!(
+                "{table} fk {} -> {}({})",
+                row.get::<String, _>(1),
+                row.get::<String, _>(0),
+                row.get::<String, _>(2),
+            ));
+        }
+    }
+    lines
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn schema_matches_arc_diesel_migrations() {
+    let diesel_db = TestDb::new();
+    diesel_migrate(&diesel_db.file());
+    let laravel_db = TestDb::new();
+    let laravel_app = laravel_db.migrated().await;
+
+    let expected = diesel_db.app().scope(async || schema().await).await;
+    let actual = laravel_app.scope(async || schema().await).await;
+    assert!(
+        expected
+            .iter()
+            .any(|line| line.contains("idx_events_aggregate"))
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|line| line.contains("fk event_id -> events(event_id)"))
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|line| line.contains("idx_events_type_id") && line.contains("(aggregate_type,id)"))
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|line| line.starts_with("event_publication_cursors column last_event_id"))
+    );
+    assert_eq!(actual, expected);
+
+    // The migration also runs on a file Arc's Diesel migrations created, and changes nothing.
+    let migrated = diesel_db.migrated().await;
+    assert_eq!(migrated.scope(async || schema().await).await, expected);
+}
+
+/// The migration commits its DDL, then the migrator records it in a transaction of its own.
+/// After a crash between the two (the tables exist, the `migrations` row doesn't), the next
+/// `migrate` runs it again, succeeds, and leaves the schema as it was.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn migrate_succeeds_again_after_a_crash_before_the_migration_row_was_recorded() {
+    let db = TestDb::new();
+    let app = db.migrated().await;
+    let before = app.scope(async || schema().await).await;
+    let recorded = async || -> i64 {
+        laravel::db::default_connection()
+            .unwrap()
+            .query(
+                "SELECT COUNT(*) FROM migrations \
+                 WHERE migration = '2026_12_05_000001_create_arc_event_store_tables'",
+            )
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap_or(0)
+    };
+    app.scope(async || {
+        assert_eq!(recorded().await, 1);
+        laravel::db::default_connection()
+            .unwrap()
+            .query(
+                "DELETE FROM migrations \
+                 WHERE migration = '2026_12_05_000001_create_arc_event_store_tables'",
+            )
+            .statement()
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let again = db.app();
+    migrate(&again).await;
+    again
+        .scope(async || {
+            assert_eq!(recorded().await, 1);
+            assert_eq!(schema().await, before);
+        })
+        .await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn laravel_writes_load_and_verify_through_the_diesel_store() {
+    let db = TestDb::new();
+    let app = db
+        .configure()
+        .with_env("ARC_EVENT_INTEGRITY_KEY", KEY)
+        .with_env("ARC_EVENT_INTEGRITY_KEY_ID", "test-key")
+        .create();
+    migrate(&app).await;
+    let store = app.resolve::<LaravelEventStore>().await;
+    assert!(store.has_integrity());
+
+    let mut first = stamped_event("Account", "x", 1, "AccountOpened", json!({ "name": "Ada" }));
+    first.timestamp = 1_700_000_000_789;
+    let second = stamped_event("Account", "x", 2, "Deposited", json!({ "amount": 3 }));
+    app.scope(async || {
+        store
+            .append_to_with_publication(
+                "Account",
+                "x",
+                VersionCheck::New,
+                vec![first.clone(), second.clone()],
+            )
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let diesel = SqliteEventStore::new_with_integrity_key(&db.file(), KEY, "test-key")
+        .await
+        .unwrap();
+    let loaded = diesel.load_stream("Account", "x").await.unwrap();
+    assert_eq!(
+        loaded,
+        vec![
+            first.clone().with_stored_timestamp_precision(),
+            second.clone().with_stored_timestamp_precision()
+        ]
+    );
+    assert_eq!(diesel.stream_all(0).await.unwrap().len(), 2);
+    // Laravel tracks publication with a cursor, not marker rows: the diesel store sees
+    // nothing queued, and Laravel sees both events pending.
+    assert!(
+        diesel
+            .pending_publications("Account", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    app.scope(async || {
+        assert_eq!(count("event_publications", "").await, 0);
+        assert_eq!(
+            store.pending_publications("Account", 10).await.unwrap(),
+            loaded
+        );
+    })
+    .await;
+
+    // The diesel store continues the same chain, and Laravel verifies it.
+    let third = stamped_event("Account", "x", 3, "Deposited", json!({ "amount": 4 }));
+    diesel
+        .append_to("Account", "x", VersionCheck::Expected(2), vec![third])
+        .await
+        .unwrap();
+    app.scope(async || {
+        let all = store.load_stream("Account", "x").await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(store.load_from("x", 3).await.unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn diesel_writes_load_and_verify_through_the_laravel_store() {
+    let db = TestDb::new();
+    let app = db.app_with_key();
+    migrate(&app).await;
+    let store = app.resolve::<LaravelEventStore>().await;
+
+    let diesel = SqliteEventStore::new_with_integrity_key(&db.file(), KEY, "test-key")
+        .await
+        .unwrap();
+    let events = vec![
+        stamped_event("Account", "y", 1, "AccountOpened", json!({})),
+        stamped_event("Account", "y", 2, "Deposited", json!({ "amount": 9 })),
+    ];
+    diesel
+        .append_to_with_publication("Account", "y", VersionCheck::New, events.clone())
+        .await
+        .unwrap();
+    // arc-es-sqlite publishes through the same cursor tables: its first durable append of
+    // the type seeds the cursor just below it (in a background flush; run it now).
+    diesel.flush_publication_cursor().await.unwrap();
+    let expected = diesel.load_stream("Account", "y").await.unwrap();
+
+    app.scope(async || {
+        assert_eq!(store.load_stream("Account", "y").await.unwrap(), expected);
+        assert_eq!(
+            store.load_event("Account", "y", 2).await.unwrap(),
+            Some(expected[1].clone())
+        );
+        assert_eq!(store.stream_all(0).await.unwrap(), expected);
+        // The diesel store's undelivered events are pending in the shared cursor.
+        let pending = store.pending_publications("Account", 10).await.unwrap();
+        assert_eq!(
+            pending.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        // Laravel continues the diesel chain; the cursor, already below its event, stays.
+        let third = stamped_event("Account", "y", 3, "Deposited", json!({ "amount": 1 }));
+        store
+            .append_to_with_publication("Account", "y", VersionCheck::Expected(2), vec![third])
+            .await
+            .unwrap();
+        let pending = store.pending_publications("Account", 10).await.unwrap();
+        assert_eq!(
+            pending.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        // A stale version written by the other store is a conflict here too.
+        let stale = stamped_event("Account", "y", 3, "Deposited", json!({}));
+        assert!(matches!(
+            store
+                .append_to("Account", "y", VersionCheck::Expected(2), vec![stale])
+                .await,
+            Err(EventStoreError::ConcurrencyConflict {
+                expected: 2,
+                actual: 3,
+                ..
+            })
+        ));
+    })
+    .await;
+    assert_eq!(diesel.load_stream("Account", "y").await.unwrap().len(), 3);
+
+    // Once the cursor exists, every later event of the type is pending, whoever wrote it.
+    let fourth = stamped_event("Account", "y", 4, "Deposited", json!({ "amount": 2 }));
+    diesel
+        .append_to("Account", "y", VersionCheck::Expected(3), vec![fourth])
+        .await
+        .unwrap();
+    app.scope(async || {
+        let pending = store.pending_publications("Account", 10).await.unwrap();
+        assert_eq!(
+            pending.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+    })
+    .await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn tampering_makes_every_load_fail_closed() {
+    let db = TestDb::new();
+    let app = db.app_with_key();
+    migrate(&app).await;
+    let store = app.resolve::<LaravelEventStore>().await;
+
+    app.scope(async || {
+        store
+            .append_to_with_publication(
+                "Account",
+                "t",
+                VersionCheck::New,
+                vec![
+                    stamped_event("Account", "t", 1, "AccountOpened", json!({ "ok": true })),
+                    stamped_event("Account", "t", 2, "Deposited", json!({ "amount": 1 })),
+                ],
+            )
+            .await
+            .unwrap();
+        laravel::db::default_connection()
+            .unwrap()
+            .query("UPDATE events SET payload = '{\"ok\": false}' WHERE aggregate_id = 't' AND sequence = 1")
+            .statement()
+            .await
+            .unwrap();
+
+        let integrity = |result: Result<_, EventStoreError>| {
+            matches!(result, Err(EventStoreError::Integrity { .. }))
+        };
+        assert!(integrity(store.load_stream("Account", "t").await.map(drop)));
+        assert!(integrity(store.load("t").await.map(drop)));
+        assert!(integrity(store.load_event("Account", "t", 1).await.map(drop)));
+        assert!(integrity(store.stream_all(0).await.map(drop)));
+        assert!(integrity(store.pending_publications("Account", 10).await.map(drop)));
+        // Sequence 2 is signed over sequence 1's stored signature, which is intact.
+        assert!(store.load_event("Account", "t", 2).await.is_ok());
+        // Appending onto the stream still works: signing reads only the previous signature.
+    })
+    .await;
+
+    // The diesel store rejects the same row.
+    let diesel = SqliteEventStore::new_with_integrity_key(&db.file(), KEY, "test-key")
+        .await
+        .unwrap();
+    assert!(matches!(
+        diesel.load_stream("Account", "t").await,
+        Err(EventStoreError::Integrity { .. })
+    ));
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn boot_rejects_a_short_integrity_key() {
+        let db = TestDb::new();
+        let error = db
+            .configure()
+            .with_env("ARC_EVENT_INTEGRITY_KEY", "too-short")
+            .create()
+            .boot()
+            .await
+            .expect_err("a short key must stop the boot");
+        assert!(
+            format!("{error:?}").contains("at least 32 bytes"),
+            "{error:?}"
+        );
+    }
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn boot_allows_a_fresh_database_and_rejects_a_partial_one() {
+        let db = TestDb::new();
+        db.app()
+            .boot()
+            .await
+            .expect("a fresh database boots so `migrate` can run");
+
+        let migrated = db.migrated().await;
+        migrated
+            .scope(async || {
+                laravel::db::default_connection()
+                    .unwrap()
+                    .query("DROP TABLE event_publications")
+                    .statement()
+                    .await
+                    .unwrap();
+            })
+            .await;
+        let error = db
+            .app()
+            .boot()
+            .await
+            .expect_err("a partial schema must stop the boot");
+        assert!(
+            format!("{error:?}").contains("event_publications"),
+            "{error:?}"
+        );
+    }
+}
