@@ -720,6 +720,40 @@ backend. "Apply count" means a counting test projector.
 23. `make test`, `make lint` and coverage pass with the Postgres service, and
     the docs listed above are updated.
 
+## Acceptance evidence
+
+Scenarios named below live in `crates/arc-core/tests/support/checkpoint_scenarios.rs`
+and run on InMemory (`crates/arc-core/tests/projection_checkpoints.rs`), SQLite
+(`crates/arc-es-sqlite/tests/projection_checkpoints.rs`) and live Postgres
+(`crates/arc-es-postgres/tests/projection_checkpoints.rs`, needs
+`ARC_POSTGRES_TEST_DATABASE_URL`). Startup tests are in
+`crates/arc-web/tests/startup_projection_sync.rs`; the HTTP endpoint test is
+`crates/arc-app/tests/projection_checkpoints_http.rs`.
+
+| # | Test |
+|---|------|
+| 1 | SQLite: `the_migration_and_both_arc_base_templates_create_the_table_and_the_down_migration_drops_it`, `the_schema_fixture_defines_the_checkpoint_primary_key_and_a_missing_table_is_named`; Postgres: `initialize_schema_creates_the_checkpoint_table_and_is_idempotent_and_race_free` |
+| 2, 3 | `restart_keeps_and_does_not_replay_checkpointed_read_models` |
+| 4 | `catch_up_applies_only_events_past_each_checkpoint` |
+| 5 | `version_bump_rebuilds_exactly_once`, `mixed_checkpoint_versions_rebuild_once` |
+| 6 | `rebuild_is_atomic_for_concurrent_readers`, `failed_rebuild_keeps_old_rows_and_checkpoints` |
+| 7 | `live_path_is_atomic_when_a_projector_fails` |
+| 8, 9 | `process_skips_duplicates_and_fills_gaps` |
+| 10 | `benthos_delivery_advances_checkpoints_and_rejects_bad_events`; HTTP: `deliveries_advance_checkpoints_and_redeliveries_are_204_without_reapplying` |
+| 11 | `unhandled_events_create_and_move_no_checkpoint`, and aggregate `d` in the restart scenario |
+| 12 | `two_engines_process_the_same_event_once` |
+| 13 | `two_engines_sync_a_pending_rebuild_once` |
+| 14 | `a_checkpoint_from_a_newer_projector_is_refused` (process, Benthos 500); the sync half is `sync_reports_a_newer_checkpoint_version_as_a_failure`, ignored: `sync_all` rebuilds over a newer projector's checkpoints instead of reporting a failure |
+| 15 | `live_path_keeps_the_older_version_and_the_next_sync_rebuilds` |
+| 16 | `failing_aggregate_mid_batch_leaves_it_unchanged_and_others_catch_up`, `duplicate_projection_names_fail_before_any_write`, `serve_keeps_running_when_one_aggregate_cannot_be_projected`, `serve_exits_with_the_missing_migration_named_when_the_checkpoint_table_is_absent` |
+| 17 | `a_new_in_memory_store_instance_rebuilds_everything` |
+| 18 | `non_checkpointed_projections_are_cleared_and_replayed` |
+| 19 | `serve_catches_up_from_checkpoints_and_never_rebuilds_existing_read_models`; the `EVENT_BUS=nats` half is not covered (needs a `nats-server` binary) |
+| 20 | `rebuild_all_and_rebuild_projection_always_rebuild`, `failed_rebuild_keeps_old_rows_and_checkpoints` |
+| 21 | `a_tampered_event_past_a_checkpoint_fails_sync` (SQLite and Postgres) |
+| 22 | `read_model_transaction_overlays_and_drops_cleanly`, `a_transaction_needs_a_store_with_checkpoint_support` |
+| 23 | `make check`, `make lint`, `cargo test --workspace --all-features` |
+
 ## Implementation notes
 
 Where the implementation had to be more precise than the text above:

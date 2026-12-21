@@ -33,3 +33,10 @@ default = []
 # Exposes test helpers (AuditMetadata::test_default, InMemoryEventStore) to
 # downstream crates' integration tests.
 test-utils = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[[test]]
+name = "projection_checkpoints"
+required-features = ["test-utils"]
