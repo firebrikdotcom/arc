@@ -965,7 +965,7 @@ and run on InMemory (`crates/arc-core/tests/projection_checkpoints.rs`), SQLite
 
 | # | Test |
 |---|------|
-| 1 | SQLite: `the_migration_and_both_arc_base_templates_create_the_table_and_the_down_migration_drops_it`, `the_schema_fixture_defines_the_checkpoint_primary_key_and_a_missing_table_is_named`; Postgres: `initialize_schema_creates_the_checkpoint_table_and_is_idempotent_and_race_free` |
+| 1 | `arc` (`crates/arc-app/tests/projection_checkpoint_migrations.rs`, workspace-only because it reads the repository migration and templates): `the_migration_and_both_arc_base_templates_create_the_table_and_the_down_migration_drops_it`; SQLite: `the_schema_fixture_defines_the_checkpoint_primary_key_and_a_missing_table_is_named`; Postgres: `initialize_schema_creates_the_checkpoint_table_and_is_idempotent_and_race_free` |
 | 2, 3 | `restart_keeps_and_does_not_replay_checkpointed_read_models`, `an_empty_projection_is_built_once` |
 | 4 | `catch_up_applies_only_events_past_each_checkpoint` |
 | 5 | `version_bump_rebuilds_exactly_once`, `mixed_checkpoint_versions_rebuild_once` |

@@ -1,7 +1,7 @@
 //! ADR 0006 acceptance scenarios on a live Postgres
 //! (`ARC_POSTGRES_TEST_DATABASE_URL`); they skip when it is not set.
 #[macro_use]
-#[path = "../../arc-core/tests/support/checkpoint_scenarios.rs"]
+#[path = "support/checkpoint_scenarios.rs"]
 mod checkpoint_scenarios;
 
 use arc_core::read_model_store::ReadModelStore;
