@@ -1,0 +1,735 @@
+# ADR 0006: Checkpoint-based projection catch-up
+
+- Status: **Proposed** (2026-12-20). The owner approved the goal and its five
+  points; this ADR is the specification for the engineer and QA.
+- Date: 2026-12-20
+- Deciders: Arc framework architecture, owner (goal approved 2026-12-20)
+- Related: [ADR 0001: Benthos Routing](0001-benthos-only-event-routing.md), [ADR 0003: Shared Stack UI Adapters](0003-shared-stack-ui-adapters.md), [ADR 0005: One Database Backend](0005-single-database-backend-per-app.md), [Event Handlers](../event-handlers.md), [Upgrading](../upgrading.md)
+
+## Context
+
+The owner's goal: `arc serve` must stop deleting and rebuilding every read
+model at every start. Each projection keeps a checkpoint per aggregate, startup
+reads only the events past it, and a full rebuild happens only when a
+projection has never been built or its projector version changed. A rebuild
+must never let a reader see empty tables.
+
+The relevant facts on `master` at 16c262c:
+
+- With the in-process bus, `build_aggregate_runtime` subscribes the engine and
+  then calls `ProjectionEngine::rebuild_all()` on every start
+  (`crates/arc-web/src/commands/serve.rs:98-122`). An error is logged and
+  startup continues (`serve.rs:108-114`). With `EVENT_BUS=nats` no startup
+  read happens at all (`serve.rs:117-121`).
+- `rebuild_all` loads every event with `stream_all(0)` and hands each
+  projection a clone of the whole list (`crates/arc-core/src/projection.rs:523-546`).
+  `Projection::rebuild` calls `clear()` and then `handle()` per matching event
+  (`projection.rs:306-314`). `ProjectionUnit::clear` is
+  `ReadModelStore::truncate` (`projection.rs:387-392`), which on SQLite is a
+  `DELETE FROM {table}` in its own write transaction
+  (`crates/arc-es-sqlite/src/read_model_store.rs:332-358`). Between that
+  commit and the end of the replay, readers see an empty or partial table; if
+  the replay fails, the table stays that way.
+- Every `ReadModelStore` write is its own transaction; the trait has no way to
+  group writes (`crates/arc-core/src/read_model_store.rs:197-235`).
+- The SQLite stores serialize writers through `FileGate`. A permit is taken and
+  released on one blocking thread and is never held across an `await`
+  (`crates/arc-es-sqlite/src/file_gate.rs:51-53`); writes run inside
+  `connection::write_transaction` (`BEGIN IMMEDIATE`,
+  `crates/arc-es-sqlite/src/connection.rs:57-91`). An open SQLite transaction
+  that spans async projector code would break that rule.
+- Events and read models live in one database: `build_stores` opens both stores
+  on the same URL (`crates/arc-stack/src/es_stack.rs:76-140`, ADR 0005).
+  Postgres creates its tables in `initialize_schema`
+  (`crates/arc-es-postgres/src/lib.rs:526-542`,
+  `crates/arc-es-postgres/src/read_model_store.rs:87-93`); SQLite DDL lives in
+  Diesel migrations (`migrations/`, and `crates/arc-cli/templates/migrations/arc_base/up.sql`
+  plus `crates/arc-cli/templates/android/rust/migrations/00000000000000_arc_base/up.sql`
+  for generated apps). The SQLite read-model store never creates tables
+  (`crates/arc-es-sqlite/src/read_model_store.rs:31-34`).
+- Order is guaranteed only within one aggregate: `events.sequence`, unique per
+  `(aggregate_type, aggregate_id, sequence)`. `load_stream_from` is inclusive,
+  `sequence >= from_sequence` (`crates/arc-es-sqlite/src/lib.rs:798-838`).
+  `stream_all` orders by `events.id` and verifies integrity per aggregate,
+  including partial streams, through `previous_signature_for_aggregate`
+  (`lib.rs:523-553`, `lib.rs:841-866`). Both backends index `events(event_type)`.
+- The in-process bus calls a handler only for its `handles()` types; the
+  `ProjectionEngineHandler` declares the union of its projections' types
+  (`projection.rs:609-633`, `crates/arc-core/src/event_bus.rs:400-415`). A
+  handler error stops dispatch of the remaining events of that batch, after the
+  events are already appended (`event_bus.rs:407-413`,
+  `crates/arc-core/src/command_bus.rs:376`).
+- Benthos delivers only selected event types: a handler manifest requires
+  `subscribe.event_types` and compiles to an `event_type` check
+  (`scripts/generate-benthos-config.mjs:93-104`, `:160`). Deliveries that
+  exhaust retries go to a DLQ (`:365-370`), and dedupe has a 5-minute window
+  (`config/benthos/events.yaml:67-71`, `:82-85`). The projection endpoint
+  therefore sees sequence gaps as the normal case, plus redeliveries and
+  reordering.
+- `process_external_delivery` loads the event by its stream identity, rejects
+  a mismatch, then calls `process` (`projection.rs:490-512`). The controller
+  maps the outcomes to 204, 400, 503 and 500
+  (`crates/arc-app/src/http/controllers/internal_projection_controller.rs:38-67`).
+- `UserProjector::apply_authoritative` folds the whole stream from the event
+  store before one version-gated upsert, and reads the current row
+  (`crates/arc-app/src/domain/user/projector.rs:59-100`). Replay uses the plain
+  `apply` (`projection.rs:310`).
+- Each aggregate registration builds its own stores and its own engine
+  (`serve.rs:79-93`); projector names are not checked for uniqueness anywhere.
+- Custom `Projection` (`crates/arc-es-postgres/src/lib.rs:1265`,
+  `crates/arc-core/DX_GUIDELINES.md:570`) and custom `ReadModelStore` test
+  doubles (`crates/arc-app/src/domain/user/projector.rs:237`) exist.
+- The supplied-stack path (`register_aggregate_with_stack`, arc-ffi) leaves the
+  startup rebuild to the caller (ADR 0003, `docs/ffi.md:102`,
+  `docs/command-bus.md:86`).
+
+## Decision
+
+### 1. Checkpoint meaning
+
+A checkpoint row `(projection, aggregate_type, aggregate_id) -> (version,
+last_sequence)` means: every event of that aggregate with
+`sequence <= last_sequence` whose type the projection handles has been applied
+to the projection's rows, and `version` is the projector version that built
+the aggregate's rows.
+
+- `events.id` is never stored or compared. It is used only to keep today's
+  replay order for a full rebuild.
+- Events of types a projection does not handle never create or move a
+  checkpoint by themselves. Reasons: the in-process bus never delivers them to
+  the engine (`ProjectionEngineHandler::handles`), Benthos manifests filter
+  them out, and writing them would create a row per projection for every
+  aggregate it never reads (a User projection would get a row for every Order).
+  Their only cost is one bounded read when the next handled event of the same
+  aggregate arrives (gap rule, section 5). During catch-up and gap filling they
+  are passed over, so `last_sequence` is always the sequence of the last
+  handled event applied.
+- A projection's name is its checkpoint identity. Renaming a projection
+  rebuilds it under the new name; rows of the old name stay until deleted by
+  hand (documented, not automated).
+
+### 2. Schema
+
+One table, the same on both backends:
+
+```sql
+CREATE TABLE projection_checkpoints (          -- Postgres: CREATE TABLE IF NOT EXISTS
+    projection     TEXT   NOT NULL,
+    version        BIGINT NOT NULL,
+    aggregate_type TEXT   NOT NULL,
+    aggregate_id   TEXT   NOT NULL,
+    last_sequence  BIGINT NOT NULL,
+    PRIMARY KEY (projection, aggregate_type, aggregate_id)
+);
+```
+
+`down.sql`: `DROP TABLE IF EXISTS projection_checkpoints;`
+
+Where it is created:
+
+| Target | File |
+|---|---|
+| Repository app (SQLite) | new `migrations/2026-12-20-000001_create_projection_checkpoints/{up,down}.sql` |
+| New web apps (SQLite) | `crates/arc-cli/templates/migrations/arc_base/up.sql` (and `DROP` first in `down.sql`) |
+| New Android apps | `crates/arc-cli/templates/android/rust/migrations/00000000000000_arc_base/{up,down}.sql` |
+| Postgres (all apps) | `PostgresReadModelStore::initialize_schema`, as a `PROJECTION_CHECKPOINTS_SCHEMA` const, run inside a transaction that first takes `pg_advisory_xact_lock` (the `crates/arc-es-postgres/src/session.rs:64-75` pattern) so concurrent starts do not race on `CREATE TABLE IF NOT EXISTS` |
+
+The read-model store is the only owner of the DDL. `PostgresEventStore` reads
+the table (section 4) but does not create it; `build_stores` already
+initializes both stores (`es_stack.rs:134-137`).
+
+Upgrade path:
+
+- Postgres apps: nothing to do; the next start creates the table.
+- Existing SQLite web and Android apps own their `migrations/`: they add a
+  migration with the DDL above and run `make migrate`. `docs/upgrading.md`
+  gives the folder name and the SQL.
+- On first start after the upgrade, no checkpoints exist, so every
+  checkpointed projection is rebuilt once (section 6), now atomically.
+- If the SQLite table is missing, startup fails with a message that names the
+  migration (section 9). It never falls back to the old rebuild silently.
+
+### 3. `ReadModelStore` changes (`crates/arc-core/src/read_model_store.rs`)
+
+New types:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CheckpointKey {
+    pub projection: String,
+    pub aggregate_type: String,
+    pub aggregate_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub version: i64,
+    pub last_sequence: i64,
+}
+
+/// Compare-and-set of one checkpoint row. `expected: None` means "no row".
+#[derive(Debug, Clone)]
+pub struct CheckpointWrite {
+    pub key: CheckpointKey,
+    pub expected: Option<Checkpoint>,
+    pub next: Checkpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetCondition {
+    /// Forced rebuild (`rebuild_all`, `rebuild_projection`).
+    Always,
+    /// Startup rebuild: proceed unless the projection has at least one
+    /// checkpoint row and every row has exactly this version.
+    UnlessUniformAt(i64),
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectionReset {
+    pub projection: String,
+    pub table: String,
+    pub condition: ResetCondition,
+}
+
+#[derive(Debug, Clone)]
+pub enum RowOp {
+    Upsert(Upsert),
+    Delete { table: String, key: String },
+    Truncate { table: String },
+}
+
+/// Everything one transaction commits, all or nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ReadModelBatch {
+    pub reset: Option<ProjectionReset>,
+    pub checkpoints: Vec<CheckpointWrite>,
+    pub ops: Vec<RowOp>,
+}
+```
+
+New `ReadModelError` variants: `Conflict { message: String }` (a checkpoint
+compare-and-set or reset condition failed; nothing was written) and
+`Unsupported { operation: String }`.
+
+New trait methods, all with defaults so custom stores keep compiling:
+
+```rust
+/// True when the store implements the four methods below.
+fn supports_checkpoints(&self) -> bool { false }
+
+async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>>;
+    // default: Err(Unsupported)
+
+/// (MIN(version), MAX(version)) over the projection's rows; None when it has no rows.
+async fn checkpoint_versions(&self, projection: &str) -> ReadModelResult<Option<(i64, i64)>>;
+    // default: Err(Unsupported)
+
+/// Apply a batch in one database transaction, in this order:
+/// 1. `reset`: evaluate `condition` (Conflict if it does not hold), then
+///    `DELETE FROM projection_checkpoints WHERE projection = ?` and
+///    `DELETE FROM {table}`;
+/// 2. `checkpoints`, sorted by key: `expected: None` ->
+///    `INSERT ... ON CONFLICT (projection, aggregate_type, aggregate_id) DO NOTHING`;
+///    `expected: Some(e)` -> `UPDATE ... SET version = next.version,
+///    last_sequence = next.last_sequence WHERE <key> AND version = e.version
+///    AND last_sequence = e.last_sequence`. Zero affected rows -> Conflict;
+/// 3. `ops` in order, with the same SQL and version gate as the single-row methods.
+/// Any error rolls everything back. An empty batch is a no-op.
+/// Rejects (WriteFailed) a write whose next.last_sequence is not greater than
+/// expected.last_sequence (or < 1 when expected is None), and invalid identifiers.
+async fn commit_batch(&self, batch: ReadModelBatch) -> ReadModelResult<()>;
+    // default: Err(Unsupported)
+```
+
+Backends:
+
+- **SQLite**: `commit_batch` is one `spawn_blocking` closure: `gate.write`,
+  then one `write_transaction` that runs all three steps; the permit is
+  released on the same thread, as the gate requires. A missing table maps to
+  `SchemaFailed("projection_checkpoints table is missing; apply the Arc
+  migration create_projection_checkpoints (docs/upgrading.md)")`.
+- **Postgres**: one `pool.begin()` transaction. When `reset` is present, the
+  first statement is
+  `SELECT pg_advisory_xact_lock(hashtextextended('arc.projection:' || $1, 0))`
+  so two resets of one projection run one after the other; the condition is
+  evaluated after the lock.
+- **InMemory**: checkpoints in a `HashMap<CheckpointKey, Checkpoint>` beside
+  the tables; `commit_batch` checks the reset condition and every
+  compare-and-set first, then applies everything under one lock. Nothing is
+  durable, so a new process starts with no checkpoints and rebuilds, which is
+  correct for an in-memory store.
+
+**The transaction is staged, not a held database transaction.** New type in
+`arc-core`:
+
+```rust
+pub struct ReadModelTransaction<'a> { /* base: &'a dyn ReadModelStore, staged state behind a Mutex */ }
+
+impl<'a> ReadModelTransaction<'a> {
+    /// Err(Unsupported) unless base.supports_checkpoints().
+    pub fn begin(base: &'a dyn ReadModelStore) -> ReadModelResult<Self>;
+    /// Same, with a reset that the commit runs first; the overlay starts with
+    /// the table empty and the projection's checkpoints absent.
+    pub fn begin_with_reset(base: &'a dyn ReadModelStore, reset: ProjectionReset) -> ReadModelResult<Self>;
+    /// Staged value if any, else None after a reset, else base.checkpoint.
+    pub async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>>;
+    pub fn advance_checkpoint(&self, write: CheckpointWrite);
+    /// base.commit_batch(staged batch). Dropping without commit writes nothing.
+    pub async fn commit(self) -> ReadModelResult<()>;
+}
+
+#[async_trait]
+impl ReadModelStore for ReadModelTransaction<'_> { /* see below */ }
+```
+
+Writes (`upsert`, `delete`, `truncate`) append a `RowOp` and update an
+in-memory overlay; nothing reaches the database until `commit`. Reads see the
+overlay on top of the base: `get`, `find_by` and `list` return staged rows,
+hide staged deletes and tombstones, and ignore base rows of a table truncated
+in this transaction. `upsert` applies the version gate against the overlay
+row, or the base row when none is staged (base reads hide tombstones, so the
+overlay may accept a write that the commit's database gate then discards; the
+database gate is the authority). `collection` returns `Unsupported`: it is a
+page reader for HTTP, not for projectors. `supports_checkpoints` is false and
+`commit_batch` is `Unsupported` (no nesting).
+
+Why staged: an open SQLite transaction across async projector code would hold
+the file's write slot across `await`s, which `FileGate` forbids
+(`file_gate.rs:51-53`) and which would block every append in the process for
+the whole replay. Staging gives one atomic commit per backend with a
+three-step contract, one overlay implementation in `arc-core` tested once, and
+the same behavior on SQLite, Postgres and in memory. Its cost is memory: a
+rebuild holds its op list until commit, the same order of size as today's
+`stream_all(0)` vector.
+
+### 4. `EventStore` change (`crates/arc-core/src/event_store.rs`)
+
+```rust
+#[derive(Debug, Clone, Copy)]
+pub enum ProjectionRead<'a> {
+    /// Every event of the given types (full rebuild).
+    All,
+    /// Events past the projection's checkpoint for their aggregate, plus every
+    /// event of aggregates with no checkpoint row for that projection.
+    AfterCheckpoints { projection: &'a str },
+}
+
+/// Ordered by events.id. Integrity is verified as in `stream_all`.
+/// Correctness never depends on the filter: the engine re-checks every event
+/// against the checkpoint.
+async fn stream_for_projection(
+    &self,
+    event_types: &[String],
+    read: ProjectionRead<'_>,
+) -> EventStoreResult<Vec<Event>> {
+    let _ = read;
+    let mut events = self.stream_all(0).await?;
+    events.retain(|event| event_types.contains(&event.event_type));
+    Ok(events)
+}
+```
+
+SQLite and Postgres override it. Empty `event_types` returns no events.
+`AfterCheckpoints` is:
+
+```sql
+SELECT e.* FROM events e
+LEFT JOIN projection_checkpoints c
+       ON c.projection = ? AND c.aggregate_type = e.aggregate_type
+      AND c.aggregate_id = e.aggregate_id
+WHERE e.event_type IN (...)
+  AND (c.last_sequence IS NULL OR e.sequence > c.last_sequence)
+ORDER BY e.id
+```
+
+`All` is the same without the join. Both verify signatures with the existing
+partial-stream verifier (`verify_stream_integrity_records` on SQLite, its
+Postgres equivalent). The event store reads a table the read-model store owns;
+this is acceptable because ADR 0005 puts both in one database and one backend
+crate, and it is the only way to read "only events past each aggregate's
+checkpoint" in one query.
+
+### 5. `Projector`, `Projection`, `ProjectionUnit` (`crates/arc-core/src/projection.rs`)
+
+`Projector` gains one method:
+
+```rust
+/// Bump when `apply` changes so that existing rows must be rebuilt.
+fn version(&self) -> i64 { 1 }
+```
+
+`Projection` gains (all defaulted, so custom projections keep compiling and
+keep today's behavior):
+
+```rust
+fn version(&self) -> i64 { 1 }
+
+/// Some(..) makes the projection checkpointed.
+fn checkpoint_target(&self) -> Option<CheckpointTarget<'_>> { None }
+
+/// Apply one event against `store` (a transaction). Default: Err(Other).
+async fn apply_in(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()>;
+async fn apply_authoritative_in(
+    &self, event: &Event, store: &dyn ReadModelStore, event_store: &dyn EventStore,
+) -> ProjectionResult<()>;
+
+pub struct CheckpointTarget<'a> {
+    pub store: &'a dyn ReadModelStore,
+    pub table: &'a str,
+}
+```
+
+`ProjectionUnit` delegates `version` to the projector, returns
+`Some(CheckpointTarget { store, table })` when `store.supports_checkpoints()`,
+and implements `apply_in` / `apply_authoritative_in` with
+`projector.apply` / `projector.apply_authoritative` against the given store.
+`handle`, `handle_authoritative`, `clear` and `rebuild` stay for
+non-checkpointed projections.
+
+A projection is **checkpointed** when `checkpoint_target()` is `Some`. A
+non-checkpointed projection (a custom `Projection`, or a store without
+checkpoint support) keeps exactly today's behavior on every path. Each table
+belongs to one projection: a reset deletes the whole `table`.
+
+### 6. `ProjectionEngine`
+
+New and changed public API:
+
+```rust
+pub async fn sync_all(&self) -> ProjectionResult<SyncReport>;   // new: the startup entry point
+pub async fn rebuild_all(&self) -> ProjectionResult<()>;        // kept: forced, now atomic
+pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()>; // kept: forced, now atomic
+pub async fn process(&self, event: &Event) -> ProjectionResult<()>;         // checkpoint-aware
+pub async fn process_external_delivery(&self, submitted: &Event)
+    -> Result<(), ExternalProjectionError>;                     // signature unchanged
+
+#[derive(Debug, Default)]
+pub struct SyncReport {
+    pub rebuilt: Vec<String>,          // projections fully rebuilt
+    pub caught_up_events: usize,       // events applied by catch-up
+    pub failures: Vec<SyncFailure>,
+}
+
+#[derive(Debug)]
+pub struct SyncFailure {
+    pub projection: String,
+    pub aggregate: Option<(String, String)>, // (aggregate_type, aggregate_id); None = whole projection
+    pub error: String,
+}
+```
+
+New `ProjectionError::VersionAhead { name: String, stored: i64, current: i64 }`.
+
+Let `P` be a checkpointed projection with version `V`, handled types `H`,
+table `T`, and `es` the engine's event store.
+
+**`sync_all`**:
+
+0. If two registered projections share a name, return `Err` before any read
+   or write.
+1. For each non-checkpointed projection: today's `rebuild` (clear, replay).
+   A failure goes into `failures`.
+2. For each checkpointed `P`: `versions = store.checkpoint_versions(P)`. An
+   `Err` here (including the missing-table error) makes `sync_all` return
+   `Err`.
+3. If `versions != Some((V, V))`, rebuild: `events =
+   es.stream_for_projection(H, All)` (`Err` makes `sync_all` return `Err`);
+   `tx = begin_with_reset(store, { P, T, UnlessUniformAt(V) })`; apply each
+   event in order with `apply_in`; record the highest sequence per aggregate;
+   one `advance_checkpoint { expected: None, next: { V, max } }` per
+   aggregate; `commit`. `Conflict` means another engine rebuilt it first: log
+   at info and continue to step 4. Any other error: add a projection-level
+   failure and skip step 4 for `P`. On success push `P` to `rebuilt`.
+4. Catch-up: `events = es.stream_for_projection(H, AfterCheckpoints { P })`
+   (`Err` makes `sync_all` return `Err`). Group by aggregate, keeping the
+   order of first appearance, each group sorted by `sequence`. Per aggregate,
+   up to 3 attempts: `tx = begin`, `cp = tx.checkpoint(key)`; if
+   `cp.version > V`, record a `VersionAhead` failure and move on; apply with
+   `apply_in` the events whose `sequence > cp.last_sequence` (all when no
+   row); `advance_checkpoint { expected: cp, next: { cp.version or V, last
+   applied sequence } }`; `commit`. `Conflict`: retry from `begin`. After 3
+   conflicts or any other error: record an aggregate-level failure and go on.
+   Each aggregate commits on its own, so one bad event does not hold back the
+   rest.
+
+**`rebuild_all` / `rebuild_projection`**: step 3 with
+`ResetCondition::Always` for checkpointed projections (they write
+checkpoints), today's `rebuild` for the others. Errors are returned as today.
+
+**`process(event)`**, per projection whose `handles()` contains the event type:
+
+- Non-checkpointed: `handle_authoritative`, as today.
+- Checkpointed, up to 3 attempts:
+  1. `tx = begin`, `cp = tx.checkpoint(key)`, `last = cp.last_sequence or 0`.
+  2. `cp.version > V`: return `VersionAhead`, write nothing.
+  3. **Duplicate** (`event.sequence <= last`): return `Ok` without applying or
+     writing.
+  4. **Gap** (`event.sequence > last + 1`): `es.load_stream_from(type, id,
+     last + 1)`; apply with `apply_in`, in sequence order, the loaded events
+     with `sequence < event.sequence` whose type is in `H`.
+  5. Apply the event with `apply_authoritative_in(event, tx, es)`.
+  6. `advance_checkpoint { expected: cp, next: { version: cp.version or V,
+     last_sequence: event.sequence } }`, then `commit`. `Conflict`: retry
+     from step 1 (the retry usually ends as a duplicate). Other errors and a
+     third conflict: return `HandleFailed`, as today.
+
+The live path never changes an existing row's `version`: only a reset does.
+A projection whose rebuild failed, or (under NATS) was never rebuilt for a new
+version, keeps getting events applied, keeps its old version, and is rebuilt
+at the next `sync_all`. New rows are written at `V`; a mix of versions also
+triggers a rebuild.
+
+**Benthos path**: `process_external_delivery` keeps its verification and calls
+`process(&stored)`, so the duplicate, gap and version rules above are the same
+on both paths. The gap rule is required there: manifests filter by event type
+and dead-letter failures, so gaps are routine. A duplicate returns `Ok` (HTTP
+204), so Benthos acks it; a conflict that survives 3 attempts or a
+`VersionAhead` maps to `ExternalProjectionError::Projection` (HTTP 500), so
+Benthos retries it. The controller needs no change.
+
+Replay (rebuild, catch-up, gap events) uses `apply`, as `rebuild` does today;
+only the delivered live event uses `apply_authoritative`. Calling the
+authoritative fold for each replayed event would make a rebuild quadratic per
+aggregate.
+
+### 7. Concurrency
+
+- **Two instances or two engines processing one aggregate**: each stages its
+  writes and commits with a compare-and-set on `(version, last_sequence)`.
+  Postgres `UPDATE` blocks on the row and re-checks the `WHERE` after the
+  other commit; `INSERT ... DO NOTHING` waits and inserts nothing; SQLite
+  serializes writers with `BEGIN IMMEDIATE`. Exactly one commit wins; the
+  loser gets `Conflict`, retries, and normally finds a duplicate. Read-model
+  rows and checkpoint commit together, so a non-idempotent projector is
+  applied exactly once per event.
+- **Two instances starting at once**: both may decide to rebuild. Postgres
+  serializes resets with the advisory lock, SQLite with `BEGIN IMMEDIATE`; the
+  second one's `UnlessUniformAt(V)` then fails with `Conflict`, it discards
+  its staged replay and only catches up.
+- **A live commit racing a rebuild**: the rebuild deletes and re-creates the
+  checkpoint rows. If the rebuild commits first, the live compare-and-set
+  either fails (retry, usually a duplicate) or, when the rebuild stopped
+  before the live event, succeeds on top of the rebuilt rows, which is
+  correct. Events appended by other instances after the rebuild's read are
+  picked up by the catch-up pass that follows it, or by the gap rule.
+- **Rolling deploy with two projector versions**: the older instance gets
+  `VersionAhead` on aggregates the newer one rebuilt, and writes nothing
+  there. In-process, that event is caught up at the next start or by the gap
+  rule; under Benthos it is retried until an up-to-date instance takes it.
+- **Several aggregate registrations**: each engine syncs only its own
+  projections; a projection name registered in two engines shares one set of
+  checkpoints. That is correct only when both are the same projection (same
+  table, version and logic); see open question 2.
+- **Startup order** stays as today: the in-process bus is subscribed, then
+  `sync_all` runs, before the HTTP server starts.
+
+### 8. `serve.rs` and adapters
+
+`build_aggregate_runtime` (in-process mode) calls `sync_all()` in place of
+`rebuild_all()`:
+
+- `Ok(report)`: one info line with `rebuilt` and `caught_up_events`, and one
+  error line per `SyncFailure` (projection, aggregate, error). Startup goes on.
+- `Err(error)`: return `io::Error` and startup fails.
+
+NATS mode stays as it is: no startup read (open question 1). The supplied-stack
+path stays caller-owned; the docs tell callers to use `sync_all()`.
+
+### 9. Startup failure behavior
+
+Today any rebuild error is logged and startup continues, possibly with an
+empty table. The new rule:
+
+- **Fatal** (`sync_all` returns `Err`, `serve` exits non-zero): duplicate
+  projection names, a missing `projection_checkpoints` table, or a failed
+  `checkpoint_versions` / `stream_for_projection` read. Then the database or
+  schema is unusable: with no table, every live event would fail too, and the
+  app would serve a read model that never updates.
+- **Not fatal** (logged in `SyncReport.failures`): a projector error or
+  repeated conflict for one projection or aggregate. Nothing partial is ever
+  committed, so the read model is still a consistent earlier state, never
+  empty. Refusing to start because of one bad event would turn one projector
+  bug into a full outage; the failed aggregate is retried by the gap rule on
+  its next event and by the next start.
+
+## Rejected alternatives
+
+- **`events.id` as a global position**: ids are not commit order under
+  concurrent Postgres writers, and the owner ruled it out.
+- **A held database transaction per projection**: breaks the SQLite
+  `FileGate` rule and blocks appends for a whole replay.
+- **Checkpointing unhandled event types**: one row per projection for every
+  aggregate it never reads; neither live path delivers those events anyway.
+- **Rebuild into a shadow table and swap**: needs DDL per projection and
+  backend; one transaction already hides the rebuild from readers. Kept as a
+  follow-up if large rebuilds hold the SQLite lock too long.
+
+## Backward compatibility
+
+Every new trait method has a default, so custom `EventStore`,
+`ReadModelStore` and `Projection` implementations compile unchanged and keep
+today's behavior (full replay at sync, no checkpoints). Breaking for callers:
+new `ReadModelError` and `ProjectionError` variants (exhaustive matches), and
+`rebuild_all` now also writes checkpoints. Existing SQLite apps must add one
+migration. Per ADR 0002 this goes into the next minor release.
+
+## Consequences
+
+### Positive
+
+- A restart with no new events reads no events into the engine and writes
+  nothing to the read model.
+- No reader ever sees an empty or half-built read model; a failed rebuild
+  leaves the previous state.
+- Events lost by a failing in-process handler or a dead-lettered Benthos
+  delivery are repaired by the next event of the aggregate or the next start.
+- Benthos redeliveries are skipped by sequence, not only by the 5-minute
+  dedupe window.
+
+### Costs and risks
+
+- A large rebuild holds its staged ops in memory and holds the SQLite write
+  lock for the whole flush. Other processes wait up to their 5-second busy
+  timeout and then fail. Same memory as today; the lock is new. Mitigation if
+  it shows up: the shadow-table follow-up.
+- An aggregate that mixes handled and unhandled event types costs one
+  `load_stream_from` read per live handled event after an unhandled one.
+- One more table, and one more upgrade step for existing SQLite apps.
+- The event store reads a table the read-model store owns (section 4).
+
+## Implementation checklist (engineer, in order)
+
+1. `arc-core/src/read_model_store.rs`: types, error variants, trait defaults,
+   `ReadModelTransaction` with overlay, InMemory checkpoints and
+   `commit_batch`; unit tests.
+2. `arc-core/src/event_store.rs`: `ProjectionRead`, default
+   `stream_for_projection`.
+3. `arc-core/src/projection.rs`: `Projector::version`, `Projection` additions,
+   `ProjectionUnit`, `SyncReport`/`SyncFailure`, `VersionAhead`, `sync_all`,
+   atomic `rebuild_*`, checkpoint-aware `process`.
+4. `arc-es-sqlite`: migration (repo), `commit_batch`, `checkpoint`,
+   `checkpoint_versions`, `stream_for_projection` with integrity.
+5. `arc-es-postgres`: `PROJECTION_CHECKPOINTS_SCHEMA` in
+   `PostgresReadModelStore::initialize_schema` under an advisory lock, the
+   same four methods, `stream_for_projection`.
+6. `arc-cli` templates: both `arc_base` migrations (web, Android).
+7. `arc-web/src/commands/serve.rs`: `sync_all`, report logging, fatal `Err`.
+8. Existing tests that call `rebuild_all` at startup (`arc-stack/tests/assembly.rs`,
+   `arc-web/tests/shared_stack.rs`, `arc-ffi/tests/sqlite.rs`): switch to
+   `sync_all` where they model startup.
+9. Docs listed below; CHANGELOG.
+
+## Docs that must change
+
+- `docs/upgrading.md`: the SQLite migration (folder name and SQL), automatic
+  Postgres table, one-time rebuild, `Projector::version`, `sync_all`.
+- `CHANGELOG.md` (Unreleased): Added (checkpoints, `sync_all`,
+  `Projector::version`, `stream_for_projection`, `commit_batch`); Changed and
+  **Breaking** (new error variants, startup behavior, `rebuild_all` writes
+  checkpoints); Operations (migration step).
+- `crates/arc-core/ARCHITECTURE.md`, `crates/arc-core/README.md`,
+  `crates/arc-core/DX_GUIDELINES.md`: projection lifecycle, checkpoints,
+  versioning, transactions, the custom-`Projection` fallback.
+- `docs/command-bus.md`, `docs/ffi.md`: call `sync_all()` at startup instead
+  of `rebuild_all()`.
+- `docs/event-handlers.md`: duplicate, gap and version rules of the projection
+  endpoint, and the HTTP status for each.
+- `docs/postgres-setup.md`: `projection_checkpoints` among the tables created
+  at startup.
+- `docs/troubleshooting.md`: the missing-table startup error and
+  `VersionAhead`.
+- `docs/_sidebar.md`: link to this ADR.
+- Every other hit of `git grep -n -i rebuil -- docs crates/*/README.md
+  crates/arc-core/*.md AGENTS.md` (`workflows.md`, `project-structure.md`,
+  `packages.md`, `firebrik-environment.md`, ADR 0003's rollout note): review,
+  and correct where it says projections are rebuilt at every start.
+- `progress.md`: status line.
+
+## Acceptance criteria (QA)
+
+Each criterion runs on InMemory, SQLite and live Postgres unless it names a
+backend. "Apply count" means a counting test projector.
+
+1. Schema: the SQLite migration creates `projection_checkpoints` with the
+   primary key above and its `down.sql` drops it; both `arc_base` templates
+   contain the DDL; `PostgresReadModelStore::initialize_schema` creates it,
+   runs twice without error, and runs from two tasks at once without error.
+2. First sync with events and no checkpoints rebuilds every checkpointed
+   projection: one row per (projection, aggregate with at least one handled
+   event), `last_sequence` = that aggregate's highest handled sequence,
+   `version` = projector version; `SyncReport.rebuilt` names it.
+3. A second sync with no new events: apply count 0, no read-model write, and
+   on SQLite and Postgres `stream_for_projection(.., AfterCheckpoints)` returns
+   no events.
+4. Events appended straight to the event store (bypassing the bus) are
+   applied by the next sync exactly once each; events already checkpointed are
+   not applied again; checkpoints advance.
+5. Changing `Projector::version` causes exactly one rebuild, and the sync
+   after it does not rebuild. Mixed versions in the table also cause one.
+6. A rebuild is atomic: a reader on another connection sees the old rows,
+   never an empty or partial table, while a projector is blocked mid-replay; a
+   projector error mid-rebuild leaves the old rows and old checkpoints
+   unchanged.
+7. The live path is atomic: a projector that stages an upsert and then fails
+   leaves both the row and the checkpoint unchanged.
+8. In-process, each processed event advances the checkpoint to its sequence;
+   processing it again returns `Ok` and leaves the apply count unchanged.
+9. Gap, in-process: with the checkpoint at 2, processing sequence 5 first
+   applies the handled events 3 and 4 from the event store, skips an
+   unhandled one among them, then applies 5; the checkpoint becomes 5.
+10. Benthos path (`/internal/projections/users/handle`): a delivery advances
+    the checkpoint; a redelivery returns 204 and is not applied; a gap is
+    filled as in 9; a mismatched or missing event returns 400 and changes no
+    checkpoint.
+11. Event types a projection does not handle create no checkpoint rows and
+    move no checkpoint, on both paths and in sync.
+12. Two engines on separate store instances over one SQLite file, and over
+    one Postgres database, process the same event at once: both return `Ok`,
+    the checkpoint equals the sequence, and a projector that increments a
+    counter row shows the event counted once.
+13. Two engines run `sync_all` at once on a database that needs a rebuild:
+    both return `Ok`, the final rows and checkpoints equal one rebuild, and at
+    most one report lists the projection as rebuilt.
+14. A checkpoint row with a higher version than the projector makes `process`
+    return `VersionAhead` (Benthos: HTTP 500) and write nothing; in sync it
+    is reported as a failure.
+15. The live path keeps an existing row's older version, and the next sync
+    rebuilds that projection.
+16. Startup failures: a projector that fails on one aggregate during catch-up
+    gives `Ok(report)` naming that aggregate, the other aggregates are caught
+    up, and `arc serve` keeps running; a SQLite database without the table
+    makes `arc serve` exit non-zero with a message naming the migration;
+    duplicate projection names in one engine give `Err` before any write.
+17. InMemory: checkpoints work within one process; a new store instance
+    triggers a full rebuild.
+18. A non-checkpointed custom `Projection` (like the `ApplyCounter` in
+    `arc-es-postgres`) is cleared and replayed by `sync_all` and handled by
+    `process` exactly as before; no checkpoint rows are written for it.
+19. `arc serve` with the in-process bus calls `sync_all` (log line with the
+    report) and never `rebuild_all`; with `EVENT_BUS=nats` it reads no events
+    at startup.
+20. `rebuild_all` and `rebuild_projection` always rebuild, atomically, and
+    write checkpoints at the current version.
+21. With `EVENT_INTEGRITY_KEY` set, catch-up of a partial stream verifies
+    signatures; a tampered event past a checkpoint makes `sync_all` return
+    `Err` (SQLite and Postgres).
+22. `ReadModelTransaction`: `get`, `find_by` and `list` reflect staged
+    upserts, deletes, tombstones and truncates; `collection` returns
+    `Unsupported`; dropping it writes nothing; `begin` on a store without
+    checkpoint support returns `Unsupported`.
+23. `make test`, `make lint` and coverage pass with the Postgres service, and
+    the docs listed above are updated.
+
+## Open questions (owner)
+
+1. **Should NATS mode also run `sync_all` at startup?** Today it reads nothing
+   at start and this ADR keeps that. Without it, a projector version bump
+   under NATS never rebuilds, and events that were dead-lettered stay
+   unprojected until a later event of the same aggregate. With the
+   compare-and-set rules, running it beside Benthos is safe.
+   *Recommendation:* yes, as a separate follow-up change, so this one stays
+   within the approved scope.
+2. **Projection names across aggregate registrations.** Two registrations
+   with projectors of the same name share checkpoints. *Recommendation:*
+   reject it at `serve` startup unless the name, view and version all match,
+   in a follow-up; this change checks only within one engine.
