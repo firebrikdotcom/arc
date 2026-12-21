@@ -43,7 +43,6 @@ impl Backend for Memory {
     }
 }
 
-ignored_checkpoint_tests!(Memory);
 all_checkpoint_tests!(Memory);
 
 /// Criterion 17: checkpoints live in the store instance; a new instance has none

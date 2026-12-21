@@ -718,10 +718,15 @@ impl ProjectionEngine {
     /// - A non-checkpointed projection is cleared and replayed, as before; a
     ///   failure is recorded in [`SyncReport::failures`].
     /// - A checkpointed projection with no checkpoints, or with any
-    ///   checkpoint at another version than its projector, is rebuilt in one
-    ///   transaction; readers keep seeing the previous rows until it commits.
-    ///   Then each aggregate catches up from its checkpoint and commits on its
-    ///   own, so one failing aggregate does not hold back the others.
+    ///   checkpoint at an older version than its projector (and none newer),
+    ///   is rebuilt in one transaction; readers keep seeing the previous rows
+    ///   until it commits. Then each aggregate catches up from its checkpoint
+    ///   and commits on its own, so one failing aggregate does not hold back
+    ///   the others.
+    /// - A checkpointed projection with any checkpoint at a newer version than
+    ///   its projector (an older binary during a rolling deploy) is left
+    ///   untouched: no reset, no catch-up, and a projection-level
+    ///   [`ProjectionError::VersionAhead`] failure in the report.
     /// - Reading checkpoints or events failing (including a missing
     ///   `projection_checkpoints` table) returns `Err`. Projector errors and
     ///   repeated conflicts are recorded as failures; nothing partial is ever
@@ -785,16 +790,32 @@ impl ProjectionEngine {
             .checkpoint_versions(name)
             .await
             .map_err(|e| ProjectionError::read_model_error(name, e.to_string()))?;
+        if Self::report_version_ahead(name, version, versions, report) {
+            return Ok(());
+        }
         if versions != Some((version, version)) {
             match self
                 .rebuild_checkpointed(projection, target, ResetCondition::UnlessUniformAt(version))
                 .await
             {
                 Ok(RebuildOutcome::Rebuilt) => report.rebuilt.push(name.to_string()),
-                Ok(RebuildOutcome::AlreadyBuilt) => tracing::info!(
-                    projection = name,
-                    "another engine rebuilt the projection first; catching up"
-                ),
+                Ok(RebuildOutcome::AlreadyBuilt) => {
+                    // The reset condition stopped holding between the read
+                    // above and the commit: another engine rebuilt it at this
+                    // version, or a newer projector wrote checkpoints.
+                    let versions = target
+                        .store
+                        .checkpoint_versions(name)
+                        .await
+                        .map_err(|e| ProjectionError::read_model_error(name, e.to_string()))?;
+                    if Self::report_version_ahead(name, version, versions, report) {
+                        return Ok(());
+                    }
+                    tracing::info!(
+                        projection = name,
+                        "another engine rebuilt the projection first; catching up"
+                    );
+                }
                 Err(RebuildError::Read(error)) => return Err(error),
                 Err(RebuildError::Apply(error)) => {
                     report.failures.push(SyncFailure {
@@ -832,6 +853,38 @@ impl ProjectionEngine {
             }
         }
         Ok(())
+    }
+
+    /// When any checkpoint row of `name` is newer than `version`, log it and
+    /// record a projection-level [`ProjectionError::VersionAhead`] failure;
+    /// the caller then leaves the projection untouched (no reset, no
+    /// catch-up). An up-to-date instance owns it.
+    fn report_version_ahead(
+        name: &str,
+        version: i64,
+        versions: Option<(i64, i64)>,
+        report: &mut SyncReport,
+    ) -> bool {
+        let Some((_, stored)) = versions.filter(|(_, max)| *max > version) else {
+            return false;
+        };
+        let error = ProjectionError::VersionAhead {
+            name: name.to_string(),
+            stored,
+            current: version,
+        };
+        tracing::warn!(
+            projection = name,
+            stored,
+            current = version,
+            "checkpoints were written by a newer projector; leaving the projection unchanged"
+        );
+        report.failures.push(SyncFailure {
+            projection: name.to_string(),
+            aggregate: None,
+            error: error.to_string(),
+        });
+        true
     }
 
     /// Apply one aggregate's events past its checkpoint and advance the

@@ -400,7 +400,7 @@ impl ReadModelStore for PostgresReadModelStore {
                 .holds(version_range(&mut *tx, &reset.projection).await?)
             {
                 return Err(ReadModelError::conflict(format!(
-                    "projection '{}' is already built at its current version",
+                    "projection '{}' is already built at its current version or a newer one",
                     reset.projection
                 )));
             }

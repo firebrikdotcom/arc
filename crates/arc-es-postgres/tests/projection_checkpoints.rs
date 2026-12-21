@@ -18,12 +18,27 @@ struct Pg {
     pool: PostgresEventStore,
 }
 
-static SCHEMA: OnceCell<()> = OnceCell::const_new();
+/// The schema these scenarios own. Other tests in the same database (the
+/// crate's unit tests among them) leave unsigned events in `public.events`,
+/// and the full-scan scenarios read every event with an integrity key, so
+/// the suite runs in a schema of its own, recreated at each run.
+const SCHEMA_NAME: &str = "arc_projection_checkpoints_test";
+
+static URL: OnceCell<String> = OnceCell::const_new();
 
 async fn url() -> Option<String> {
-    let url = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL").ok()?;
-    SCHEMA
+    let base = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL").ok()?;
+    let url = URL
         .get_or_init(|| async {
+            let admin = PostgresEventStore::new(&base).await.unwrap();
+            raw_sql(AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE; CREATE SCHEMA {SCHEMA_NAME}"
+            )))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+            let separator = if base.contains('?') { '&' } else { '?' };
+            let url = format!("{base}{separator}options=-csearch_path%3D{SCHEMA_NAME}");
             let events = PostgresEventStore::new(&url).await.unwrap();
             events.initialize_schema().await.unwrap();
             PostgresReadModelStore::new(&url)
@@ -32,9 +47,10 @@ async fn url() -> Option<String> {
                 .initialize_schema()
                 .await
                 .unwrap();
+            url
         })
         .await;
-    Some(url)
+    Some(url.clone())
 }
 
 impl Backend for Pg {
@@ -69,7 +85,6 @@ impl Backend for Pg {
     }
 }
 
-ignored_checkpoint_tests!(Pg);
 all_checkpoint_tests!(Pg);
 
 /// Criterion 1: `initialize_schema` creates the table, is idempotent and is safe

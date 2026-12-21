@@ -13,9 +13,11 @@
 - Projection checkpoints (ADR 0006). A new `projection_checkpoints` table
   keeps, per projection and aggregate, the projector version and the last
   applied sequence. `ProjectionEngine::sync_all()` is the new startup entry
-  point: it rebuilds a projection only when it has no checkpoints or its
-  projector version changed, then reads only the events past each
-  aggregate's checkpoint. New API: `Projector::version()` (default 1),
+  point: it rebuilds a projection only when it has no checkpoints or some are
+  at an older projector version, then reads only the events past each
+  aggregate's checkpoint. A projection with any checkpoint at a newer
+  projector version (an older binary during a rolling deploy) is left
+  untouched and reported as a `VersionAhead` failure. New API: `Projector::version()` (default 1),
   `EventStore::stream_for_projection` with `ProjectionRead`,
   `ReadModelStore::{supports_checkpoints, checkpoint, checkpoint_versions,
   commit_batch}` with `ReadModelBatch`/`CheckpointWrite`/`ProjectionReset`,

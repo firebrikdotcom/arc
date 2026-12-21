@@ -179,8 +179,8 @@ pub struct CheckpointWrite {
 pub enum ResetCondition {
     /// Forced rebuild (`rebuild_all`, `rebuild_projection`).
     Always,
-    /// Startup rebuild: proceed unless the projection has at least one
-    /// checkpoint row and every row has exactly this version.
+    /// Startup rebuild: proceed when the projection has no checkpoint rows,
+    /// or some row is older than this version and none is newer.
     UnlessUniformAt(i64),
 }
 
@@ -432,13 +432,20 @@ table `T`, and `es` the engine's event store.
 2. For each checkpointed `P`: `versions = store.checkpoint_versions(P)`. An
    `Err` here (including the missing-table error) makes `sync_all` return
    `Err`.
-3. If `versions != Some((V, V))`, rebuild: `events =
+3. If any row is newer (`versions = Some((_, max))` with `max > V`), log a
+   warning, record a projection-level `VersionAhead` failure and change
+   nothing for `P`: no reset, no catch-up, no checkpoint write (skip step 4).
+   An older binary during a rolling deploy must not overwrite a newer
+   projector's rows. Otherwise, if `versions != Some((V, V))` (none, all
+   older, or older mixed with `V`), rebuild: `events =
    es.stream_for_projection(H, All)` (`Err` makes `sync_all` return `Err`);
    `tx = begin_with_reset(store, { P, T, UnlessUniformAt(V) })`; apply each
    event in order with `apply_in`; record the highest sequence per aggregate;
    one `advance_checkpoint { expected: None, next: { V, max } }` per
-   aggregate; `commit`. `Conflict` means another engine rebuilt it first: log
-   at info and continue to step 4. Any other error: add a projection-level
+   aggregate; `commit`. `Conflict` means the condition stopped holding
+   before the commit: re-read `checkpoint_versions(P)`; if a row is now newer
+   than `V`, handle it as above, otherwise another engine rebuilt it first:
+   log at info and continue to step 4. Any other error: add a projection-level
    failure and skip step 4 for `P`. On success push `P` to `rebuilt`.
 4. Catch-up: `events = es.stream_for_projection(H, AfterCheckpoints { P })`
    (`Err` makes `sync_all` return `Err`). Group by aggregate, keeping the
@@ -476,8 +483,13 @@ checkpoints), today's `rebuild` for the others. Errors are returned as today.
 The live path never changes an existing row's `version`: only a reset does.
 A projection whose rebuild failed, or (under NATS) was never rebuilt for a new
 version, keeps getting events applied, keeps its old version, and is rebuilt
-at the next `sync_all`. New rows are written at `V`; a mix of versions also
-triggers a rebuild.
+at the next `sync_all`. New rows are written at `V`; a mix of older and
+current versions also triggers a rebuild. No path lets an older projector
+overwrite a newer row: `process` and catch-up return `VersionAhead`, sync
+leaves the projection untouched, and the `UnlessUniformAt(V)` reset condition
+is refused by every backend's `commit_batch` when any row is newer than `V`.
+Only a forced rebuild (`ResetCondition::Always`) replaces newer rows; that is
+the deliberate path after an intended rollback.
 
 **Benthos path**: `process_external_delivery` keeps its verification and calls
 `process(&stored)`, so the duplicate, gap and version rules above are the same
@@ -514,7 +526,8 @@ aggregate.
   picked up by the catch-up pass that follows it, or by the gap rule.
 - **Rolling deploy with two projector versions**: the older instance gets
   `VersionAhead` on aggregates the newer one rebuilt, and writes nothing
-  there. In-process, that event is caught up at the next start or by the gap
+  there; its `sync_all` reports the projection as a `VersionAhead` failure and
+  leaves it untouched. In-process, that event is caught up at the next start or by the gap
   rule; under Benthos it is retried until an up-to-date instance takes it.
 - **Several aggregate registrations**: each engine syncs only its own
   projections; a projection name registered in two engines shares one set of
@@ -743,7 +756,7 @@ and run on InMemory (`crates/arc-core/tests/projection_checkpoints.rs`), SQLite
 | 11 | `unhandled_events_create_and_move_no_checkpoint`, and aggregate `d` in the restart scenario |
 | 12 | `two_engines_process_the_same_event_once` |
 | 13 | `two_engines_sync_a_pending_rebuild_once` |
-| 14 | `a_checkpoint_from_a_newer_projector_is_refused` (process, Benthos 500); the sync half is `sync_reports_a_newer_checkpoint_version_as_a_failure`, ignored: `sync_all` rebuilds over a newer projector's checkpoints instead of reporting a failure |
+| 14 | `a_checkpoint_from_a_newer_projector_is_refused` (process, Benthos 500), `sync_reports_a_newer_checkpoint_version_as_a_failure` (sync: one projection-level failure, no rebuild, no catch-up, rows and checkpoints unchanged; the backend refuses an `UnlessUniformAt` reset over a newer row), unit `a_startup_reset_never_holds_over_a_newer_version` |
 | 15 | `live_path_keeps_the_older_version_and_the_next_sync_rebuilds` |
 | 16 | `failing_aggregate_mid_batch_leaves_it_unchanged_and_others_catch_up`, `duplicate_projection_names_fail_before_any_write`, `serve_keeps_running_when_one_aggregate_cannot_be_projected`, `serve_exits_with_the_missing_migration_named_when_the_checkpoint_table_is_absent` |
 | 17 | `a_new_in_memory_store_instance_rebuilds_everything` |

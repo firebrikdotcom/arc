@@ -249,7 +249,7 @@ fn apply_checkpoints(conn: &mut SqliteConnection, batch: &ReadModelBatch) -> Rea
         let range = load_version_range(conn, &reset.projection)?;
         if !reset.condition.holds(range.versions()) {
             return Err(ReadModelError::conflict(format!(
-                "projection '{}' is already built at its current version",
+                "projection '{}' is already built at its current version or a newer one",
                 reset.projection
             )));
         }

@@ -14,8 +14,8 @@ use arc_core::{
         Projector,
     },
     read_model_store::{
-        Checkpoint, CheckpointKey, CheckpointWrite, CollectionQuery, ReadModelBatch,
-        ReadModelStore, Upsert,
+        Checkpoint, CheckpointKey, CheckpointWrite, CollectionQuery, ProjectionReset,
+        ReadModelBatch, ReadModelStore, ResetCondition, Upsert,
     },
 };
 use async_trait::async_trait;
@@ -868,22 +868,51 @@ pub async fn a_checkpoint_from_a_newer_projector_is_refused<B: Backend>(b: B) {
     assert_eq!(c.cp(&rm, "a").await, Some((2, 3)), "nothing was written");
 }
 
-// Criterion 14, sync half. Currently fails: see the #[ignore] reason.
+// Criterion 14, sync half: an older projector leaves newer checkpoints alone,
+// at sync and at the reset's compare-and-set.
 pub async fn sync_reports_a_newer_checkpoint_version_as_a_failure<B: Backend>(b: B) {
     let c = Ctx::new(b).await;
     let (events, rm, probe) = c.synced(1).await;
+    // `b` has a pending event, so a catch-up would write if it ran.
+    c.append(&events, "b", &[(2, 'r')]).await;
     c.forge(&rm, "a", (1, 2), (2, 3)).await;
     let before = c.rows(&rm).await;
+    probe.forget();
     let engine = c.engine(&events, vec![(probe.clone(), rm.clone())]);
     let report = engine.sync_all().await.unwrap();
-    assert!(
-        !report.failures.is_empty(),
-        "reported as a failure: {report:?}"
-    );
     assert!(
         report.rebuilt.is_empty(),
         "an older projector must not rebuild over newer rows"
     );
+    assert_eq!(report.caught_up_events, 0, "{report:?}");
+    assert_eq!(report.failures.len(), 1, "{report:?}");
+    let failure = &report.failures[0];
+    assert_eq!(failure.projection, c.name);
+    assert_eq!(failure.aggregate, None);
+    assert!(
+        failure.error.contains("version 2") && failure.error.contains("version 1"),
+        "{}",
+        failure.error
+    );
+    assert_eq!(probe.apply_count(), 0);
+    assert_eq!(c.rows(&rm).await, before);
+    assert_eq!(c.cp(&rm, "a").await, Some((2, 3)));
+    assert_eq!(c.cp(&rm, "b").await, Some((1, 1)));
+    assert_eq!(rm.checkpoint_versions(&c.name).await.unwrap(), Some((1, 2)));
+
+    // The backend refuses the same reset even when a stale read let it through.
+    let error = rm
+        .commit_batch(ReadModelBatch {
+            reset: Some(ProjectionReset {
+                projection: c.name.clone(),
+                table: c.table.clone(),
+                condition: ResetCondition::UnlessUniformAt(1),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(error.is_conflict(), "{error}");
     assert_eq!(c.rows(&rm).await, before);
     assert_eq!(c.cp(&rm, "a").await, Some((2, 3)));
 }
@@ -1141,6 +1170,7 @@ macro_rules! all_checkpoint_tests {
             two_engines_process_the_same_event_once,
             two_engines_sync_a_pending_rebuild_once,
             a_checkpoint_from_a_newer_projector_is_refused,
+            sync_reports_a_newer_checkpoint_version_as_a_failure,
             live_path_keeps_the_older_version_and_the_next_sync_rebuilds,
             duplicate_projection_names_fail_before_any_write,
             non_checkpointed_projections_are_cleared_and_replayed,
@@ -1148,18 +1178,5 @@ macro_rules! all_checkpoint_tests {
             a_tampered_event_past_a_checkpoint_fails_sync,
             read_model_transaction_overlays_and_drops_cleanly,
         );
-    };
-}
-
-macro_rules! ignored_checkpoint_tests {
-    ($backend:ty) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        #[ignore = "bug: sync_all rebuilds over checkpoints written by a newer projector version instead of reporting VersionAhead (projection.rs sync_checkpointed: versions != Some((v, v)) check)"]
-        async fn sync_reports_a_newer_checkpoint_version_as_a_failure() {
-            if let Some(backend) = <$backend as checkpoint_scenarios::Backend>::new().await {
-                checkpoint_scenarios::sync_reports_a_newer_checkpoint_version_as_a_failure(backend)
-                    .await
-            }
-        }
     };
 }

@@ -154,8 +154,11 @@ pub struct CheckpointWrite {
 pub enum ResetCondition {
     /// Forced rebuild (`rebuild_all`, `rebuild_projection`).
     Always,
-    /// Startup rebuild: proceed unless the projection has at least one
-    /// checkpoint row and every row has exactly this version.
+    /// Startup rebuild at this version: proceed when the projection has no
+    /// checkpoint rows, or when some row is older and none is newer. Every
+    /// row at exactly this version means it is already built; any row at a
+    /// newer version means a newer projector owns it, and an older one must
+    /// not overwrite it.
     UnlessUniformAt(i64),
 }
 
@@ -163,9 +166,11 @@ impl ResetCondition {
     /// Whether the reset may proceed given the projection's
     /// `(MIN(version), MAX(version))` over its checkpoint rows.
     pub fn holds(&self, versions: Option<(i64, i64)>) -> bool {
-        match self {
-            ResetCondition::Always => true,
-            ResetCondition::UnlessUniformAt(version) => versions != Some((*version, *version)),
+        match (self, versions) {
+            (ResetCondition::Always, _) | (ResetCondition::UnlessUniformAt(_), None) => true,
+            (ResetCondition::UnlessUniformAt(version), Some((min, max))) => {
+                max <= *version && min < *version
+            }
         }
     }
 }
@@ -644,7 +649,7 @@ impl ReadModelStore for InMemoryReadModelStore {
                 .holds(checkpoint_versions_in(&checkpoints, &reset.projection))
             {
                 return Err(ReadModelError::conflict(format!(
-                    "projection '{}' is already built at its current version",
+                    "projection '{}' is already built at its current version or a newer one",
                     reset.projection
                 )));
             }
@@ -1290,6 +1295,19 @@ mod tests {
         }
         store.commit_batch(ReadModelBatch::default()).await.unwrap();
         assert!(store.checkpoints_of("P").is_empty());
+    }
+
+    #[test]
+    fn a_startup_reset_never_holds_over_a_newer_version() {
+        let at2 = ResetCondition::UnlessUniformAt(2);
+        assert!(at2.holds(None), "never built");
+        assert!(at2.holds(Some((1, 1))), "older");
+        assert!(at2.holds(Some((1, 2))), "mixed older and current");
+        assert!(!at2.holds(Some((2, 2))), "already built");
+        assert!(!at2.holds(Some((2, 3))), "current and newer");
+        assert!(!at2.holds(Some((1, 3))), "older and newer");
+        assert!(!at2.holds(Some((3, 3))), "newer");
+        assert!(ResetCondition::Always.holds(Some((3, 3))), "forced");
     }
 
     #[tokio::test]

@@ -58,7 +58,6 @@ impl Backend for Sqlite {
     }
 }
 
-ignored_checkpoint_tests!(Sqlite);
 all_checkpoint_tests!(Sqlite);
 
 /// Criterion 1: the shipped schema has the table and its primary key, and a
