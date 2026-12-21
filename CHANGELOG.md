@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.1 - 2026-12-21
+
+### Fixed
+
+- The packaged `arc-es-sqlite` and `arc-es-postgres` crates now compile
+  their own tests: 0.11.0's checkpoint tests read the shared scenario suite
+  and migration files from outside the crate. The suite now ships inside
+  each crate (a symlink, like the license files), and the migration and
+  template check moved to the unpublished reference app. No library change.
+
 ## 0.11.0 - 2026-12-21
 
 ### Added
