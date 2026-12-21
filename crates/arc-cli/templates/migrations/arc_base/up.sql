@@ -48,3 +48,12 @@ CREATE INDEX idx_jwt_sessions_expires_at ON jwt_sessions(expires_at_us);
 CREATE TABLE event_publications (
     event_id TEXT NOT NULL PRIMARY KEY REFERENCES events(event_id)
 );
+
+CREATE TABLE projection_checkpoints (
+    projection     TEXT   NOT NULL,
+    version        BIGINT NOT NULL,
+    aggregate_type TEXT   NOT NULL,
+    aggregate_id   TEXT   NOT NULL,
+    last_sequence  BIGINT NOT NULL,
+    PRIMARY KEY (projection, aggregate_type, aggregate_id)
+);

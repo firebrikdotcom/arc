@@ -184,7 +184,7 @@ async fn post_commit_projection_lock_failure_requires_replay_without_redispatch(
     use std::sync::atomic::AtomicBool;
 
     struct LockedProjection {
-        external: std::sync::Mutex<diesel::SqliteConnection>,
+        external: Arc<std::sync::Mutex<diesel::SqliteConnection>>,
         once: AtomicBool,
     }
     #[async_trait::async_trait]
@@ -196,29 +196,22 @@ async fn post_commit_projection_lock_failure_requires_replay_without_redispatch(
             vec!["Created".into()]
         }
         async fn apply(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()> {
-            // This callback runs only after append committed. Hold an independent
-            // writer lock until the real projection store exhausts its timeout.
+            // This callback runs only after append committed. Take an independent
+            // writer lock that the test releases after the dispatch failed, so the
+            // projection's commit (with its checkpoint) exhausts its timeout.
             // The guard is released between statements; the transaction, and with it
             // the writer lock, belongs to the connection.
             use diesel::connection::SimpleConnection as _;
-            let lock = self.once.swap(false, Ordering::SeqCst);
-            if lock {
+            if self.once.swap(false, Ordering::SeqCst) {
                 self.external
                     .lock()
                     .unwrap()
                     .batch_execute("BEGIN IMMEDIATE")
                     .unwrap();
             }
-            let outcome = store.upsert(Upsert::new("items", &event.aggregate_id,
-                serde_json::json!({"id": event.aggregate_id, "version": event.sequence, "data": "visible"}))).await;
-            if lock {
-                self.external
-                    .lock()
-                    .unwrap()
-                    .batch_execute("ROLLBACK")
-                    .unwrap();
-            }
-            outcome.map_err(|error| ProjectionError::ReadModelError {
+            store.upsert(Upsert::new("items", &event.aggregate_id,
+                serde_json::json!({"id": event.aggregate_id, "version": event.sequence, "data": "visible"}))).await
+            .map_err(|error| ProjectionError::ReadModelError {
                 name: self.name().into(),
                 message: error.to_string(),
             })
@@ -232,8 +225,11 @@ async fn post_commit_projection_lock_failure_requires_replay_without_redispatch(
     let path = key.sqlite_path().unwrap().to_str().unwrap().to_owned();
     let external = {
         use diesel::Connection as _;
-        std::sync::Mutex::new(diesel::SqliteConnection::establish(&path).unwrap())
+        Arc::new(std::sync::Mutex::new(
+            diesel::SqliteConnection::establish(&path).unwrap(),
+        ))
     };
+    let holder = external.clone();
     let registry = CoreRegistry::new(FfiRuntime::new().unwrap());
     let core = registry
         .open::<Example, _, _>(key, "lock-fixture".into(), move |key| async move {
@@ -263,6 +259,10 @@ async fn post_commit_projection_lock_failure_requires_replay_without_redispatch(
         })
         .await
         .unwrap_err();
+    {
+        use diesel::connection::SimpleConnection as _;
+        holder.lock().unwrap().batch_execute("ROLLBACK").unwrap();
+    }
     assert!(
         matches!(
             error.downcast_ref::<CommandBusError>(),
@@ -279,7 +279,8 @@ async fn post_commit_projection_lock_failure_requires_replay_without_redispatch(
         "append is durable despite publish error"
     );
     core.run::<_, Box<dyn std::error::Error + Send + Sync>, _, _>(|stack| async move {
-        stack.projection_engine.rebuild_all().await?;
+        let report = stack.projection_engine.sync_all().await?;
+        assert!(report.failures.is_empty(), "{report:?}");
         assert_eq!(
             stack.read_model_store.get("items", "once").await?.unwrap()["version"],
             1

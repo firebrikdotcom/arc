@@ -540,6 +540,33 @@ pub struct ProjectionUnit {
 
 It delegates `handle()` to `projector.apply(event, store)` and `clear()` to `store.truncate(table)`.
 
+#### Projection lifecycle and checkpoints (ADR 0006)
+
+A `ProjectionUnit` over a store whose `supports_checkpoints()` is true (InMemory, SQLite,
+Postgres) is **checkpointed**. The `projection_checkpoints` table holds one row per
+`(projection, aggregate_type, aggregate_id)`: the projector `version` that built the rows and the
+`last_sequence` applied. Only handled event types create or move a checkpoint. Order is per
+aggregate (`events.sequence`); `events.id` is never stored.
+
+- **Startup** (`ProjectionEngine::sync_all`): a projection with no checkpoints, or any checkpoint at
+  another version than `Projector::version()`, is rebuilt; then every aggregate catches up from
+  its checkpoint through `EventStore::stream_for_projection(.., AfterCheckpoints)`, committing on
+  its own. Duplicate names, a missing table or a failed read return `Err`; projector errors are
+  reported in `SyncReport::failures`.
+- **Live** (`process`, in-process bus and the Benthos endpoint): a duplicate (`sequence <=
+  last_sequence`) is skipped, a gap is filled from `load_stream_from` first, a newer checkpoint
+  version returns `VersionAhead`; the event and its checkpoint commit together, with up to three
+  attempts on a compare-and-set conflict.
+- **Transactions**: projectors write into a `ReadModelTransaction`, an overlay staged in memory
+  and committed with one `ReadModelStore::commit_batch` (reset, then checkpoint compare-and-sets,
+  then row operations, all or nothing). Staging avoids holding an SQLite write slot across
+  `await`s. A rebuild deletes the projection's checkpoints and its whole table inside that one
+  transaction, so readers keep seeing the old rows until it commits.
+- **Versioning**: bump `Projector::version()` when `apply` changes so that rows must be rebuilt.
+  A projection's name is its checkpoint identity.
+- **Fallback**: a custom `Projection` (no `checkpoint_target()`), or a store without checkpoint
+  support, keeps the clear-and-replay behaviour on every path.
+
 **Design Decisions**:
 - **Three-way split**: Handler logic (projector) is separate from storage (read model store) and orchestration (projection engine)
 - **`&self` throughout**: All projection methods take `&self`, not `&mut self`. Mutable state lives in the `ReadModelStore` via interior mutability (connection pools, `Mutex`, etc.)

@@ -63,11 +63,18 @@ use crate::event::Event;
 #[cfg(test)]
 use crate::event::NewEvent;
 use crate::event_bus::EventHandler;
-use crate::event_store::EventStore;
-use crate::read_model_store::ReadModelStore;
+use crate::event_store::{EventStore, ProjectionRead};
+use crate::read_model_store::{
+    Checkpoint, CheckpointKey, CheckpointWrite, ProjectionReset, ReadModelStore,
+    ReadModelTransaction, ResetCondition,
+};
 use async_trait::async_trait;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Attempts at one checkpointed commit before a conflict is reported.
+const CHECKPOINT_ATTEMPTS: usize = 3;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -102,6 +109,17 @@ pub enum ProjectionError {
     /// Read model store error
     #[error("Read model store error in projection '{name}': {message}")]
     ReadModelError { name: String, message: String },
+
+    /// A checkpoint was written by a newer projector version than this one.
+    /// Nothing was written; an up-to-date instance must take the event.
+    #[error(
+        "Projection '{name}' has checkpoints at version {stored}, newer than its projector version {current}"
+    )]
+    VersionAhead {
+        name: String,
+        stored: i64,
+        current: i64,
+    },
 
     /// Other errors
     #[error("Projection error: {message}")]
@@ -237,6 +255,13 @@ pub trait Projector: Send + Sync {
     /// Only events whose `event_type` is in this list will be passed to `apply()`.
     fn handles(&self) -> Vec<String>;
 
+    /// Version of the projector's logic. Bump it when `apply` changes so that
+    /// existing rows must be rebuilt: the next
+    /// [`ProjectionEngine::sync_all`] rebuilds the projection once.
+    fn version(&self) -> i64 {
+        1
+    }
+
     /// Apply a single event to the read model via the store.
     ///
     /// This method should be idempotent: applying the same event twice
@@ -302,6 +327,41 @@ pub trait Projection: Send + Sync {
     /// Clear all read model state for this projection.
     async fn clear(&self) -> ProjectionResult<()>;
 
+    /// Projector version (see [`Projector::version`]).
+    fn version(&self) -> i64 {
+        1
+    }
+
+    /// `Some(..)` makes the projection *checkpointed*: the engine keeps a
+    /// checkpoint per aggregate, catches up from it, and commits each
+    /// read-model change together with its checkpoint. `None` (the default)
+    /// keeps the clear-and-replay behaviour on every path.
+    fn checkpoint_target(&self) -> Option<CheckpointTarget<'_>> {
+        None
+    }
+
+    /// Apply one event against `store` (a [`ReadModelTransaction`]). Required
+    /// for checkpointed projections.
+    async fn apply_in(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+        let _ = (event, store);
+        Err(ProjectionError::other(format!(
+            "projection '{}' does not implement apply_in",
+            self.name()
+        )))
+    }
+
+    /// Apply one delivered live event against `store`, with access to
+    /// authoritative history. Defaults to [`apply_in`](Self::apply_in).
+    async fn apply_authoritative_in(
+        &self,
+        event: &Event,
+        store: &dyn ReadModelStore,
+        event_store: &dyn EventStore,
+    ) -> ProjectionResult<()> {
+        let _ = event_store;
+        self.apply_in(event, store).await
+    }
+
     /// Rebuild from a set of events: clear, then replay matching events.
     async fn rebuild(&self, events: Vec<Event>) -> ProjectionResult<()> {
         self.clear().await?;
@@ -312,6 +372,14 @@ pub trait Projection: Send + Sync {
         }
         Ok(())
     }
+}
+
+/// Where a checkpointed projection's rows and checkpoints live. Each table
+/// belongs to one projection: a rebuild deletes the whole `table`.
+#[derive(Clone, Copy)]
+pub struct CheckpointTarget<'a> {
+    pub store: &'a dyn ReadModelStore,
+    pub table: &'a str,
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +458,32 @@ impl Projection for ProjectionUnit {
             .await
             .map_err(|e| ProjectionError::clear_failed(self.projector.name(), e.to_string()))
     }
+
+    fn version(&self) -> i64 {
+        self.projector.version()
+    }
+
+    fn checkpoint_target(&self) -> Option<CheckpointTarget<'_>> {
+        self.store.supports_checkpoints().then(|| CheckpointTarget {
+            store: self.store.as_ref(),
+            table: &self.table,
+        })
+    }
+
+    async fn apply_in(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+        self.projector.apply(event, store).await
+    }
+
+    async fn apply_authoritative_in(
+        &self,
+        event: &Event,
+        store: &dyn ReadModelStore,
+        event_store: &dyn EventStore,
+    ) -> ProjectionResult<()> {
+        self.projector
+            .apply_authoritative(event, store, event_store)
+            .await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,31 +549,128 @@ impl ProjectionEngine {
 
     /// Process a single event through all interested projections.
     ///
-    /// Routes the event to projections whose `handles()` includes the event type.
+    /// Routes the event to projections whose `handles()` includes the event
+    /// type. A non-checkpointed projection handles it as before. For a
+    /// checkpointed projection, within one staged transaction (up to three
+    /// attempts on a checkpoint conflict):
+    ///
+    /// - a checkpoint written by a newer projector version returns
+    ///   [`ProjectionError::VersionAhead`] and writes nothing;
+    /// - a **duplicate** (`sequence <= last_sequence`) returns `Ok` without
+    ///   applying;
+    /// - a **gap** (`sequence > last_sequence + 1`) first applies the
+    ///   aggregate's missing handled events from the event store;
+    /// - the event is applied with `apply_authoritative_in`, and the
+    ///   checkpoint advances to its sequence in the same commit.
     pub async fn process(&self, event: &Event) -> ProjectionResult<()> {
         for projection in &self.projections {
-            if projection.handles().contains(&event.event_type) {
-                tracing::debug!(
-                    "Processing event {} ({}) in projection {}",
-                    event.event_type,
-                    event.event_id,
-                    projection.name()
-                );
-
-                projection
+            if !projection.handles().contains(&event.event_type) {
+                continue;
+            }
+            tracing::debug!(
+                "Processing event {} ({}) in projection {}",
+                event.event_type,
+                event.event_id,
+                projection.name()
+            );
+            match projection.checkpoint_target() {
+                Some(target) => {
+                    self.process_checkpointed(projection.as_ref(), target, event)
+                        .await?
+                }
+                None => projection
                     .handle_authoritative(event, self.event_store.as_ref())
                     .await
-                    .map_err(|e| {
-                        ProjectionError::handle_failed(
-                            projection.name(),
-                            &event.event_type,
-                            event.event_id.to_string(),
-                            e.to_string(),
-                        )
-                    })?;
+                    .map_err(|e| handle_failed(projection.as_ref(), event, e))?,
             }
         }
         Ok(())
+    }
+
+    async fn process_checkpointed(
+        &self,
+        projection: &dyn Projection,
+        target: CheckpointTarget<'_>,
+        event: &Event,
+    ) -> ProjectionResult<()> {
+        let version = projection.version();
+        let handles: HashSet<String> = projection.handles().into_iter().collect();
+        let key = CheckpointKey::new(
+            projection.name(),
+            &event.aggregate_type,
+            &event.aggregate_id,
+        );
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let tx = ReadModelTransaction::begin(target.store)
+                .map_err(|e| handle_failed(projection, event, e))?;
+            let checkpoint = tx
+                .checkpoint(&key)
+                .await
+                .map_err(|e| handle_failed(projection, event, e))?;
+            if let Some(cp) = checkpoint.filter(|cp| cp.version > version) {
+                return Err(ProjectionError::VersionAhead {
+                    name: projection.name().to_string(),
+                    stored: cp.version,
+                    current: version,
+                });
+            }
+            let last = checkpoint.map_or(0, |cp| cp.last_sequence);
+            if event.sequence <= last {
+                tracing::debug!(
+                    projection = projection.name(),
+                    aggregate_id = %event.aggregate_id,
+                    sequence = event.sequence,
+                    last_sequence = last,
+                    "skipping an event the projection already applied"
+                );
+                return Ok(());
+            }
+            if event.sequence > last + 1 {
+                let mut missing = self
+                    .event_store
+                    .load_stream_from(&event.aggregate_type, &event.aggregate_id, last + 1)
+                    .await
+                    .map_err(|e| handle_failed(projection, event, e))?;
+                missing.retain(|stored| {
+                    stored.sequence > last
+                        && stored.sequence < event.sequence
+                        && handles.contains(&stored.event_type)
+                });
+                missing.sort_by_key(|stored| stored.sequence);
+                for stored in &missing {
+                    projection
+                        .apply_in(stored, &tx)
+                        .await
+                        .map_err(|e| handle_failed(projection, stored, e))?;
+                }
+            }
+            projection
+                .apply_authoritative_in(event, &tx, self.event_store.as_ref())
+                .await
+                .map_err(|e| handle_failed(projection, event, e))?;
+            tx.advance_checkpoint(CheckpointWrite {
+                key: key.clone(),
+                expected: checkpoint,
+                next: Checkpoint {
+                    version: checkpoint.map_or(version, |cp| cp.version),
+                    last_sequence: event.sequence,
+                },
+            });
+            match tx.commit().await {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is_conflict() && attempt < CHECKPOINT_ATTEMPTS => {
+                    tracing::debug!(
+                        projection = projection.name(),
+                        aggregate_id = %event.aggregate_id,
+                        attempt,
+                        "checkpoint conflict; retrying"
+                    );
+                }
+                Err(error) => return Err(handle_failed(projection, event, error)),
+            }
+        }
     }
 
     /// Validate an externally delivered event against the exact persisted
@@ -519,54 +710,331 @@ impl ProjectionEngine {
         Ok(())
     }
 
-    /// Rebuild all registered projections from the event store.
-    pub async fn rebuild_all(&self) -> ProjectionResult<()> {
-        tracing::info!("Rebuilding all projections");
+    /// Bring every projection up to date at startup. This is the entry point
+    /// `arc serve` calls; it replaces calling [`Self::rebuild_all`] on every
+    /// start.
+    ///
+    /// - Duplicate projection names return `Err` before any read or write.
+    /// - A non-checkpointed projection is cleared and replayed, as before; a
+    ///   failure is recorded in [`SyncReport::failures`].
+    /// - A checkpointed projection with no checkpoints, or with any
+    ///   checkpoint at another version than its projector, is rebuilt in one
+    ///   transaction; readers keep seeing the previous rows until it commits.
+    ///   Then each aggregate catches up from its checkpoint and commits on its
+    ///   own, so one failing aggregate does not hold back the others.
+    /// - Reading checkpoints or events failing (including a missing
+    ///   `projection_checkpoints` table) returns `Err`. Projector errors and
+    ///   repeated conflicts are recorded as failures; nothing partial is ever
+    ///   committed.
+    pub async fn sync_all(&self) -> ProjectionResult<SyncReport> {
+        self.ensure_unique_names()?;
+        let mut report = SyncReport::default();
 
-        let events = self
-            .event_store
-            .stream_all(0)
-            .await
-            .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
-
-        tracing::info!("Loaded {} events for rebuild", events.len());
-
-        for projection in &self.projections {
-            tracing::info!("Rebuilding projection: {}", projection.name());
-
-            projection
-                .rebuild(events.clone())
-                .await
-                .map_err(|e| ProjectionError::rebuild_failed(projection.name(), e.to_string()))?;
-
-            tracing::info!("Rebuilt projection: {}", projection.name());
+        let mut all_events: Option<Vec<Event>> = None;
+        for projection in self
+            .projections
+            .iter()
+            .filter(|projection| projection.checkpoint_target().is_none())
+        {
+            let events = match &all_events {
+                Some(events) => events.clone(),
+                None => match self.event_store.stream_all(0).await {
+                    Ok(events) => {
+                        all_events = Some(events.clone());
+                        events
+                    }
+                    Err(error) => {
+                        report.failures.push(SyncFailure {
+                            projection: projection.name().to_string(),
+                            aggregate: None,
+                            error: ProjectionError::EventStoreError(error.to_string()).to_string(),
+                        });
+                        continue;
+                    }
+                },
+            };
+            if let Err(error) = projection.rebuild(events).await {
+                report.failures.push(SyncFailure {
+                    projection: projection.name().to_string(),
+                    aggregate: None,
+                    error: error.to_string(),
+                });
+            }
         }
 
+        for projection in &self.projections {
+            let Some(target) = projection.checkpoint_target() else {
+                continue;
+            };
+            self.sync_checkpointed(projection.as_ref(), target, &mut report)
+                .await?;
+        }
+        Ok(report)
+    }
+
+    async fn sync_checkpointed(
+        &self,
+        projection: &dyn Projection,
+        target: CheckpointTarget<'_>,
+        report: &mut SyncReport,
+    ) -> ProjectionResult<()> {
+        let name = projection.name();
+        let version = projection.version();
+        let versions = target
+            .store
+            .checkpoint_versions(name)
+            .await
+            .map_err(|e| ProjectionError::read_model_error(name, e.to_string()))?;
+        if versions != Some((version, version)) {
+            match self
+                .rebuild_checkpointed(projection, target, ResetCondition::UnlessUniformAt(version))
+                .await
+            {
+                Ok(RebuildOutcome::Rebuilt) => report.rebuilt.push(name.to_string()),
+                Ok(RebuildOutcome::AlreadyBuilt) => tracing::info!(
+                    projection = name,
+                    "another engine rebuilt the projection first; catching up"
+                ),
+                Err(RebuildError::Read(error)) => return Err(error),
+                Err(RebuildError::Apply(error)) => {
+                    report.failures.push(SyncFailure {
+                        projection: name.to_string(),
+                        aggregate: None,
+                        error: error.to_string(),
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        let handles = projection.handles();
+        let events = self
+            .event_store
+            .stream_for_projection(
+                &handles,
+                ProjectionRead::AfterCheckpoints { projection: name },
+            )
+            .await
+            .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
+        for ((aggregate_type, aggregate_id), mut stream) in group_by_aggregate(events) {
+            stream.sort_by_key(|event| event.sequence);
+            let key = CheckpointKey::new(name, &aggregate_type, &aggregate_id);
+            match self
+                .catch_up_aggregate(projection, target, &key, &handles, &stream)
+                .await
+            {
+                Ok(applied) => report.caught_up_events += applied,
+                Err(error) => report.failures.push(SyncFailure {
+                    projection: name.to_string(),
+                    aggregate: Some((aggregate_type, aggregate_id)),
+                    error: error.to_string(),
+                }),
+            }
+        }
         Ok(())
     }
 
-    /// Rebuild a specific projection by name.
-    pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()> {
-        tracing::info!("Rebuilding projection: {}", name);
+    /// Apply one aggregate's events past its checkpoint and advance the
+    /// checkpoint, in one commit. Returns how many events were applied.
+    async fn catch_up_aggregate(
+        &self,
+        projection: &dyn Projection,
+        target: CheckpointTarget<'_>,
+        key: &CheckpointKey,
+        handles: &[String],
+        stream: &[Event],
+    ) -> ProjectionResult<usize> {
+        let version = projection.version();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let tx = ReadModelTransaction::begin(target.store)
+                .map_err(|e| ProjectionError::read_model_error(projection.name(), e.to_string()))?;
+            let checkpoint = tx
+                .checkpoint(key)
+                .await
+                .map_err(|e| ProjectionError::read_model_error(projection.name(), e.to_string()))?;
+            if let Some(cp) = checkpoint.filter(|cp| cp.version > version) {
+                return Err(ProjectionError::VersionAhead {
+                    name: projection.name().to_string(),
+                    stored: cp.version,
+                    current: version,
+                });
+            }
+            let last = checkpoint.map_or(0, |cp| cp.last_sequence);
+            let pending: Vec<&Event> = stream
+                .iter()
+                .filter(|event| event.sequence > last && handles.contains(&event.event_type))
+                .collect();
+            let Some(last_applied) = pending.last().map(|event| event.sequence) else {
+                return Ok(0);
+            };
+            for event in &pending {
+                projection
+                    .apply_in(event, &tx)
+                    .await
+                    .map_err(|e| handle_failed(projection, event, e))?;
+            }
+            tx.advance_checkpoint(CheckpointWrite {
+                key: key.clone(),
+                expected: checkpoint,
+                next: Checkpoint {
+                    version: checkpoint.map_or(version, |cp| cp.version),
+                    last_sequence: last_applied,
+                },
+            });
+            match tx.commit().await {
+                Ok(()) => return Ok(pending.len()),
+                Err(error) if error.is_conflict() && attempt < CHECKPOINT_ATTEMPTS => {}
+                Err(error) => {
+                    return Err(ProjectionError::read_model_error(
+                        projection.name(),
+                        error.to_string(),
+                    ))
+                }
+            }
+        }
+    }
 
+    /// Replay every handled event into a staged transaction that first resets
+    /// the projection, write one checkpoint per aggregate, and commit it all
+    /// at once.
+    async fn rebuild_checkpointed(
+        &self,
+        projection: &dyn Projection,
+        target: CheckpointTarget<'_>,
+        condition: ResetCondition,
+    ) -> Result<RebuildOutcome, RebuildError> {
+        let name = projection.name();
+        let version = projection.version();
+        let handles = projection.handles();
+        tracing::info!(projection = name, version, "Rebuilding projection");
+        let events = self
+            .event_store
+            .stream_for_projection(&handles, ProjectionRead::All)
+            .await
+            .map_err(|e| RebuildError::Read(ProjectionError::EventStoreError(e.to_string())))?;
+        let tx = ReadModelTransaction::begin_with_reset(
+            target.store,
+            ProjectionReset {
+                projection: name.to_string(),
+                table: target.table.to_string(),
+                condition,
+            },
+        )
+        .map_err(|e| RebuildError::Apply(ProjectionError::rebuild_failed(name, e.to_string())))?;
+        let mut highest: BTreeMap<(String, String), i64> = BTreeMap::new();
+        for event in events
+            .iter()
+            .filter(|event| handles.contains(&event.event_type))
+        {
+            projection.apply_in(event, &tx).await.map_err(|e| {
+                RebuildError::Apply(ProjectionError::rebuild_failed(name, e.to_string()))
+            })?;
+            let entry = highest
+                .entry((event.aggregate_type.clone(), event.aggregate_id.clone()))
+                .or_insert(event.sequence);
+            *entry = (*entry).max(event.sequence);
+        }
+        for ((aggregate_type, aggregate_id), last_sequence) in highest {
+            tx.advance_checkpoint(CheckpointWrite {
+                key: CheckpointKey::new(name, aggregate_type, aggregate_id),
+                expected: None,
+                next: Checkpoint {
+                    version,
+                    last_sequence,
+                },
+            });
+        }
+        match tx.commit().await {
+            Ok(()) => {
+                tracing::info!(projection = name, "Rebuilt projection");
+                Ok(RebuildOutcome::Rebuilt)
+            }
+            Err(error) if error.is_conflict() && condition != ResetCondition::Always => {
+                Ok(RebuildOutcome::AlreadyBuilt)
+            }
+            Err(error) => Err(RebuildError::Apply(ProjectionError::rebuild_failed(
+                name,
+                error.to_string(),
+            ))),
+        }
+    }
+
+    /// Force a rebuild of one projection: a checkpointed one atomically, with
+    /// fresh checkpoints at the current version; any other by clear-and-replay.
+    async fn force_rebuild(
+        &self,
+        projection: &dyn Projection,
+        all_events: &mut Option<Vec<Event>>,
+    ) -> ProjectionResult<()> {
+        let name = projection.name();
+        match projection.checkpoint_target() {
+            Some(target) => self
+                .rebuild_checkpointed(projection, target, ResetCondition::Always)
+                .await
+                .map(drop)
+                .map_err(|error| match error {
+                    RebuildError::Read(error) | RebuildError::Apply(error) => error,
+                }),
+            None => {
+                let events = match all_events {
+                    Some(events) => events.clone(),
+                    None => {
+                        let events = self
+                            .event_store
+                            .stream_all(0)
+                            .await
+                            .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
+                        tracing::info!("Loaded {} events for rebuild", events.len());
+                        *all_events = Some(events.clone());
+                        events
+                    }
+                };
+                tracing::info!("Rebuilding projection: {}", name);
+                projection
+                    .rebuild(events)
+                    .await
+                    .map_err(|e| ProjectionError::rebuild_failed(name, e.to_string()))?;
+                tracing::info!("Rebuilt projection: {}", name);
+                Ok(())
+            }
+        }
+    }
+
+    /// Rebuild all registered projections from the event store, always.
+    /// Checkpointed projections are rebuilt atomically and get checkpoints
+    /// at their current version. Use [`Self::sync_all`] at startup.
+    pub async fn rebuild_all(&self) -> ProjectionResult<()> {
+        tracing::info!("Rebuilding all projections");
+        let mut all_events = None;
+        for projection in &self.projections {
+            self.force_rebuild(projection.as_ref(), &mut all_events)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild a specific projection by name, always (see [`Self::rebuild_all`]).
+    pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()> {
         let projection = self
             .projections
             .iter()
             .find(|p| p.name() == name)
             .ok_or_else(|| ProjectionError::other(format!("Projection not found: {}", name)))?;
+        self.force_rebuild(projection.as_ref(), &mut None).await
+    }
 
-        let events = self
-            .event_store
-            .stream_all(0)
-            .await
-            .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
-
-        projection
-            .rebuild(events)
-            .await
-            .map_err(|e| ProjectionError::rebuild_failed(name, e.to_string()))?;
-
-        tracing::info!("Rebuilt projection: {}", name);
+    fn ensure_unique_names(&self) -> ProjectionResult<()> {
+        let mut seen = HashSet::new();
+        for projection in &self.projections {
+            if !seen.insert(projection.name()) {
+                return Err(ProjectionError::other(format!(
+                    "two registered projections share the name '{}'; a projection's name is its checkpoint identity",
+                    projection.name()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -592,6 +1060,70 @@ impl ProjectionEngine {
         all.dedup();
         all
     }
+}
+
+/// Outcome of [`ProjectionEngine::sync_all`].
+#[derive(Debug, Default)]
+pub struct SyncReport {
+    /// Projections fully rebuilt.
+    pub rebuilt: Vec<String>,
+    /// Events applied by catch-up.
+    pub caught_up_events: usize,
+    /// Projections or aggregates that could not be brought up to date. Their
+    /// read model keeps its last committed state.
+    pub failures: Vec<SyncFailure>,
+}
+
+/// One projection, or one aggregate of a projection, that failed to sync.
+#[derive(Debug)]
+pub struct SyncFailure {
+    pub projection: String,
+    /// `(aggregate_type, aggregate_id)`; `None` for the whole projection.
+    pub aggregate: Option<(String, String)>,
+    pub error: String,
+}
+
+enum RebuildOutcome {
+    Rebuilt,
+    /// The reset condition no longer held: another engine rebuilt it first.
+    AlreadyBuilt,
+}
+
+enum RebuildError {
+    /// Reading the events failed: the database is unusable.
+    Read(ProjectionError),
+    /// A projector or the commit failed; nothing was written.
+    Apply(ProjectionError),
+}
+
+fn handle_failed(
+    projection: &dyn Projection,
+    event: &Event,
+    error: impl std::fmt::Display,
+) -> ProjectionError {
+    ProjectionError::handle_failed(
+        projection.name(),
+        &event.event_type,
+        event.event_id.to_string(),
+        error.to_string(),
+    )
+}
+
+/// Group events by aggregate, keeping the order of first appearance.
+fn group_by_aggregate(events: Vec<Event>) -> Vec<((String, String), Vec<Event>)> {
+    let mut groups: Vec<((String, String), Vec<Event>)> = Vec::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    for event in events {
+        let stream = (event.aggregate_type.clone(), event.aggregate_id.clone());
+        match index.get(&stream) {
+            Some(&at) => groups[at].1.push(event),
+            None => {
+                index.insert(stream.clone(), groups.len());
+                groups.push((stream, vec![event]));
+            }
+        }
+    }
+    groups
 }
 
 // ---------------------------------------------------------------------------
@@ -990,5 +1522,323 @@ mod tests {
 
         assert_eq!(engine.projection_count(), 1);
         assert_eq!(engine.projection_names(), vec!["Convenient"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Checkpoints (ADR 0006)
+    // -----------------------------------------------------------------------
+
+    use crate::read_model_store::{Checkpoint, CheckpointKey, Upsert};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting {
+        version: i64,
+        applied: Arc<AtomicUsize>,
+        fail_on: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl Projector for Counting {
+        fn name(&self) -> &str {
+            "Counting"
+        }
+        fn handles(&self) -> Vec<String> {
+            vec!["Created".into(), "Renamed".into()]
+        }
+        fn version(&self) -> i64 {
+            self.version
+        }
+        async fn apply(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+            if self.fail_on == Some(event.aggregate_id.as_str()) {
+                return Err(ProjectionError::other("projector failed"));
+            }
+            self.applied.fetch_add(1, Ordering::SeqCst);
+            store
+                .upsert(Upsert::new(
+                    "counted",
+                    &event.aggregate_id,
+                    serde_json::json!({"id": event.aggregate_id, "version": event.sequence, "type": event.event_type}),
+                ))
+                .await
+                .map_err(|e| ProjectionError::other(e.to_string()))
+        }
+    }
+
+    fn event(id: &str, sequence: i64, event_type: &str) -> Event {
+        Event::new(NewEvent {
+            aggregate_type: "Item",
+            aggregate_id: id,
+            sequence,
+            event_type,
+            payload: serde_json::json!({}),
+        })
+    }
+
+    fn checkpoint_key(id: &str) -> CheckpointKey {
+        CheckpointKey::new("Counting", "Item", id)
+    }
+
+    struct Fixture {
+        events: Arc<Mutex<Vec<Event>>>,
+        store: Arc<InMemoryReadModelStore>,
+        applied: Arc<AtomicUsize>,
+    }
+
+    impl Fixture {
+        fn new(events: Vec<Event>) -> Self {
+            Self {
+                events: Arc::new(Mutex::new(events)),
+                store: Arc::new(InMemoryReadModelStore::new()),
+                applied: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn engine(&self, version: i64, fail_on: Option<&'static str>) -> ProjectionEngine {
+            let mut engine = ProjectionEngine::new(Box::new(MockEventStore {
+                events: self.events.clone(),
+            }));
+            engine.register_projector(
+                Box::new(Counting {
+                    version,
+                    applied: self.applied.clone(),
+                    fail_on,
+                }),
+                self.store.clone(),
+                "counted",
+            );
+            engine
+        }
+
+        fn applied(&self) -> usize {
+            self.applied.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_rebuilds_once_then_catches_up_only_new_events() {
+        let fixture = Fixture::new(vec![
+            event("a", 1, "Created"),
+            event("a", 2, "Ignored"),
+            event("b", 1, "Created"),
+            event("a", 3, "Renamed"),
+        ]);
+        let engine = fixture.engine(1, None);
+        let report = engine.sync_all().await.unwrap();
+        assert_eq!(report.rebuilt, ["Counting"]);
+        assert!(report.failures.is_empty());
+        assert_eq!(fixture.applied(), 3);
+        assert_eq!(
+            fixture.store.checkpoints_of("Counting"),
+            vec![
+                (
+                    checkpoint_key("a"),
+                    Checkpoint {
+                        version: 1,
+                        last_sequence: 3
+                    }
+                ),
+                (
+                    checkpoint_key("b"),
+                    Checkpoint {
+                        version: 1,
+                        last_sequence: 1
+                    }
+                ),
+            ]
+        );
+
+        let report = engine.sync_all().await.unwrap();
+        assert!(report.rebuilt.is_empty());
+        assert_eq!((report.caught_up_events, fixture.applied()), (0, 3));
+
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .push(event("b", 2, "Renamed"));
+        let report = engine.sync_all().await.unwrap();
+        assert_eq!((report.caught_up_events, fixture.applied()), (1, 4));
+        assert_eq!(
+            fixture
+                .store
+                .checkpoint(&checkpoint_key("b"))
+                .await
+                .unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 2
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_projector_version_bump_rebuilds_exactly_once() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created")]);
+        fixture.engine(1, None).sync_all().await.unwrap();
+        let bumped = fixture.engine(2, None);
+        assert_eq!(bumped.sync_all().await.unwrap().rebuilt, ["Counting"]);
+        assert!(bumped.sync_all().await.unwrap().rebuilt.is_empty());
+        assert_eq!(fixture.applied(), 2);
+        assert_eq!(
+            fixture.store.checkpoint_versions("Counting").await.unwrap(),
+            Some((2, 2))
+        );
+    }
+
+    #[tokio::test]
+    async fn process_skips_duplicates_and_fills_gaps_from_the_event_store() {
+        let fixture = Fixture::new(vec![
+            event("a", 1, "Created"),
+            event("a", 2, "Renamed"),
+            event("a", 3, "Ignored"),
+            event("a", 4, "Renamed"),
+            event("a", 5, "Renamed"),
+        ]);
+        let engine = fixture.engine(1, None);
+        engine.process(&event("a", 1, "Created")).await.unwrap();
+        engine.process(&event("a", 1, "Created")).await.unwrap();
+        assert_eq!(fixture.applied(), 1, "a redelivery is not applied");
+
+        // Checkpoint at 1; sequence 5 first applies 2 and 4, skipping 3.
+        engine.process(&event("a", 5, "Renamed")).await.unwrap();
+        assert_eq!(fixture.applied(), 4);
+        assert_eq!(
+            fixture
+                .store
+                .checkpoint(&checkpoint_key("a"))
+                .await
+                .unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 5
+            })
+        );
+        engine.process(&event("a", 4, "Renamed")).await.unwrap();
+        assert_eq!(fixture.applied(), 4);
+    }
+
+    #[tokio::test]
+    async fn unhandled_events_never_create_or_move_checkpoints() {
+        let fixture = Fixture::new(vec![event("a", 1, "Ignored")]);
+        let engine = fixture.engine(1, None);
+        engine.process(&event("a", 1, "Ignored")).await.unwrap();
+        engine.sync_all().await.unwrap();
+        assert!(fixture.store.checkpoints_of("Counting").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_newer_checkpoint_version_is_refused_and_writes_nothing() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created"), event("a", 2, "Renamed")]);
+        fixture.store.set_checkpoint(
+            checkpoint_key("a"),
+            Checkpoint {
+                version: 2,
+                last_sequence: 1,
+            },
+        );
+        let engine = fixture.engine(1, None);
+        let error = engine.process(&event("a", 2, "Renamed")).await.unwrap_err();
+        assert!(matches!(
+            error,
+            ProjectionError::VersionAhead {
+                stored: 2,
+                current: 1,
+                ..
+            }
+        ));
+        assert_eq!(fixture.applied(), 0);
+        assert!(fixture.store.list("counted").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_aggregate_is_reported_and_the_others_catch_up() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created"), event("b", 1, "Created")]);
+        fixture.engine(1, None).sync_all().await.unwrap();
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .extend([event("a", 2, "Renamed"), event("b", 2, "Renamed")]);
+        let report = fixture.engine(1, Some("a")).sync_all().await.unwrap();
+        assert_eq!(report.caught_up_events, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(
+            report.failures[0].aggregate,
+            Some(("Item".to_string(), "a".to_string()))
+        );
+        assert_eq!(
+            fixture
+                .store
+                .checkpoint(&checkpoint_key("a"))
+                .await
+                .unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 1
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_keeps_the_previous_rows_and_checkpoints() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created"), event("b", 1, "Created")]);
+        fixture.engine(1, None).sync_all().await.unwrap();
+        let report = fixture.engine(2, Some("b")).sync_all().await.unwrap();
+        assert!(report.rebuilt.is_empty());
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(fixture.store.list("counted").await.unwrap().len(), 2);
+        assert_eq!(
+            fixture.store.checkpoint_versions("Counting").await.unwrap(),
+            Some((1, 1))
+        );
+        assert!(fixture.engine(1, None).rebuild_all().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn duplicate_projection_names_fail_before_any_write() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created")]);
+        let mut engine = fixture.engine(1, None);
+        engine.register_projector(
+            Box::new(Counting {
+                version: 1,
+                applied: fixture.applied.clone(),
+                fail_on: None,
+            }),
+            fixture.store.clone(),
+            "counted",
+        );
+        assert!(engine.sync_all().await.is_err());
+        assert_eq!(fixture.applied(), 0);
+        assert!(fixture.store.checkpoints_of("Counting").is_empty());
+    }
+
+    #[tokio::test]
+    async fn custom_projections_keep_clear_and_replay() {
+        struct Custom(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        #[async_trait]
+        impl Projection for Custom {
+            fn name(&self) -> &str {
+                "Custom"
+            }
+            fn handles(&self) -> Vec<String> {
+                vec!["Created".into()]
+            }
+            async fn handle(&self, _: &Event) -> ProjectionResult<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn clear(&self) -> ProjectionResult<()> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let (handled, cleared) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut engine = ProjectionEngine::new(Box::new(MockEventStore::new()));
+        engine.register(Box::new(Custom(handled.clone(), cleared.clone())));
+        engine.process(&event("a", 1, "Created")).await.unwrap();
+        engine.process(&event("a", 1, "Created")).await.unwrap();
+        assert_eq!(handled.load(Ordering::SeqCst), 2);
+        engine.sync_all().await.unwrap();
+        assert_eq!(cleared.load(Ordering::SeqCst), 1);
     }
 }

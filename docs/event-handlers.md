@@ -187,6 +187,23 @@ the same `(aggregate_type, aggregate_id, sequence)` in the authoritative event s
 modified event is rejected before any projection write; store lookup or integrity failures fail
 closed. The endpoint projects the stored event value after this comparison.
 
+Checkpointed projections (every `Projector` over a built-in read-model store) apply the same
+rules on this endpoint as in-process ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)).
+The projection's checkpoint for the event's aggregate is read, and then:
+
+| Case | What happens | HTTP |
+|---|---|---|
+| **Duplicate**: `sequence` at or below the checkpoint | Nothing is applied or written; Benthos acks it | 204 |
+| **Next**: `sequence` = checkpoint + 1 | The event is applied and the checkpoint advances in the same transaction | 204 |
+| **Gap**: `sequence` beyond checkpoint + 1 (filtered types, dead-lettered events) | The missing handled events are first read from the event store and applied, then the event; one commit | 204 |
+| **Version ahead**: the checkpoint was written by a newer projector version | Nothing is written; Benthos retries until an up-to-date instance takes it | 500 |
+| Conflict that survives three attempts, or a projector error | Nothing is written; Benthos retries | 500 |
+| Missing or mismatched event | Rejected before any read-model or checkpoint write | 400 |
+
+Gaps are normal on this path: manifests select event types and failures go to the DLQ, so the next
+delivered event of an aggregate repairs what was missed. Redeliveries are skipped by sequence, not
+only by the dedupe window.
+
 `CommandBus` canonicalizes the event's millisecond `timestamp` to whole-second milliseconds before
 it appends, publishes, applies to snapshots, or returns the event. This matches the persisted event
 format; the separate audit `timestamp_utc_us` keeps its microsecond precision. Keep external

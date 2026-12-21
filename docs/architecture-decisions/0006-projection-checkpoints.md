@@ -720,6 +720,47 @@ backend. "Apply count" means a counting test projector.
 23. `make test`, `make lint` and coverage pass with the Postgres service, and
     the docs listed above are updated.
 
+## Implementation notes
+
+Where the implementation had to be more precise than the text above:
+
+- **Integrity of type-filtered reads.** `stream_all`'s partial-stream verifier
+  chains each event to the previous event *returned* for its aggregate. A read
+  filtered by event type skips sequences, so that chain would compare against
+  the wrong predecessor. `stream_for_projection` on SQLite and Postgres uses a
+  variant that takes the returned predecessor only when its sequence is
+  exactly one less, and otherwise loads the stored predecessor's signature
+  (`previous_signature_for_aggregate`). Tampering past a checkpoint still
+  fails the read, so `sync_all` returns `Err` (criterion 21).
+- **Postgres schema lock.** `PostgresReadModelStore::initialize_schema` runs
+  the `users_view` DDL and `PROJECTION_CHECKPOINTS_SCHEMA` in the same
+  transaction behind one `pg_advisory_xact_lock`. Locking only the checkpoint
+  DDL would leave the concurrent `users_view` `CREATE ... IF NOT EXISTS`
+  racing, and criterion 1 runs the whole method from two tasks at once.
+- **Overlay row identity.** `ReadModelTransaction` matches rows returned by
+  the base store's `find_by`/`list` to staged rows by their `id` field (the
+  trait already requires rows to carry their primary key). A base row without
+  an `id` cannot be hidden by a staged write of the same key.
+- **`advance_checkpoint` twice for one key** keeps the first write's
+  `expected` and replaces `next`, so the commit compares against the row as it
+  was first read.
+- **Sync step 1.** When `stream_all(0)` fails for a non-checkpointed
+  projection, that is recorded as a projection-level failure (as the step
+  says), not a fatal `Err`; it is read once and shared by all
+  non-checkpointed projections.
+- **Forced rebuilds.** A `Conflict` from a `rebuild_all`/`rebuild_projection`
+  commit (`ResetCondition::Always`) is returned as an error; only the startup
+  rebuild treats it as "another engine rebuilt it first".
+- **Missing SQLite table.** Both the read-model store and the event store's
+  `AfterCheckpoints` read map `no such table: projection_checkpoints` to the
+  message that names the migration; `serve` returns it as the startup error.
+- **Existing tests.** The arc-ffi fixture that held an external SQLite lock
+  only around the projector's `upsert` now holds it until the test releases
+  it, because the projector's write is staged and reaches the database at the
+  commit, after `apply` returns. The arc-ffi "explicit replay" test keeps
+  `rebuild_all` (it asserts a forced replay); the startup-modelling tests in
+  arc-stack, arc-web and arc-ffi call `sync_all`.
+
 ## Open questions (owner)
 
 1. **Should NATS mode also run `sync_all` at startup?** Today it reads nothing

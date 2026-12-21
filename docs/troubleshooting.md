@@ -75,6 +75,21 @@ CREATE TABLE products_view (
 PostgreSQL applications use `CREATE TABLE IF NOT EXISTS ... data JSONB NOT NULL` (the generator
 writes it). Add the migration, then run `make migrate`.
 
+## Startup fails: `projection_checkpoints table is missing`
+
+A SQLite application upgraded from a release before projection checkpoints has not applied the
+checkpoint migration. Add `migrations/2026-12-20-000001_create_projection_checkpoints/` with the
+SQL in [Upgrading](upgrading.md), then run `make migrate`. Arc does not fall back to rebuilding
+every read model at every start. PostgreSQL applications create the table themselves.
+
+## A projection reports `VersionAhead`
+
+A checkpoint row was written by a newer `Projector::version()` than the running code, usually
+during a rolling deploy. The older instance writes nothing for that aggregate: in-process the
+event is caught up at the next start of an up-to-date instance, and the Benthos endpoint returns
+500 so the delivery is retried. If you rolled back on purpose, run `rebuild_projection(name)` (or
+`rebuild_all()`) once to rebuild at the running version.
+
 ## The application exits without serving
 
 The generated entry point reports the cause. Check:
