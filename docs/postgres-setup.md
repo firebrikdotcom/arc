@@ -76,6 +76,46 @@ registry) through `PostgresSessionStore::initialize_schema()`.
 
 This "self-healing" schema boundary ensures that the database is always ready for use without requiring manual migration steps during initial setup or testing.
 
+### Locks and index builds during `initialize_schema()`
+
+`PostgresEventStore::initialize_schema()` is safe to run on every start and from
+several replicas at once (for example each one running `migrate`):
+
+- Against an up-to-date database it only reads the catalog. It takes no lock on
+  `events`, so appends are not blocked, even by a write transaction that is
+  already open.
+- Calls take turns under a session advisory lock. A call that has to wait polls
+  for the lock and logs a warning every 30 seconds until it gets it.
+- The stream index `idx_events_aggregate` must be a valid index on
+  `(aggregate_type, aggregate_id, sequence)`. If it is missing, still has the
+  `(aggregate_id, sequence)` shape of databases created before 0.6, or is
+  INVALID (left by an interrupted concurrent build), it is rebuilt with
+  `CREATE INDEX CONCURRENTLY` under the name `idx_events_aggregate_build`, then
+  the old index is dropped with `DROP INDEX CONCURRENTLY` and the new one
+  renamed. Appends continue during the build. The build has to wait for every
+  transaction that is already open in the database, so a long-running or
+  idle-in-transaction session delays `migrate` until it ends.
+- If a call is cut off during the build (the process killed, a startup deadline
+  hit), the server usually still finishes the build and only then ends the
+  session and releases the advisory lock, so the next call waits for it. A
+  leftover `idx_events_aggregate_build` that is valid and has the right columns
+  is reused: the next call only drops the old index and renames it, without
+  building again. One that is INVALID or has other columns is dropped and built
+  again.
+- A database from before 0.6 also still has the unique constraint
+  `events_aggregate_id_sequence_key`. The first call replaces it with
+  `ALTER TABLE ... DROP CONSTRAINT` / `ADD CONSTRAINT ... UNIQUE`, which takes an
+  ACCESS EXCLUSIVE lock on `events` and blocks reads and writes while the new
+  unique index builds. Appends keep going during `initialize_schema()` only on
+  databases already at 0.6 or later; time that first upgrade on a copy of a
+  large database.
+- The other `events` indexes are created with a plain `CREATE INDEX`, and only
+  when they are missing. On a large table that has lost one of them, create it
+  yourself first with `CREATE INDEX CONCURRENTLY` and the same name.
+
+Up to 0.11.1, every call dropped and recreated `idx_events_aggregate` with a
+plain `CREATE INDEX`, which blocked appends until the build finished.
+
 ### Event payload representation for origin validation
 
 The Phase 2 PostgreSQL change stores event payloads as `JSON` rather than
