@@ -82,6 +82,18 @@ pub enum EventStoreError {
         source: AuditError,
     },
 
+    /// An event in an `append` batch has an empty (or whitespace-only)
+    /// `aggregate_type` or `aggregate_id`. The empty pair is reserved for
+    /// projection marker checkpoints (ADR 0006), and a stream needs both.
+    #[error(
+        "Event {event_index} (aggregate_id: {aggregate_id:?}) has an empty {field}; every event needs a non-empty aggregate_type and aggregate_id"
+    )]
+    InvalidStreamIdentity {
+        aggregate_id: String,
+        event_index: usize,
+        field: &'static str,
+    },
+
     /// Stored event signatures are missing or do not match the recomputed
     /// integrity chain.
     #[error("Integrity validation failed: {source}")]
@@ -143,10 +155,27 @@ impl EventStoreError {
 /// Result type for event store operations.
 pub type EventStoreResult<T> = Result<T, EventStoreError>;
 
-/// Helper for store implementations: validate every event's audit before persisting.
-/// Returns `Err(EventStoreError::InvalidAudit)` on the first failure.
+/// Helper for store implementations: validate every event before persisting.
+/// Returns `Err(EventStoreError::InvalidStreamIdentity)` when the stream's
+/// `aggregate_id`, or an event's `aggregate_type` or `aggregate_id`, is empty
+/// or whitespace-only, and `Err(EventStoreError::InvalidAudit)` when an
+/// event's audit is invalid, on the first failure.
 pub fn validate_audit_batch(aggregate_id: &str, events: &[Event]) -> EventStoreResult<()> {
     for (idx, ev) in events.iter().enumerate() {
+        let blank = [
+            ("aggregate_type", ev.aggregate_type.as_str()),
+            ("aggregate_id", ev.aggregate_id.as_str()),
+            ("aggregate_id", aggregate_id),
+        ]
+        .into_iter()
+        .find(|(_, value)| value.trim().is_empty());
+        if let Some((field, _)) = blank {
+            return Err(EventStoreError::InvalidStreamIdentity {
+                aggregate_id: aggregate_id.to_string(),
+                event_index: idx,
+                field,
+            });
+        }
         ev.audit
             .validate()
             .map_err(|e| EventStoreError::invalid_audit(aggregate_id, idx, e))?;
@@ -635,6 +664,33 @@ mod tests {
             err,
             EventStoreError::InvalidAudit { event_index: 0, .. }
         ));
+    }
+
+    #[test]
+    fn test_validate_audit_batch_rejects_a_blank_stream_identity() {
+        for (aggregate_type, aggregate_id, stream_id, field) in [
+            ("", "u1", "u1", "aggregate_type"),
+            (" \t", "u1", "u1", "aggregate_type"),
+            ("User", "", "u1", "aggregate_id"),
+            ("User", "u1", " ", "aggregate_id"),
+        ] {
+            let e = Event::new(NewEvent {
+                aggregate_type,
+                aggregate_id,
+                sequence: 1,
+                event_type: "X",
+                payload: json!({}),
+            })
+            .with_audit(AuditMetadata::test_default());
+            let err = validate_audit_batch(stream_id, &[e]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    EventStoreError::InvalidStreamIdentity { event_index: 0, field: f, .. } if f == field
+                ),
+                "{aggregate_type:?}/{aggregate_id:?}/{stream_id:?}: {err}"
+            );
+        }
     }
 
     #[test]

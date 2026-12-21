@@ -115,9 +115,14 @@ the aggregate's rows.
   was built at version V", which per-aggregate rows cannot: a projection with
   no handled events yet has no aggregate rows, and one live event after a
   failed first rebuild creates an aggregate row at `V` although nothing was
-  built. Arc aggregates always have a non-empty type, and
+  built. Every built-in event store refuses at append an event whose
+  `aggregate_type` or `aggregate_id` is empty or whitespace-only
+  (`validate_audit_batch`, `EventStoreError::InvalidStreamIdentity`), and
   `ReadModelBatch::validate` rejects any aggregate checkpoint with an empty
-  `aggregate_type`, so the marker never collides with a real aggregate. It is
+  `aggregate_type`, so the marker never collides with a real aggregate. (Before
+  the append check, such an event made every rebuild of a projection handling
+  its type fail at that validation; Upgrading gives the SQL to find legacy
+  rows.) It is
   excluded from `checkpoint_versions` and from the catch-up join
   (`c.aggregate_type <> ''`). One table still holds everything.
 
@@ -428,6 +433,9 @@ pub async fn sync_all(&self) -> ProjectionResult<SyncReport>;   // new: the star
 pub async fn rebuild_all(&self) -> ProjectionResult<()>;        // kept: forced, now atomic
 pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()>; // kept: forced, now atomic
 pub async fn process(&self, event: &Event) -> ProjectionResult<()>;         // checkpoint-aware
+pub async fn process_live(&self, event: &Event) -> ProjectionResult<()>;    // in-process: skips VersionAhead
+pub async fn sync_all_with(&self, forced: &ForcedRebuild)
+    -> ProjectionResult<SyncReport>;                            // ARC_PROJECTIONS_REBUILD
 pub async fn process_external_delivery(&self, submitted: &Event)
     -> Result<(), ExternalProjectionError>;                     // signature unchanged
 
@@ -502,7 +510,11 @@ checkpoints), today's `rebuild` for the others. Errors are returned as today.
 - Non-checkpointed: `handle_authoritative`, as today.
 - Checkpointed, up to 3 attempts:
   1. `tx = begin`, `cp = tx.checkpoint(key)`, `last = cp.last_sequence or 0`.
-  2. `cp.version > V`: return `VersionAhead`, write nothing.
+  2. `cp.version > V`, or, when there is no row for the aggregate, the
+     projection marker's version `> V`: return `VersionAhead`, write nothing.
+     (Catch-up applies the same check.) Without the marker check an older
+     projector would start new aggregates' rows at `V` under a rebuild by a
+     newer version.
   3. **Duplicate** (`event.sequence <= last`): return `Ok` without applying or
      writing.
   4. **Gap** (`event.sequence > last + 1`): `es.load_stream_from(type, id,
@@ -513,6 +525,27 @@ checkpoints), today's `rebuild` for the others. Errors are returned as today.
      last_sequence: event.sequence } }`, then `commit`. `Conflict`: retry
      from step 1 (the retry usually ends as a duplicate). Other errors and a
      third conflict: return `HandleFailed`, as today.
+
+**`process_live(event)`**, the in-process live path (`ProjectionEngineHandler`
+calls it): the same as `process`, except that a projection returning
+`VersionAhead` is logged at `warn` (projection, aggregate, sequence, stored and
+projector versions) and skipped, and the event goes on to the other
+projections; the result is `Ok`. The command that produced the event has
+already appended it, so failing the handler would only turn a stored event
+into a failed command (`CommandBus` returns `PublishFailed` after the append)
+without writing anything. The event is not lost: it is past the aggregate's
+checkpoint, so an up-to-date instance's startup catch-up applies it, or the
+forced rebuild below after a rollback. `process` itself keeps returning
+`VersionAhead` for retrying paths.
+
+**`sync_all_with(forced)`** (`sync_all()` is `sync_all_with(&None)`):
+`ForcedRebuild::parse` reads a comma-separated list of names or `all`. Each
+selected checkpointed projection skips steps 2 and 3: it is rebuilt with
+`ResetCondition::Always` (replacing rows and checkpoints a newer version
+wrote, and writing the marker at `V`), pushed to `rebuilt`, then caught up as
+in step 4. A failure of that forced rebuild returns `Err`: the operator asked
+for it. Names no projection of the engine has are ignored there; `serve`
+checks them against every registration.
 
 The live path never changes an existing row's `version`: only a reset does.
 A projection whose rebuild failed, or was never rebuilt for a new version,
@@ -563,8 +596,17 @@ aggregate.
 - **Rolling deploy with two projector versions**: the older instance gets
   `VersionAhead` on aggregates the newer one rebuilt, and writes nothing
   there; its `sync_all` reports the projection as a `VersionAhead` failure and
-  leaves it untouched. In-process, that event is caught up at the next start or by the gap
-  rule; under Benthos it is retried until an up-to-date instance takes it.
+  leaves it untouched. In-process, `process_live` skips that event with a
+  warning and the command succeeds; an up-to-date instance's startup catch-up
+  applies it. Under Benthos the endpoint returns 500, which the projection
+  output retries (`backoff_on`) and then dead-letters; the next start of an
+  up-to-date instance catches it up.
+- **Rollback (`V+1` back to `V`)**: no instance at `V+1` is left to own the
+  projection, so it would stay frozen at `V+1` rows with every live event
+  skipped. Recovery is the operator switch `ARC_PROJECTIONS_REBUILD=<name>`
+  (or `all`) for one start, or the equivalent `DELETE FROM
+  projection_checkpoints WHERE projection = '<name>'` and a restart (no marker
+  → rebuild at `V`).
 - **Several aggregate registrations**: each engine syncs only its own
   projections; a projection name registered in two engines shares one set of
   checkpoints. That is correct only when both are the same projection (same
@@ -586,6 +628,12 @@ both bus modes, before it builds the event bus:
 
 - `Ok(report)`: one info line with `rebuilt` and `caught_up_events`, and one
   error line per `SyncFailure` (projection, aggregate, error). Startup goes on.
+- It calls `sync_all_with(forced)` with `ARC_PROJECTIONS_REBUILD`, read once
+  when `serve` starts, before any connection. A name that matches no
+  projection of any registration returns `InvalidInput` and startup fails,
+  listing the registered names. A supplied stack's projections selected by
+  the switch are rebuilt with `rebuild_projection` before serving; its normal
+  sync stays caller-owned.
 - `Err(error)`: return `io::Error` and startup fails.
 
 Under `EVENT_BUS=nats` the same sync applies projector version bumps and
@@ -600,8 +648,9 @@ Today any rebuild error is logged and startup continues, possibly with an
 empty table. The new rule:
 
 - **Fatal** (`sync_all` returns `Err`, `serve` exits non-zero): duplicate
-  projection names, a missing `projection_checkpoints` table, or a failed
-  `checkpoint_versions` / `stream_for_projection` read. Then the database or
+  projection names, a missing `projection_checkpoints` table, a failed
+  `checkpoint_versions` / `stream_for_projection` read, an unknown name in
+  `ARC_PROJECTIONS_REBUILD`, or a failed forced rebuild. Then the database or
   schema is unusable: with no table, every live event would fail too, and the
   app would serve a read model that never updates.
 - **Not fatal** (logged in `SyncReport.failures`): a projector error or
@@ -781,6 +830,17 @@ backend. "Apply count" means a counting test projector.
     once report at most one rebuild.
 25. Catch-up whose checkpoint was lowered by a concurrent reset after its
     read applies the events in between instead of skipping them.
+26. Rollback: with the marker and rows at `V+1`, a version-`V` engine's
+    in-process path (`process_live`, `ProjectionEngineHandler`) returns `Ok`,
+    logs a warning and writes nothing, and a command through `CommandBus`
+    succeeds; `process` and the Benthos endpoint still refuse it (HTTP 500).
+    `sync_all_with` selecting the projection rebuilds it at `V` with no
+    failures, after which `process` succeeds; an unknown name in
+    `ARC_PROJECTIONS_REBUILD` fails `serve` before any connection.
+27. With the marker at `V+1`, a version-`V` engine processing the first event
+    of a new aggregate writes no row and no checkpoint.
+28. Every store refuses at append an event with an empty or whitespace-only
+    `aggregate_type` or `aggregate_id` (the marker's key).
 22. `ReadModelTransaction`: `get`, `find_by` and `list` reflect staged
     upserts, deletes, tombstones and truncates; `collection` returns
     `Unsupported`; dropping it writes nothing; `begin` on a store without
@@ -823,6 +883,9 @@ and run on InMemory (`crates/arc-core/tests/projection_checkpoints.rs`), SQLite
 | 23 | `make check`, `make lint`, `cargo test --workspace --all-features` |
 | 24 | `a_live_write_after_a_failed_first_rebuild_still_rebuilds`, `an_empty_projection_is_built_once`; units `a_startup_reset_never_holds_over_a_newer_version`, `only_a_reset_may_write_the_projection_marker`, `a_reset_writes_the_marker_and_aggregate_reads_ignore_it` |
 | 25 | `catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered` (an event-store double lowers the checkpoint between the read and the catch-up commit) |
+| 26 | `the_in_process_live_path_skips_an_aggregate_a_newer_projector_owns`, `a_forced_rebuild_recovers_a_rolled_back_projector`; unit `the_in_process_handler_skips_a_newer_projection_with_a_warning` (log captured); arc-web `a_newer_projection_does_not_fail_commands_and_the_switch_rebuilds_it`, `an_unknown_projection_in_the_rebuild_switch_fails_startup`; arc-app `a_delivery_for_a_newer_projection_is_retried_not_acknowledged` |
+| 27 | `a_new_aggregate_under_a_newer_marker_is_not_written`, and the arc-app 500 test above (its user has no checkpoint) |
+| 28 | `an_event_with_a_blank_stream_identity_is_refused`; unit `test_validate_audit_batch_rejects_a_blank_stream_identity` |
 
 ## Implementation notes
 

@@ -31,6 +31,13 @@
   checkpoint_target, apply_in, apply_authoritative_in}`, and
   `SyncReport`/`SyncFailure`. Every new trait method has a default, so custom
   stores and projections compile unchanged and keep clear-and-replay.
+- `ARC_PROJECTIONS_REBUILD` operator switch (comma-separated projection names,
+  or `all`): `arc serve` force-rebuilds those projections at startup in both
+  bus modes, replacing rows and checkpoints a newer projector version wrote and
+  writing the marker at the running version. This is the recovery after
+  rolling a projector back. An unknown name, or a failing forced rebuild, fails
+  startup. New API: `ProjectionEngine::sync_all_with(&ForcedRebuild)` and
+  `ForcedRebuild::{parse, includes, unknown}`.
 
 ### Changed
 
@@ -54,6 +61,21 @@
   `ProjectionError::VersionAhead` (HTTP 500 at the projection endpoint, so
   Benthos retries). New error variants `ReadModelError::{Conflict,
   Unsupported}` and `ProjectionError::VersionAhead` break exhaustive matches.
+- The in-process live path (`ProjectionEngineHandler`, now calling the new
+  `ProjectionEngine::process_live`) no longer fails a command whose events are
+  already stored when a projection is owned by a newer projector version: it
+  logs a warning (projection, aggregate, both versions), writes nothing for
+  that projection, and the other projections still get the event; an
+  up-to-date instance's startup catch-up applies it. `process` and the Benthos
+  endpoint still return `VersionAhead` (HTTP 500, retried by Benthos).
+- `process` and catch-up check an aggregate with no checkpoint yet against the
+  projection's marker, so an older projector no longer starts a row under a
+  rebuild by a newer version.
+- **Breaking:** every built-in event store refuses at append an event whose
+  `aggregate_type` or `aggregate_id` is empty or whitespace-only (new
+  `EventStoreError::InvalidStreamIdentity`, raised by `validate_audit_batch`):
+  the empty pair is the reserved projection marker key. See Upgrading for the
+  SQL that finds legacy rows.
 - **Breaking:** `rebuild_all()` and `rebuild_projection()` still always
   rebuild, now atomically, and write checkpoints at the current projector
   version.

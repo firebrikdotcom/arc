@@ -76,6 +76,25 @@ Fresh interactive setup prompts for the first administrator. Noninteractive setu
 `ARC_SETUP_ADMIN_NAME`, `ARC_SETUP_ADMIN_EMAIL`, and `ARC_SETUP_ADMIN_PASSWORD`; these one-shot
 values are not persisted to `.env`. See [Authentication Plugins](auth-plugins.md).
 
+## Force a projection rebuild
+
+`ARC_PROJECTIONS_REBUILD` is an operator switch, not a generated variable. Set it to a
+comma-separated list of projection names (`Projector::name()`), or to `all`, and `arc serve`
+rebuilds those projections at startup in both bus modes, whatever their checkpoints say: each in
+one transaction, replacing every row and checkpoint (also ones a newer projector version wrote)
+and writing the marker at the running version. Then the usual catch-up runs.
+
+```bash
+ARC_PROJECTIONS_REBUILD=UserProjector,OrderList make serve
+```
+
+Use it to recover after rolling a projector back to an older `Projector::version()`
+([Troubleshooting](troubleshooting.md#a-projection-reports-versionahead)). A name that matches no
+registered projection fails startup with the list of registered names. A failing forced rebuild
+also fails startup. Every start rebuilds again while the variable is set, so remove it after one
+successful start. Stacks registered with `register_aggregate_with_stack` get the same forced
+rebuild through `rebuild_projection`.
+
 ## Change the port
 
 ```dotenv

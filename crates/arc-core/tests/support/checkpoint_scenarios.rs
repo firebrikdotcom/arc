@@ -8,10 +8,11 @@
 use arc_core::{
     command_bus::CommandContext,
     event::{Event, NewEvent},
+    event_store::EventStoreError,
     event_store::{EventStore, ProjectionRead, VersionCheck},
     projection::{
-        ExternalProjectionError, Projection, ProjectionEngine, ProjectionError, ProjectionResult,
-        Projector,
+        ExternalProjectionError, ForcedRebuild, Projection, ProjectionEngine, ProjectionError,
+        ProjectionResult, Projector,
     },
     read_model_store::{
         Checkpoint, CheckpointKey, CheckpointWrite, CollectionQuery, ProjectionReset,
@@ -1418,6 +1419,199 @@ impl<B: Backend> Ctx<B> {
     }
 }
 
+impl<B: Backend> Ctx<B> {
+    /// Rebuild the seeded projection at `newer` with a newer projector, as an
+    /// up-to-date instance's startup would (marker, rows and checkpoints at
+    /// `newer`). Returns the rows it left.
+    pub async fn rebuilt_by_newer(&self, events: &B::Events, rm: &Rm, newer: i64) -> Vec<Row3> {
+        let report = self
+            .engine(events, vec![(self.probe(newer), rm.clone())])
+            .sync_all()
+            .await
+            .unwrap();
+        assert_eq!(report.rebuilt, std::slice::from_ref(&self.name));
+        assert_eq!(
+            rm.checkpoint_versions(&self.name).await.unwrap(),
+            Some((newer, newer))
+        );
+        self.rows(rm).await
+    }
+}
+
+// Round 3, N1 (a, b): after a newer projector rebuilt the projection, an older
+// instance's in-process live path skips the event (Ok, nothing written) while
+// the retrying paths still refuse it.
+pub async fn the_in_process_live_path_skips_an_aggregate_a_newer_projector_owns<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let (events, rm, _) = c.synced(1).await;
+    let before = c.rebuilt_by_newer(&events, &rm, 2).await;
+    c.append(&events, "a", &[(4, 'r')]).await;
+    let a4 = c.load(&events, "a", 4).await;
+    let older = c.probe(1);
+    let engine = c.engine(&events, vec![(older.clone(), rm.clone())]);
+
+    engine.process_live(&a4).await.unwrap();
+    assert_eq!(older.apply_count(), 0, "nothing applied");
+    assert_eq!(c.rows(&rm).await, before, "no read-model write");
+    assert_eq!(c.cp(&rm, "a").await, Some((2, 2)), "no checkpoint write");
+
+    assert!(matches!(
+        engine.process(&a4).await,
+        Err(ProjectionError::VersionAhead {
+            stored: 2,
+            current: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        engine.process_external_delivery(&a4).await,
+        Err(ExternalProjectionError::Projection(_))
+    ));
+    assert_eq!(older.apply_count(), 0);
+    assert_eq!(c.cp(&rm, "a").await, Some((2, 2)));
+}
+
+// Round 3, N1 (c): the operator switch rebuilds a rolled-back projection at
+// the running version, replacing the newer rows, and live processing works
+// again afterwards.
+pub async fn a_forced_rebuild_recovers_a_rolled_back_projector<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let (events, rm, _) = c.synced(1).await;
+    c.rebuilt_by_newer(&events, &rm, 2).await;
+    c.append(&events, "a", &[(4, 'r')]).await;
+    let older = c.probe(1);
+    let engine = c.engine(&events, vec![(older.clone(), rm.clone())]);
+
+    // Without the switch the older instance leaves it alone.
+    let report = engine.sync_all().await.unwrap();
+    assert!(report.rebuilt.is_empty());
+    assert_eq!(report.failures.len(), 1, "{report:?}");
+    assert!(c.rows(&rm).await.iter().all(|r| r.2 == 2));
+
+    // Unknown names are ignored by one engine (serve checks them).
+    let report = engine
+        .sync_all_with(&ForcedRebuild::parse(&format!("Other_{}", c.name)))
+        .await
+        .unwrap();
+    assert!(report.rebuilt.is_empty());
+
+    for selection in [c.name.clone(), "all".to_string()] {
+        older.forget();
+        let report = engine
+            .sync_all_with(&ForcedRebuild::parse(&selection))
+            .await
+            .unwrap();
+        assert_eq!(report.rebuilt, std::slice::from_ref(&c.name), "{selection}");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(older.apply_count(), 6, "every handled event replayed");
+        let rows = c.rows(&rm).await;
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter().all(|r| r.2 == 1),
+            "rows rewritten by v1: {rows:?}"
+        );
+        assert_eq!(rm.checkpoint_versions(&c.name).await.unwrap(), Some((1, 1)));
+        assert_eq!(c.cp(&rm, "a").await, Some((1, 4)));
+    }
+
+    c.append(&events, "a", &[(5, 'r')]).await;
+    engine
+        .process(&c.load(&events, "a", 5).await)
+        .await
+        .unwrap();
+    assert_eq!(c.cp(&rm, "a").await, Some((1, 5)));
+    let report = engine.sync_all().await.unwrap();
+    assert!(report.rebuilt.is_empty(), "built at v1 now: {report:?}");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}
+
+// Round 3, N2: an aggregate with no checkpoint is checked against the marker,
+// so an older projector does not start a row under a newer rebuild.
+pub async fn a_new_aggregate_under_a_newer_marker_is_not_written<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let events = c.b.events().await;
+    let rm = c.b.read_models().await;
+    c.seed(&events).await;
+    let before = c.rebuilt_by_newer(&events, &rm, 2).await;
+    c.append(&events, "n", &[(1, 'c')]).await;
+    let n1 = c.load(&events, "n", 1).await;
+    let older = c.probe(1);
+    let engine = c.engine(&events, vec![(older.clone(), rm.clone())]);
+
+    assert!(matches!(
+        engine.process(&n1).await,
+        Err(ProjectionError::VersionAhead {
+            stored: 2,
+            current: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        engine.process_external_delivery(&n1).await,
+        Err(ExternalProjectionError::Projection(_))
+    ));
+    engine.process_live(&n1).await.unwrap();
+    assert_eq!(older.apply_count(), 0);
+    assert_eq!(c.rows(&rm).await, before, "no row for the new aggregate");
+    assert_eq!(c.cp(&rm, "n").await, None, "no checkpoint for it either");
+
+    // The up-to-date projector still takes it.
+    let newer = c.probe(2);
+    c.engine(&events, vec![(newer, rm.clone())])
+        .process(&n1)
+        .await
+        .unwrap();
+    assert_eq!(c.cp(&rm, "n").await, Some((2, 1)));
+}
+
+// Round 3, N3: an empty aggregate type or id collides with the reserved
+// projection marker, so every store refuses it at append.
+pub async fn an_event_with_a_blank_stream_identity_is_refused<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let events = c.b.events().await;
+    let id = format!("blank_{}", c.name);
+    for (aggregate_type, aggregate_id) in [
+        ("", id.as_str()),
+        ("  ", id.as_str()),
+        (c.agg.as_str(), " "),
+    ] {
+        let mut event = c.ev(aggregate_id, 1, 'c');
+        event.aggregate_type = aggregate_type.to_string();
+        let error = events
+            .append_to(
+                aggregate_type,
+                aggregate_id,
+                VersionCheck::New,
+                vec![event.clone()],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EventStoreError::InvalidStreamIdentity { event_index: 0, .. }
+            ),
+            "{aggregate_type:?}/{aggregate_id:?}: {error}"
+        );
+        assert!(error.to_string().contains("non-empty"), "{error}");
+        let legacy = events
+            .append(aggregate_id, VersionCheck::New, vec![event])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(legacy, EventStoreError::InvalidStreamIdentity { .. }),
+            "{legacy}"
+        );
+        assert!(events
+            .load_stream(aggregate_type, aggregate_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    // A well-formed event on the same id is still accepted.
+    c.append(&events, &id, &[(1, 'c')]).await;
+}
+
 macro_rules! checkpoint_tests {
     ($backend:ty; $($scenario:ident),+ $(,)?) => {
         $(
@@ -1460,6 +1654,10 @@ macro_rules! all_checkpoint_tests {
             an_empty_projection_is_built_once,
             catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered,
             a_handled_event_retyped_past_a_checkpoint_fails_sync,
+            the_in_process_live_path_skips_an_aggregate_a_newer_projector_owns,
+            a_forced_rebuild_recovers_a_rolled_back_projector,
+            a_new_aggregate_under_a_newer_marker_is_not_written,
+            an_event_with_a_blank_stream_identity_is_refused,
         );
     };
 }

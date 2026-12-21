@@ -163,8 +163,31 @@ projector version bumps and catches up events Benthos dead-lettered.
   or a failed read. A projector error for one projection or aggregate is
   reported in `SyncReport::failures`, logged, and startup continues with the
   last committed state.
+- **Rolling back a projector version:** an older binary never overwrites rows
+  a newer `Projector::version()` wrote. In-process it skips those events with
+  a warning (the command still succeeds); its startup sync reports the
+  projection as `VersionAhead` and leaves it alone. To serve the older
+  version's read model, start once with `ARC_PROJECTIONS_REBUILD=<name>` (or
+  `all`), then remove the variable; see
+  [Troubleshooting](troubleshooting.md#a-projection-reports-versionahead).
+- **Events with an empty `aggregate_type` or `aggregate_id`** are now refused
+  at append (`EventStoreError::InvalidStreamIdentity`) by every built-in
+  store: the empty pair is the projection marker's key. A legacy event log
+  that already holds such rows makes the rebuild of any projection that
+  handles their event type fail. Find them before upgrading:
+
+  ```sql
+  SELECT aggregate_type, aggregate_id, sequence, event_type
+  FROM events
+  WHERE TRIM(aggregate_type) = '' OR TRIM(aggregate_id) = '';
+  ```
+
+  The event log is append-only, so move such streams with a deliberate data
+  migration (or drop that event type from the projection's `handles()`) rather
+  than editing rows in place.
 - **Breaking API details:** exhaustive matches on `ReadModelError` gain
-  `Conflict` and `Unsupported`, on `ProjectionError` `VersionAhead`. Custom
+  `Conflict` and `Unsupported`, on `ProjectionError` `VersionAhead`, on
+  `EventStoreError` `InvalidStreamIdentity`. Custom
   `EventStore`, `ReadModelStore` and `Projection` implementations compile
   unchanged and keep clear-and-replay (no checkpoints).
 

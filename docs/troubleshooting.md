@@ -88,10 +88,39 @@ before it connects to NATS.
 
 A checkpoint row, or the projection's marker row (`aggregate_type = ''`, written by the last
 rebuild), was written by a newer `Projector::version()` than the running code, usually during a
-rolling deploy. The older instance writes nothing for that aggregate: in-process the
-event is caught up at the next start of an up-to-date instance, and the Benthos endpoint returns
-500 so the delivery is retried. If you rolled back on purpose, run `rebuild_projection(name)` (or
-`rebuild_all()`) once to rebuild at the running version.
+rolling deploy. The older instance writes nothing for that projection, also not for an aggregate
+it has never seen:
+
+- **In-process** (`EVENT_BUS=inprocess`): the event is skipped with a `warn` log line naming the
+  projection, aggregate and both versions. The command still succeeds; the event is stored, and
+  the startup catch-up of an up-to-date instance applies it.
+- **Benthos endpoint** (`EVENT_BUS=nats`): the endpoint returns 500. The projection output's
+  `http_client` retries 500 (`backoff_on`), and after its retries the fallback dead-letters the
+  delivery; an up-to-date instance's startup sync catches it up. It is never acknowledged with 204.
+- **Startup sync**: the projection is reported as a `VersionAhead` failure and left unchanged.
+
+During a rolling deploy this resolves itself once every instance runs the new version. If you
+rolled back on purpose and want the older version's read model, rebuild it at the running version
+with the operator switch, then remove it:
+
+```bash
+ARC_PROJECTIONS_REBUILD=UserProjector make serve   # or a comma-separated list, or `all`
+```
+
+At startup, in both bus modes, each named projection is rebuilt in one transaction, replacing
+the newer rows and checkpoints and writing the marker at the running version; readers keep the
+old rows until it commits. A name that matches no registered projection fails startup. While the
+variable is set, every start rebuilds again, so unset it after one successful start.
+
+Without restarting through the switch, the same effect in SQL is to delete the projection's
+checkpoints and restart; the next start rebuilds it, since its marker is missing:
+
+```sql
+DELETE FROM projection_checkpoints WHERE projection = 'UserProjector';
+```
+
+Do this while no newer instance is running, or that instance's next start rebuilds it at its own
+version again.
 
 ## The application exits without serving
 

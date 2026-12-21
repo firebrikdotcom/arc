@@ -69,7 +69,7 @@ use crate::read_model_store::{
     ReadModelStore, ReadModelTransaction, ResetCondition,
 };
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -562,7 +562,32 @@ impl ProjectionEngine {
     ///   aggregate's missing handled events from the event store;
     /// - the event is applied with `apply_authoritative_in`, and the
     ///   checkpoint advances to its sequence in the same commit.
+    ///
+    /// An aggregate with no checkpoint yet is checked against the
+    /// projection's marker instead: a marker from a newer projector version
+    /// also returns [`ProjectionError::VersionAhead`].
+    ///
+    /// This is the strict form, for delivery paths that retry (the Benthos
+    /// endpoint goes through [`Self::process_external_delivery`]). The
+    /// in-process bus uses [`Self::process_live`].
     pub async fn process(&self, event: &Event) -> ProjectionResult<()> {
+        self.process_with(event, OnVersionAhead::Fail).await
+    }
+
+    /// [`Self::process`] for the in-process live path
+    /// ([`ProjectionEngineHandler`]): a projection whose checkpoint or marker
+    /// comes from a newer projector version is logged at `warn` and skipped,
+    /// with nothing written, and the other projections still get the event.
+    /// The command that produced the event has already appended it, so
+    /// failing here would only fail the command; the event is not lost, the
+    /// startup catch-up of an up-to-date instance applies it (or, after a
+    /// rollback, the forced rebuild selected with `ARC_PROJECTIONS_REBUILD`).
+    /// Every other error is returned as by [`Self::process`].
+    pub async fn process_live(&self, event: &Event) -> ProjectionResult<()> {
+        self.process_with(event, OnVersionAhead::Skip).await
+    }
+
+    async fn process_with(&self, event: &Event, on_ahead: OnVersionAhead) -> ProjectionResult<()> {
         for projection in &self.projections {
             if !projection.handles().contains(&event.event_type) {
                 continue;
@@ -574,10 +599,29 @@ impl ProjectionEngine {
                 projection.name()
             );
             match projection.checkpoint_target() {
-                Some(target) => {
-                    self.process_checkpointed(projection.as_ref(), target, event)
-                        .await?
-                }
+                Some(target) => match self
+                    .process_checkpointed(projection.as_ref(), target, event)
+                    .await
+                {
+                    Err(ProjectionError::VersionAhead {
+                        name,
+                        stored,
+                        current,
+                    }) if on_ahead == OnVersionAhead::Skip => {
+                        tracing::warn!(
+                            projection = %name,
+                            aggregate_type = %event.aggregate_type,
+                            aggregate_id = %event.aggregate_id,
+                            sequence = event.sequence,
+                            stored_version = stored,
+                            projector_version = current,
+                            "skipping an event for a projection a newer projector version owns; \
+                             nothing was written, and an up-to-date instance's startup catch-up \
+                             applies it (after a rollback, set ARC_PROJECTIONS_REBUILD)"
+                        );
+                    }
+                    result => result?,
+                },
                 None => projection
                     .handle_authoritative(event, self.event_store.as_ref())
                     .await
@@ -609,10 +653,14 @@ impl ProjectionEngine {
                 .checkpoint(&key)
                 .await
                 .map_err(|e| handle_failed(projection, event, e))?;
-            if let Some(cp) = checkpoint.filter(|cp| cp.version > version) {
+            if let Some(stored) = stored_version(&tx, projection.name(), checkpoint)
+                .await
+                .map_err(|e| handle_failed(projection, event, e))?
+                .filter(|stored| *stored > version)
+            {
                 return Err(ProjectionError::VersionAhead {
                     name: projection.name().to_string(),
-                    stored: cp.version,
+                    stored,
                     current: version,
                 });
             }
@@ -735,6 +783,23 @@ impl ProjectionEngine {
     ///   repeated conflicts are recorded as failures; nothing partial is ever
     ///   committed.
     pub async fn sync_all(&self) -> ProjectionResult<SyncReport> {
+        self.sync_all_with(&ForcedRebuild::None).await
+    }
+
+    /// [`Self::sync_all`], first rebuilding the projections `forced` selects
+    /// whatever their checkpoints say. A selected checkpointed projection
+    /// gets an atomic rebuild with [`ResetCondition::Always`]: its rows and
+    /// checkpoints are replaced, also ones written by a newer projector
+    /// version, and the marker is written at the running version; then it
+    /// catches up as usual. This is the recovery after rolling a projector
+    /// back to an older version (`arc serve` reads the selection from
+    /// `ARC_PROJECTIONS_REBUILD`). A forced rebuild that fails returns `Err`:
+    /// the operator asked for it, so the start must not look healthy without
+    /// it. Names that match no registered projection are ignored here; the
+    /// caller checks them across all its engines (see
+    /// [`ForcedRebuild::unknown`]). A non-checkpointed projection is cleared
+    /// and replayed at every sync anyway.
+    pub async fn sync_all_with(&self, forced: &ForcedRebuild) -> ProjectionResult<SyncReport> {
         self.ensure_unique_names()?;
         let mut report = SyncReport::default();
 
@@ -774,7 +839,7 @@ impl ProjectionEngine {
             let Some(target) = projection.checkpoint_target() else {
                 continue;
             };
-            self.sync_checkpointed(projection.as_ref(), target, &mut report)
+            self.sync_checkpointed(projection.as_ref(), target, forced, &mut report)
                 .await?;
         }
         Ok(report)
@@ -784,10 +849,25 @@ impl ProjectionEngine {
         &self,
         projection: &dyn Projection,
         target: CheckpointTarget<'_>,
+        forced: &ForcedRebuild,
         report: &mut SyncReport,
     ) -> ProjectionResult<()> {
         let name = projection.name();
         let version = projection.version();
+        if forced.includes(name) {
+            tracing::warn!(
+                projection = name,
+                version,
+                "forced rebuild selected; replacing every row and checkpoint at the running version"
+            );
+            self.rebuild_checkpointed(projection, target, ResetCondition::Always)
+                .await
+                .map_err(|error| match error {
+                    RebuildError::Read(error) | RebuildError::Apply(error) => error,
+                })?;
+            report.rebuilt.push(name.to_string());
+            return self.catch_up_checkpointed(projection, target, report).await;
+        }
         let state = target
             .store
             .projection_checkpoints(name)
@@ -830,7 +910,18 @@ impl ProjectionEngine {
                 }
             }
         }
+        self.catch_up_checkpointed(projection, target, report).await
+    }
 
+    /// Sync step 4: catch every aggregate up from its checkpoint, each in its
+    /// own commit.
+    async fn catch_up_checkpointed(
+        &self,
+        projection: &dyn Projection,
+        target: CheckpointTarget<'_>,
+        report: &mut SyncReport,
+    ) -> ProjectionResult<()> {
+        let name = projection.name();
         let handles = projection.handles();
         let events = self
             .event_store
@@ -911,10 +1002,14 @@ impl ProjectionEngine {
                 .checkpoint(key)
                 .await
                 .map_err(|e| ProjectionError::read_model_error(projection.name(), e.to_string()))?;
-            if let Some(cp) = checkpoint.filter(|cp| cp.version > version) {
+            if let Some(stored) = stored_version(&tx, projection.name(), checkpoint)
+                .await
+                .map_err(|e| ProjectionError::read_model_error(projection.name(), e.to_string()))?
+                .filter(|stored| *stored > version)
+            {
                 return Err(ProjectionError::VersionAhead {
                     name: projection.name().to_string(),
-                    stored: cp.version,
+                    stored,
                     current: version,
                 });
             }
@@ -1143,6 +1238,73 @@ impl ProjectionEngine {
     }
 }
 
+/// Projections [`ProjectionEngine::sync_all_with`] rebuilds whatever their
+/// checkpoints say. `arc serve` reads it from `ARC_PROJECTIONS_REBUILD`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ForcedRebuild {
+    /// No forced rebuild: [`ProjectionEngine::sync_all`].
+    #[default]
+    None,
+    /// Every registered projection.
+    All,
+    /// The projections with these names.
+    Named(BTreeSet<String>),
+}
+
+impl ForcedRebuild {
+    /// Parse a comma-separated list of projection names, or `all`. Names are
+    /// trimmed and empty items ignored; an empty or blank value selects
+    /// nothing. `all` anywhere in the list selects every projection.
+    ///
+    /// ```
+    /// use arc_core::projection::ForcedRebuild;
+    ///
+    /// assert_eq!(ForcedRebuild::parse(""), ForcedRebuild::None);
+    /// assert_eq!(ForcedRebuild::parse(" all "), ForcedRebuild::All);
+    /// let named = ForcedRebuild::parse("UserProjector, OrderList,");
+    /// assert!(named.includes("UserProjector") && named.includes("OrderList"));
+    /// assert!(!named.includes("Other"));
+    /// ```
+    pub fn parse(value: &str) -> Self {
+        let names: BTreeSet<String> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        if names.is_empty() {
+            ForcedRebuild::None
+        } else if names.contains("all") {
+            ForcedRebuild::All
+        } else {
+            ForcedRebuild::Named(names)
+        }
+    }
+
+    /// Whether the projection called `name` is selected.
+    pub fn includes(&self, name: &str) -> bool {
+        match self {
+            ForcedRebuild::None => false,
+            ForcedRebuild::All => true,
+            ForcedRebuild::Named(names) => names.contains(name),
+        }
+    }
+
+    /// The selected names that are not in `registered`, sorted. Always empty
+    /// for `None` and `All`.
+    pub fn unknown<'a>(&self, registered: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let ForcedRebuild::Named(names) = self else {
+            return Vec::new();
+        };
+        let registered: HashSet<&str> = registered.into_iter().collect();
+        names
+            .iter()
+            .filter(|name| !registered.contains(name.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Outcome of [`ProjectionEngine::sync_all`].
 #[derive(Debug, Default)]
 pub struct SyncReport {
@@ -1190,6 +1352,33 @@ fn handle_failed(
     )
 }
 
+/// The projector version a write for an aggregate is checked against: its
+/// checkpoint's, or, for an aggregate with no checkpoint yet, the
+/// projection marker's (`None` when neither exists). A new row must not be
+/// written at an older version than the projection was last rebuilt at.
+async fn stored_version(
+    tx: &ReadModelTransaction<'_>,
+    projection: &str,
+    checkpoint: Option<Checkpoint>,
+) -> crate::read_model_store::ReadModelResult<Option<i64>> {
+    if let Some(cp) = checkpoint {
+        return Ok(Some(cp.version));
+    }
+    Ok(tx
+        .checkpoint(&CheckpointKey::projection_marker(projection))
+        .await?
+        .map(|marker| marker.version))
+}
+
+/// What [`ProjectionEngine::process_with`] does with a `VersionAhead`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnVersionAhead {
+    /// Return it (retrying delivery paths).
+    Fail,
+    /// Log it and go on with the other projections (in-process live path).
+    Skip,
+}
+
 /// Group events by aggregate, keeping the order of first appearance.
 fn group_by_aggregate(events: Vec<Event>) -> Vec<((String, String), Vec<Event>)> {
     let mut groups: Vec<((String, String), Vec<Event>)> = Vec::new();
@@ -1214,7 +1403,9 @@ fn group_by_aggregate(events: Vec<Event>) -> Vec<((String, String), Vec<Event>)>
 /// Adapter that lets a [`ProjectionEngine`] subscribe to an
 /// [`EventBus`](crate::event_bus::EventBus). Wraps the engine in an
 /// [`EventHandler`] that routes every relevant event through
-/// [`ProjectionEngine::process`]. The engine stays accessible from outside
+/// [`ProjectionEngine::process_live`], so a projection owned by a newer
+/// projector version never fails a command whose events are already stored.
+/// The engine stays accessible from outside
 /// (e.g. for `rebuild_all`) via the same [`Arc`].
 ///
 /// Lives in `arc-core` because the adapter needs nothing app-specific —
@@ -1239,7 +1430,7 @@ impl EventHandler for ProjectionEngineHandler {
 
     async fn handle(&self, event: &Event) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.engine
-            .process(event)
+            .process_live(event)
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })
     }
@@ -1829,6 +2020,90 @@ mod tests {
         ));
         assert_eq!(fixture.applied(), 0);
         assert!(fixture.store.list("counted").await.unwrap().is_empty());
+    }
+
+    /// Collects formatted log lines for one test (current-thread runtime).
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_in_process_handler_skips_a_newer_projection_with_a_warning() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created"), event("a", 2, "Renamed")]);
+        fixture.store.set_checkpoint(
+            checkpoint_key("a"),
+            Checkpoint {
+                version: 2,
+                last_sequence: 1,
+            },
+        );
+        let mut engine = fixture.engine(1, None);
+        let second = Arc::new(InMemoryReadModelStore::new());
+        engine.register(make_projection(
+            "Second",
+            vec!["Renamed".into()],
+            second.clone(),
+        ));
+        let handler = ProjectionEngineHandler::new(Arc::new(engine));
+
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let result = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            handler.handle(&event("a", 2, "Renamed")).await
+        };
+
+        result.expect("the in-process path must not fail the command");
+        assert_eq!(fixture.applied(), 0, "the newer projection is skipped");
+        assert!(fixture.store.list("counted").await.unwrap().is_empty());
+        assert_eq!(
+            fixture.store.checkpoints_of("Counting"),
+            vec![(
+                checkpoint_key("a"),
+                Checkpoint {
+                    version: 2,
+                    last_sequence: 1,
+                }
+            )],
+            "its checkpoint is unchanged"
+        );
+        assert_eq!(
+            second.list("test_table").await.unwrap().len(),
+            1,
+            "the other projections still get the event"
+        );
+        let text = logs.text();
+        assert!(text.contains("WARN"), "{text}");
+        for needle in [
+            "projection=Counting",
+            "aggregate_type=Item",
+            "aggregate_id=a",
+            "sequence=2",
+            "stored_version=2",
+            "projector_version=1",
+        ] {
+            assert!(text.contains(needle), "missing {needle}: {text}");
+        }
     }
 
     #[tokio::test]

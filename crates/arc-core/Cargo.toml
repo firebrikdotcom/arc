@@ -36,6 +36,7 @@ test-utils = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+tracing-subscriber.workspace = true
 
 [[test]]
 name = "projection_checkpoints"

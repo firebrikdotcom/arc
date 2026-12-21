@@ -21,7 +21,7 @@ use arc_core::command_bus::{CommandBus, SnapshotPolicy};
 #[cfg(feature = "nats")]
 use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
-use arc_core::projection::{ProjectionEngine, ProjectionEngineHandler, SyncReport};
+use arc_core::projection::{ForcedRebuild, ProjectionEngine, ProjectionEngineHandler, SyncReport};
 use arc_core::session::SessionStore;
 #[cfg(feature = "nats")]
 use arc_es_nats::NatsEventBus;
@@ -101,10 +101,78 @@ fn log_sync_report(aggregate_type: &str, report: &SyncReport) {
     }
 }
 
+/// Operator switch: projections to rebuild at startup whatever their
+/// checkpoints say (comma-separated names, or `all`).
+pub(crate) const PROJECTIONS_REBUILD_ENV: &str = "ARC_PROJECTIONS_REBUILD";
+
+/// Read [`PROJECTIONS_REBUILD_ENV`] and check every name it lists against the
+/// projections registered across all aggregates. An unknown name fails
+/// startup before any database connection.
+pub(crate) fn forced_rebuild_from_env<'a>(
+    registered: impl IntoIterator<Item = &'a str>,
+) -> io::Result<ForcedRebuild> {
+    let forced = env::var(PROJECTIONS_REBUILD_ENV)
+        .map(|value| ForcedRebuild::parse(&value))
+        .unwrap_or_default();
+    let registered: Vec<&str> = registered.into_iter().collect();
+    let unknown = forced.unknown(registered.iter().copied());
+    if !unknown.is_empty() {
+        let mut known = registered;
+        known.sort_unstable();
+        known.dedup();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{PROJECTIONS_REBUILD_ENV} names unknown projection(s): {}; registered projections: {} \
+                 (or use `all`)",
+                unknown.join(", "),
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+        ));
+    }
+    if forced != ForcedRebuild::None {
+        warn!(
+            selection = ?forced,
+            "{PROJECTIONS_REBUILD_ENV} is set: the selected projections are rebuilt at every \
+             start until it is removed"
+        );
+    }
+    Ok(forced)
+}
+
+/// Apply [`PROJECTIONS_REBUILD_ENV`] to a caller-supplied stack, whose
+/// startup sync is otherwise the caller's: force-rebuild each selected
+/// projection of its engine. A failure fails startup.
+pub(crate) async fn force_supplied_rebuilds(
+    aggregate_type: &str,
+    engine: &ProjectionEngine,
+    forced: &ForcedRebuild,
+) -> io::Result<()> {
+    for name in engine
+        .projection_names()
+        .into_iter()
+        .filter(|name| forced.includes(name))
+    {
+        engine.rebuild_projection(&name).await.map_err(|error| {
+            io::Error::other(format!(
+                "forced rebuild of projection {name} failed at startup for aggregate \
+                 {aggregate_type}: {error}"
+            ))
+        })?;
+        info!(aggregate_type, projection = %name, "Forced projection rebuild finished");
+    }
+    Ok(())
+}
+
 /// Build the typed runtime for one aggregate registration.
 pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     projectors: Vec<ProjectorReg>,
     snapshot_policy: Option<SnapshotPolicy>,
+    forced: ForcedRebuild,
 ) -> io::Result<BuiltAggregateRuntime> {
     // Validated by `ArcAppBuilder::serve` before any registration is built.
     let database = DatabaseConfig::from_env()?;
@@ -125,12 +193,17 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     // a projector version bump and catches up events Benthos dead-lettered.
     // Benthos deliveries that arrive meanwhile are safe: every write is a
     // checkpoint compare-and-set, and a reset refuses to run twice.
-    let report = projection_engine.sync_all().await.map_err(|error| {
-        io::Error::other(format!(
-            "projection sync failed at startup for aggregate {}: {error}",
-            A::aggregate_type()
-        ))
-    })?;
+    // Projections named in ARC_PROJECTIONS_REBUILD are rebuilt first, at the
+    // running version, replacing newer rows (the rollback recovery).
+    let report = projection_engine
+        .sync_all_with(&forced)
+        .await
+        .map_err(|error| {
+            io::Error::other(format!(
+                "projection sync failed at startup for aggregate {}: {error}",
+                A::aggregate_type()
+            ))
+        })?;
     log_sync_report(A::aggregate_type(), &report);
 
     let event_bus_mode = event_bus_mode();
@@ -231,6 +304,12 @@ pub(crate) async fn run(
     plugin_app_data: Vec<Arc<AppDataFn>>,
     ui_registry: Option<Arc<UiRegistry>>,
 ) -> io::Result<()> {
+    // Before any connection: an unknown name must not get as far as a sync.
+    let forced = forced_rebuild_from_env(
+        registrations
+            .iter()
+            .flat_map(AggregateRegistration::projection_names),
+    )?;
     let security_headers = crate::http::middlewares::security_headers::SecurityHeaders::from_env()?;
     // A non-secret process marker lets test/operations clients prove they
     // reached the instance they launched, rather than an old listener.
@@ -311,7 +390,12 @@ pub(crate) async fn run(
             "Registering aggregate runtime"
         );
         aggregate_runtimes.push(
-            (registration.build)(registration.projectors, registration.snapshot_policy).await?,
+            (registration.build)(
+                registration.projectors,
+                registration.snapshot_policy,
+                forced.clone(),
+            )
+            .await?,
         );
     }
     let aggregate_runtimes = Arc::new(aggregate_runtimes);
@@ -725,6 +809,145 @@ mod tests {
             .unwrap();
         let command_bus = CommandBus::<A>::new(Box::new(event_store), Box::new(bus));
         BuiltAggregateRuntime::new(Arc::new(command_bus), read_model_store, engine)
+    }
+
+    /// A newer projector rebuilt `products_view` (marker at version 2) and
+    /// then this version-1 instance was started: in-process commands must
+    /// still succeed, and `ARC_PROJECTIONS_REBUILD` recovers the projection.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_newer_projection_does_not_fail_commands_and_the_switch_rebuilds_it() {
+        use arc_core::read_model_store::{
+            CheckpointKey, ProjectionReset, ReadModelBatch, ResetCondition,
+        };
+        let event_store = InMemoryEventStore::new();
+        let read_models = Arc::new(InMemoryReadModelStore::new());
+        read_models
+            .commit_batch(ReadModelBatch {
+                reset: Some(ProjectionReset {
+                    projection: "products_view".into(),
+                    table: "products_view".into(),
+                    version: 2,
+                    condition: ResetCondition::Always,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut engine = ProjectionEngine::new(Box::new(event_store.clone()));
+        engine.register_projector(
+            Box::new(RecordingProjector {
+                event_type: "ProductCreated",
+                table: "products_view",
+            }),
+            read_models.clone(),
+            "products_view",
+        );
+        let engine = Arc::new(engine);
+        let mut bus = InProcessEventBus::new();
+        bus.subscribe(Box::new(ProjectionEngineHandler::new(engine.clone())))
+            .await
+            .unwrap();
+        let commands =
+            CommandBus::<ProductAggregate>::new(Box::new(event_store.clone()), Box::new(bus));
+
+        commands
+            .dispatch(
+                CreateProduct { id: "p1".into() },
+                CommandContext::for_actor("test"),
+            )
+            .await
+            .expect("the event is stored, so the command must succeed");
+        assert_eq!(
+            event_store
+                .load_stream("Product", "p1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(read_models
+            .get("products_view", "p1")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            read_models
+                .checkpoint(&CheckpointKey::new("products_view", "Product", "p1"))
+                .await
+                .unwrap(),
+            None
+        );
+
+        std::env::set_var(PROJECTIONS_REBUILD_ENV, " products_view ");
+        let forced = forced_rebuild_from_env(["products_view"]);
+        std::env::remove_var(PROJECTIONS_REBUILD_ENV);
+        let report = engine.sync_all_with(&forced.unwrap()).await.unwrap();
+        assert_eq!(report.rebuilt, vec!["products_view".to_string()]);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(read_models
+            .get("products_view", "p1")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            read_models
+                .checkpoint_versions("products_view")
+                .await
+                .unwrap(),
+            Some((1, 1))
+        );
+
+        commands
+            .dispatch(
+                CreateProduct { id: "p2".into() },
+                CommandContext::for_actor("test"),
+            )
+            .await
+            .unwrap();
+        assert!(read_models
+            .get("products_view", "p2")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[actix_web::test]
+    #[serial_test::serial]
+    async fn an_unknown_projection_in_the_rebuild_switch_fails_startup() {
+        std::env::set_var("DATABASE_DRIVER", "sqlite");
+        std::env::set_var("DATABASE_URL", "rebuild-switch-never-created.sqlite");
+        std::env::set_var(PROJECTIONS_REBUILD_ENV, "products_view,Nope");
+        let error = crate::ArcApp::builder()
+            .register_aggregate::<ProductAggregate>()
+            .register_projector(
+                RecordingProjector {
+                    event_type: "ProductCreated",
+                    table: "products_view",
+                },
+                "products_view",
+            )
+            .register_routes(|_| {})
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        for key in ["DATABASE_DRIVER", "DATABASE_URL", PROJECTIONS_REBUILD_ENV] {
+            std::env::remove_var(key);
+        }
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "ARC_PROJECTIONS_REBUILD names unknown projection(s): Nope; registered projections: \
+             products_view (or use `all`)"
+        );
+        assert!(!std::path::Path::new("rebuild-switch-never-created.sqlite").exists());
+
+        for value in ["", " , ", "all", "products_view"] {
+            std::env::set_var(PROJECTIONS_REBUILD_ENV, value);
+            let parsed = forced_rebuild_from_env(["products_view"]);
+            std::env::remove_var(PROJECTIONS_REBUILD_ENV);
+            parsed.unwrap_or_else(|error| panic!("{value:?}: {error}"));
+        }
     }
 
     #[post("/products")]
