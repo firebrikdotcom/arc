@@ -791,11 +791,13 @@ fn load_after_checkpoints_page(
 /// results concatenated, so the result is ordered by id as a single read's.
 ///
 /// Correctness does not depend on ids being commit order: an event committed
-/// below a range already read is missed by this pass only, and the engine
-/// catches it up from the checkpoint (the gap rule when a later event of its
-/// aggregate was read, else the next pass), exactly as for a single read that
-/// started before that commit. The checkpoint join is evaluated per range, so
-/// a checkpoint advanced meanwhile can only drop events already applied.
+/// below a range already read is missed by this read only. The checkpoint
+/// join is evaluated per range, so one aggregate's rows can be filtered
+/// against different checkpoints and the result can have holes. Neither
+/// matters: the engine uses this read only to pick aggregates with pending
+/// events and loads each one's events again from its checkpoint before
+/// applying them (an aggregate with no event in this read waits for the next
+/// pass, its checkpoint unmoved).
 fn read_after_checkpoints_paged(
     conn: &mut SqliteConnection,
     gate: &file_gate::FileGate,
@@ -2157,6 +2159,201 @@ mod tests {
             [("d", 1), ("b", 2), ("c", 2), ("a", 4), ("c", 3), ("b", 4)]
                 .map(|(id, sequence)| (id.to_string(), sequence))
         );
+    }
+
+    /// Records each applied sequence and writes one row per aggregate.
+    #[derive(Clone)]
+    struct Recorder {
+        table: String,
+        applied: Arc<std::sync::Mutex<Vec<(String, i64)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl arc_core::projection::Projector for Recorder {
+        fn name(&self) -> &str {
+            "Hole"
+        }
+        fn handles(&self) -> Vec<String> {
+            vec!["Created".to_string()]
+        }
+        fn version(&self) -> i64 {
+            1
+        }
+        async fn apply(
+            &self,
+            event: &Event,
+            store: &dyn arc_core::read_model_store::ReadModelStore,
+        ) -> arc_core::projection::ProjectionResult<()> {
+            self.applied
+                .lock()
+                .unwrap()
+                .push((event.aggregate_id.clone(), event.sequence));
+            store
+                .upsert(arc_core::read_model_store::Upsert::new(
+                    &self.table,
+                    &event.aggregate_id,
+                    json!({"id": event.aggregate_id, "version": event.sequence}),
+                ))
+                .await
+                .map_err(|e| arc_core::projection::ProjectionError::other(e.to_string()))
+        }
+    }
+
+    /// Each range of the paged catch-up read is filtered against the
+    /// checkpoint as it is then. Range 1 reads `a` 6 and 7 at checkpoint 5;
+    /// the live path then applies 8 to 11 (checkpoint 11), so range 2 returns
+    /// only 12; a reset that read the log before range 1 then lowers the
+    /// checkpoint back to 5 before the catch-up commits. The catch-up must
+    /// apply 6 to 12 and end at 12, not apply 6, 7 and 12 and skip 8 to 11.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_moved_between_pages_skips_no_event_of_the_aggregate() {
+        use arc_core::projection::ProjectionEngine;
+        use arc_core::read_model_store::{
+            Checkpoint, CheckpointKey, CheckpointWrite, ProjectionReset, ReadModelBatch,
+            ReadModelStore, ResetCondition, RowOp, Upsert,
+        };
+        use diesel::connection::SimpleConnection;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = std::env::temp_dir().join(format!("arc-hole-{}.sqlite", Uuid::new_v4()));
+        let _cleanup = RemoveDatabase(path.clone());
+        let url = path.to_str().unwrap().to_string();
+        {
+            let mut conn = SqliteConnection::establish(&url).unwrap();
+            crate::test_support::migrate(&mut conn);
+            conn.batch_execute(
+                "CREATE TABLE hole_view (id TEXT NOT NULL PRIMARY KEY, \
+                 version BIGINT NOT NULL, data TEXT NOT NULL)",
+            )
+            .unwrap();
+        }
+        let table = "hole_view".to_string();
+        let events = SqliteEventStore::new(&url).await.unwrap();
+        let rm: Arc<dyn ReadModelStore> = Arc::new(SqliteReadModelStore::new(&url).await.unwrap());
+        let append = |id: &'static str, sequences: std::ops::RangeInclusive<i64>| {
+            let events = events.clone();
+            async move {
+                for sequence in sequences {
+                    let check = if sequence == 1 {
+                        VersionCheck::New
+                    } else {
+                        VersionCheck::Expected(sequence - 1)
+                    };
+                    let event = stamped_event("Item", id, sequence, "Created", json!({}));
+                    events
+                        .append_to("Item", id, check, vec![event])
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let engine_with = |store: SqliteEventStore, recorder: Recorder| {
+            let mut engine = ProjectionEngine::new(Box::new(store));
+            engine.register_projector(Box::new(recorder), rm.clone(), table.clone());
+            engine
+        };
+        let recorder = |table: &str| Recorder {
+            table: table.to_string(),
+            applied: Arc::default(),
+        };
+        append("a", 1..=5).await;
+        let startup = engine_with(events.clone(), recorder(&table));
+        let report = startup.sync_all().await.unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        append("a", 6..=12).await;
+        // `z` far past `a`'s ids, so the read has a third range after `a`'s.
+        append("z", 1..=1).await;
+        exec_sql(
+            &events,
+            "UPDATE events SET id = 20 WHERE aggregate_id = 'z'".into(),
+        )
+        .await;
+        let key = CheckpointKey::new("Hole", "Item", "a");
+        let checkpoint = |rm: Arc<dyn ReadModelStore>| {
+            let key = key.clone();
+            async move {
+                rm.checkpoint(&key)
+                    .await
+                    .unwrap()
+                    .map(|cp| cp.last_sequence)
+            }
+        };
+        assert_eq!(checkpoint(rm.clone()).await, Some(5));
+
+        let live = Arc::new(engine_with(events.clone(), recorder(&table)));
+        let pages = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let (events, live, rm, pages, table, key) = (
+                events.clone(),
+                live.clone(),
+                rm.clone(),
+                pages.clone(),
+                table.clone(),
+                key.clone(),
+            );
+            Arc::new(move || {
+                let runtime = tokio::runtime::Handle::current();
+                match pages.fetch_add(1, Ordering::SeqCst) {
+                    // After range 1: the live path applies 8 to 11.
+                    0 => runtime.block_on(async {
+                        for sequence in 8..=11 {
+                            let event = events
+                                .load_event("Item", "a", sequence)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            live.process(&event).await.unwrap();
+                        }
+                    }),
+                    // After range 2: a reset that had read `a` up to 5.
+                    1 => runtime.block_on(async {
+                        rm.commit_batch(ReadModelBatch {
+                            reset: Some(ProjectionReset {
+                                projection: "Hole".to_string(),
+                                table: table.clone(),
+                                version: 1,
+                                condition: ResetCondition::Always,
+                            }),
+                            checkpoints: vec![CheckpointWrite {
+                                key: key.clone(),
+                                expected: None,
+                                next: Checkpoint {
+                                    version: 1,
+                                    last_sequence: 5,
+                                },
+                            }],
+                            ops: vec![RowOp::Upsert(Upsert::new(
+                                &table,
+                                "a",
+                                json!({"id": "a", "version": 5}),
+                            ))],
+                        })
+                        .await
+                        .unwrap();
+                    }),
+                    _ => {}
+                }
+            }) as Arc<dyn Fn() + Send + Sync>
+        };
+        let paged = SqliteEventStore::new(&url)
+            .await
+            .unwrap()
+            .with_projection_paging(7, Some(hook));
+        let catching_up = recorder(&table);
+        let report = engine_with(paged, catching_up.clone())
+            .catch_up_all()
+            .await
+            .unwrap();
+        assert_eq!(pages.load(Ordering::SeqCst), 2, "the read had three ranges");
+        assert_eq!(checkpoint(rm.clone()).await, Some(12));
+        assert!(report.failures.is_empty(), "{report:?}");
+        let expected: Vec<(String, i64)> = (6..=12)
+            .map(|sequence| ("a".to_string(), sequence))
+            .chain([("z".to_string(), 1)])
+            .collect();
+        assert_eq!(*catching_up.applied.lock().unwrap(), expected);
+        assert_eq!(report.caught_up_events, 8, "a 6 to 12 and z 1");
+        let row = rm.get(&table, "a").await.unwrap().unwrap();
+        assert_eq!(row["version"], 12);
     }
 
     #[derive(QueryableByName)]

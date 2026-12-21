@@ -1156,11 +1156,14 @@ pub async fn an_empty_projection_is_built_once<B: Backend>(b: B) {
 /// An event store that, on the first catch-up read, returns only events past
 /// each aggregate's checkpoint (as the SQL stores do) and then lowers those
 /// checkpoints with `lower`, like a concurrent reset committing between the
-/// read and the catch-up transaction.
+/// read and the catch-up transaction. Every catch-up read also leaves out the
+/// `(aggregate id, sequence)` events in `hide`, as a paged read whose ranges
+/// were filtered against different checkpoints can.
 pub struct LoweringEvents<E> {
     inner: E,
     read_models: Rm,
     lower: Mutex<Option<ReadModelBatch>>,
+    hide: Vec<(String, i64)>,
 }
 
 #[async_trait]
@@ -1225,6 +1228,11 @@ impl<E: EventStore> EventStore for LoweringEvents<E> {
         let ProjectionRead::AfterCheckpoints { projection } = read else {
             return Ok(events);
         };
+        events.retain(|event| {
+            !self
+                .hide
+                .contains(&(event.aggregate_id.clone(), event.sequence))
+        });
         let Some(lower) = self.lower.lock().unwrap().take() else {
             return Ok(events);
         };
@@ -1288,6 +1296,7 @@ pub async fn catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered<
         inner: events.clone(),
         read_models: rm.clone(),
         lower: Mutex::new(Some(lower)),
+        hide: Vec::new(),
     };
     let probe = c.probe(1);
     let mut engine = ProjectionEngine::new(Box::new(lowering));
@@ -1302,6 +1311,41 @@ pub async fn catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered<
     );
     assert_eq!(report.caught_up_events, 3);
     assert_eq!(c.cp(&rm, "a").await, Some((1, 5)));
+}
+
+// Round 7: a catch-up read with a hole in the middle of an aggregate's events
+// past its checkpoint (a paged read's ranges filtered against different
+// checkpoints). The read only selects the aggregate; its events are reloaded
+// from the checkpoint, so the hidden ones are applied and the checkpoint never
+// moves past an event that was not.
+pub async fn catch_up_reloads_an_aggregate_whose_read_has_a_hole<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let (events, rm, _) = c.synced(1).await;
+    c.append(
+        &events,
+        "a",
+        &[(4, 'r'), (5, 'r'), (6, 'r'), (7, 'r'), (8, 'r'), (9, 'r')],
+    )
+    .await;
+    let holey = LoweringEvents {
+        inner: events.clone(),
+        read_models: rm.clone(),
+        lower: Mutex::new(None),
+        hide: names(&[("a", 6), ("a", 7)]),
+    };
+    let probe = c.probe(1);
+    let mut engine = ProjectionEngine::new(Box::new(holey));
+    engine.register_projector(Box::new(probe.clone()), rm.clone(), c.table.clone());
+    let report = engine.catch_up_all().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(
+        probe.applied(),
+        names(&[("a", 4), ("a", 5), ("a", 6), ("a", 7), ("a", 8), ("a", 9)]),
+        "the events missing from the read are loaded and applied in order"
+    );
+    assert_eq!(report.caught_up_events, 6);
+    assert_eq!(c.cp(&rm, "a").await, Some((1, 9)));
+    assert_eq!(engine.catch_up_all().await.unwrap().caught_up_events, 0);
 }
 
 // Review F6 and criterion 21: a handled event past the checkpoint retyped to
@@ -1696,6 +1740,7 @@ macro_rules! all_checkpoint_tests {
             a_live_write_after_a_failed_first_rebuild_still_rebuilds,
             an_empty_projection_is_built_once,
             catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered,
+            catch_up_reloads_an_aggregate_whose_read_has_a_hole,
             a_handled_event_retyped_past_a_checkpoint_fails_sync,
             the_in_process_live_path_skips_an_aggregate_a_newer_projector_owns,
             a_forced_rebuild_recovers_a_rolled_back_projector,

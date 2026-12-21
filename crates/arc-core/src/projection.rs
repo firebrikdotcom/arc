@@ -1023,8 +1023,7 @@ impl ProjectionEngine {
             )
             .await
             .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
-        for ((aggregate_type, aggregate_id), mut stream) in group_by_aggregate(events) {
-            stream.sort_by_key(|event| event.sequence);
+        for ((aggregate_type, aggregate_id), stream) in group_by_aggregate(events) {
             let key = CheckpointKey::new(name, &aggregate_type, &aggregate_id);
             match self
                 .catch_up_aggregate(projection, target, &key, &handles, &stream)
@@ -1076,6 +1075,10 @@ impl ProjectionEngine {
 
     /// Apply one aggregate's events past its checkpoint and advance the
     /// checkpoint, in one commit. Returns how many events were applied.
+    ///
+    /// `stream` is this aggregate's part of the catch-up read; it only decides
+    /// whether there is anything to apply. The events applied are loaded from
+    /// the store from the checkpoint read in the same attempt.
     async fn catch_up_aggregate(
         &self,
         projection: &dyn Projection,
@@ -1106,33 +1109,27 @@ impl ProjectionEngine {
                 });
             }
             let last = checkpoint.map_or(0, |cp| cp.last_sequence);
-            let mut pending: Vec<Event> = stream
+            if !stream
                 .iter()
-                .filter(|event| event.sequence > last && handles.contains(&event.event_type))
-                .cloned()
-                .collect();
-            if pending
-                .first()
-                .is_some_and(|first| first.sequence > last + 1)
+                .any(|event| event.sequence > last && handles.contains(&event.event_type))
             {
-                // The stream was read past a checkpoint that is now lower (a
-                // concurrent reset rewrote it): load the events in between,
-                // as the live path's gap rule does, so none is skipped.
-                let mut missing = self
-                    .event_store
-                    .load_stream_from(&key.aggregate_type, &key.aggregate_id, last + 1)
-                    .await
-                    .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
-                let first_read = pending[0].sequence;
-                missing.retain(|stored| {
-                    stored.sequence > last
-                        && stored.sequence < first_read
-                        && handles.contains(&stored.event_type)
-                });
-                missing.sort_by_key(|stored| stored.sequence);
-                missing.append(&mut pending);
-                pending = missing;
+                return Ok(0);
             }
+            // The read only says that this aggregate has events to apply. Its
+            // rows were filtered against the checkpoint as it was when they
+            // were read (a paged read, per range), and the checkpoint may have
+            // moved since: live writes advance it, a concurrent reset lowers
+            // it. So the events applied are loaded again, with the store's
+            // integrity checks, from the checkpoint this commit is
+            // conditional on: none between it and the last applied one can be
+            // skipped.
+            let mut pending = self
+                .event_store
+                .load_stream_from(&key.aggregate_type, &key.aggregate_id, last + 1)
+                .await
+                .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
+            pending.retain(|event| event.sequence > last && handles.contains(&event.event_type));
+            pending.sort_by_key(|event| event.sequence);
             let Some(last_applied) = pending.last().map(|event| event.sequence) else {
                 return Ok(0);
             };

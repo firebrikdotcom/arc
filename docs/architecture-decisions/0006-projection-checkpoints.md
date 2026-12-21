@@ -503,13 +503,19 @@ table `T`, and `es` the engine's event store.
    (`Err` makes `sync_all` return `Err`). Group by aggregate, keeping the
    order of first appearance, each group sorted by `sequence`. Per aggregate,
    up to 3 attempts: `tx = begin`, `cp = tx.checkpoint(key)`; if
-   `cp.version > V`, record a `VersionAhead` failure and move on; apply with
-   `apply_in` the events whose `sequence > cp.last_sequence` (all when no
-   row). If the first of them is past `cp.last_sequence + 1` (the read saw a
-   higher checkpoint that a concurrent reset has since lowered), first
-   `load_stream_from(type, id, cp.last_sequence + 1)` and apply the handled
-   events before it, as the live gap rule does; `advance_checkpoint { expected: cp, next: { cp.version or V, last
-   applied sequence } }`; `commit`. `Conflict`: retry from `begin`. After 3
+   `cp.version > V`, record a `VersionAhead` failure and move on. The read
+   only selects the aggregate: when none of its handled events in the read is
+   past `cp.last_sequence` (0 when no row), there is nothing to do. Otherwise
+   load `load_stream_from(type, id, cp.last_sequence + 1)` (with the store's
+   integrity checks) and apply with `apply_in` its handled events in sequence
+   order; `advance_checkpoint { expected: cp, next: { cp.version or V, last
+   applied sequence } }`; `commit`. The read's own rows are never applied:
+   they were filtered against the checkpoint as it was when they were read
+   (on SQLite per range), and live writes and a concurrent reset move it
+   meanwhile, so the read can lack events below `cp.last_sequence + 1` or in
+   the middle; applying it as read would move the checkpoint past events
+   never applied. The cost is one stream read per aggregate with pending
+   events. `Conflict`: retry from `begin`. After 3
    conflicts or any other error: record an aggregate-level failure and go on.
    Each aggregate commits on its own, so one bad event does not hold back the
    rest.
@@ -912,7 +918,10 @@ backend. "Apply count" means a counting test projector.
     events is rebuilt once, not at every sync, and two engines syncing it at
     once report at most one rebuild.
 25. Catch-up whose checkpoint was lowered by a concurrent reset after its
-    read applies the events in between instead of skipping them.
+    read applies the events in between instead of skipping them, and a read
+    with a hole in the middle of an aggregate's events (ranges filtered
+    against different checkpoints) still applies every handled event and ends
+    at the highest one.
 26. Rollback: with the marker and rows at `V+1`, a version-`V` engine's
     in-process path (`process_live`, `ProjectionEngineHandler`) returns `Ok`,
     logs a warning and writes nothing, and a command through `CommandBus`
@@ -978,7 +987,7 @@ and run on InMemory (`crates/arc-core/tests/projection_checkpoints.rs`), SQLite
 | 22 | `read_model_transaction_overlays_and_drops_cleanly`, `a_transaction_needs_a_store_with_checkpoint_support` |
 | 23 | `make check`, `make lint`, `cargo test --workspace --all-features` |
 | 24 | `a_live_write_after_a_failed_first_rebuild_still_rebuilds`, `an_empty_projection_is_built_once`; units `a_startup_reset_never_holds_over_a_newer_version`, `only_a_reset_may_write_the_projection_marker`, `a_reset_writes_the_marker_and_aggregate_reads_ignore_it` |
-| 25 | `catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered` (an event-store double lowers the checkpoint between the read and the catch-up commit) |
+| 25 | `catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered` (an event-store double lowers the checkpoint between the read and the catch-up commit), `catch_up_reloads_an_aggregate_whose_read_has_a_hole` (a double leaves events out of the middle of the read; InMemory, SQLite, Postgres); SQLite unit `a_checkpoint_moved_between_pages_skips_no_event_of_the_aggregate` (between ranges the live path advances the checkpoint, then a reset lowers it) |
 | 26 | `the_in_process_live_path_skips_an_aggregate_a_newer_projector_owns`, `a_forced_rebuild_recovers_a_rolled_back_projector`; unit `the_in_process_handler_skips_a_newer_projection_with_a_warning` (log captured); arc-web `a_newer_projection_does_not_fail_commands_and_the_switch_rebuilds_it`, `an_unknown_projection_in_the_rebuild_switch_fails_startup`; arc-app `a_delivery_for_a_newer_projection_is_retried_not_acknowledged` |
 | 27 | `a_new_aggregate_under_a_newer_marker_is_not_written`, and the arc-app 500 test above (its user has no checkpoint) |
 | 28 | `an_event_with_a_blank_stream_identity_is_refused`; unit `test_validate_audit_batch_rejects_a_blank_stream_identity` |
@@ -1046,13 +1055,14 @@ Where the implementation had to be more precise than the text above:
   scans to the end of the table. SQLite plans each range as `SEARCH events
   USING INDEX idx_events_type (event_type=? AND rowid>? AND rowid<?)`, so a
   small projection still reads only its own events. Correctness does not
-  depend on ids being commit order: an event committed meanwhile below a range
-  already read is missed by this pass only; the engine's checkpoint rules
-  catch it up (the gap rule in `catch_up_aggregate` when a later event of its
-  aggregate was read, otherwise the next pass, since the checkpoint has not
-  moved past it). The checkpoint join is evaluated per range, so a checkpoint
-  that another engine advanced meanwhile only drops events it already
-  applied. The integrity verifier keeps the last verified event per aggregate
+  depend on ids being commit order or on the checkpoint staying put: the
+  engine uses the read only to pick aggregates and loads each one's events
+  from its checkpoint in the catch-up transaction (step 4). An event
+  committed meanwhile below a range already read is applied then when a
+  later event of its aggregate was read, otherwise by the next pass, since
+  the checkpoint has not moved past it. The checkpoint join is evaluated per
+  range, so one aggregate's rows can be filtered against different
+  checkpoints; that leaves holes in the read, never in what is applied. The integrity verifier keeps the last verified event per aggregate
   across ranges, so the skipped-event chain check works when a predecessor
   was read in an earlier range. An empty log still runs one empty statement,
   so a missing table is reported as before. `All` (a rebuild's read, at
