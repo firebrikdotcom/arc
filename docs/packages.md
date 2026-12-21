@@ -1,6 +1,6 @@
 # Published Packages
 
-The latest published package version is **0.11.1**. Source version **0.11.1** packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
+The latest published package version is **0.11.2**. Source version **0.11.2** stops PostgreSQL schema setup from rebuilding the events stream index on every `migrate` and start, which blocked writes; 0.11.1 packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
 application entirely SQLite or entirely PostgreSQL, PostgreSQL support in `arc-auth-db`
 (`postgres` feature) and a PostgreSQL JWT session store;
 0.9.6 adds the `arc console` write helpers `dispatch` and `dispatch_with`;
@@ -17,10 +17,10 @@ adds the headless `arc-stack` and native `arc-ffi` adapters, and adds native And
 scaffolding with `arc new <name> --android`. Install the latest published CLI from crates.io:
 
 ```bash
-cargo install arc-web-cli --version 0.11.1 --locked --force
+cargo install arc-web-cli --version 0.11.2 --locked --force
 ```
 
-All fourteen matching 0.11.1 packages are published to crates.io. `arc-stack` and
+All fourteen matching 0.11.2 packages are published to crates.io. `arc-stack` and
 `arc-ffi` first joined the lockstep package set in 0.9.0. Generated
 applications resolve the same framework and authentication-plugin versions.
 Version 0.8.11 gives the generated admin layout a collapsible navigation rail
@@ -65,8 +65,8 @@ The CLI writes normal Cargo dependencies:
 
 ```toml
 [dependencies]
-arc-core = "0.11.1"
-arc-web = "0.11.1"
+arc-core = "0.11.2"
+arc-web = "0.11.2"
 ```
 
 You may create the same application manually, but then you must also supply the environment bootstrap, migrations, aggregate, routes, and runtime entry point that the CLI normally generates.
