@@ -4,9 +4,15 @@
 mod common;
 
 #[cfg(feature = "sqlite")]
+use arc_core::event::Event as ArcEvent;
+#[cfg(feature = "sqlite")]
 use arc_core::event_store::{EventStore, EventStoreError, VersionCheck};
 #[cfg(feature = "sqlite")]
-use arc_es_sqlite::SqliteEventStore;
+use arc_core::projection::{ProjectionEngine, ProjectionError, ProjectionResult, Projector};
+#[cfg(feature = "sqlite")]
+use arc_core::read_model_store::{CheckpointKey, ReadModelStore, Upsert};
+#[cfg(feature = "sqlite")]
+use arc_es_sqlite::{SqliteEventStore, SqliteReadModelStore};
 #[cfg(feature = "sqlite")]
 use arc_laravel::LaravelEventStore;
 use common::*;
@@ -18,6 +24,8 @@ use diesel::{Connection, SqliteConnection};
 use laravel::db::sqlx::Row;
 #[cfg(feature = "sqlite")]
 use serde_json::json;
+#[cfg(feature = "sqlite")]
+use std::sync::Arc;
 
 #[cfg(feature = "sqlite")]
 /// Apply every `up.sql` under Arc's `migrations/`, in order, as `diesel migration run` does.
@@ -347,6 +355,166 @@ async fn diesel_writes_load_and_verify_through_the_laravel_store() {
             pending.iter().map(|e| e.sequence).collect::<Vec<_>>(),
             [1, 2, 3, 4]
         );
+    })
+    .await;
+}
+
+/// Projects `Account` events into `table`: one row per account, versioned by its last sequence.
+#[cfg(feature = "sqlite")]
+struct AccountsView {
+    name: &'static str,
+    table: &'static str,
+}
+
+#[cfg(feature = "sqlite")]
+#[async_trait::async_trait]
+impl Projector for AccountsView {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn handles(&self) -> Vec<String> {
+        vec!["AccountOpened".into(), "Deposited".into()]
+    }
+    async fn apply(&self, event: &ArcEvent, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+        store
+            .upsert(Upsert::new(
+                self.table,
+                &event.aggregate_id,
+                json!({ "id": event.aggregate_id, "version": event.sequence }),
+            ))
+            .await
+            .map_err(|error| ProjectionError::other(error.to_string()))
+    }
+}
+
+/// `(id, version)` of every row of `table`, sorted.
+#[cfg(feature = "sqlite")]
+async fn view_rows(store: &SqliteReadModelStore, table: &str) -> Vec<(String, i64)> {
+    let mut rows: Vec<(String, i64)> = store
+        .list(table)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap().to_owned(),
+                row["version"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Arc's checkpointed projections (ADR 0006) over events `LaravelEventStore` appends to a shared
+/// file. An Arc process (`SqliteEventStore`, `SqliteReadModelStore`) rebuilds once, then catches up
+/// only the events past its checkpoints. An engine reading through `LaravelEventStore`, whose
+/// `stream_for_projection` is the trait's unfiltered default, reaches the same rows and
+/// checkpoints: the engine re-checks every event against its checkpoint.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn laravel_appends_reach_checkpointed_arc_projections() {
+    let db = TestDb::sqlite();
+    diesel_migrate(&db.file());
+    SqliteConnection::establish(&db.file())
+        .unwrap()
+        .batch_execute(
+            "CREATE TABLE accounts_view (id TEXT PRIMARY KEY, data TEXT NOT NULL, version BIGINT NOT NULL);
+             CREATE TABLE accounts_laravel_view (id TEXT PRIMARY KEY, data TEXT NOT NULL, version BIGINT NOT NULL);",
+        )
+        .unwrap();
+    let app = db.migrated().await;
+    let store = app.resolve::<LaravelEventStore>().await;
+    let append = async |id: &str, check: VersionCheck, events: Vec<ArcEvent>| {
+        app.scope(async || store.append_to("Account", id, check, events).await.unwrap())
+            .await;
+    };
+    let opened = |id: &str| stamped_event("Account", id, 1, "AccountOpened", json!({}));
+    let deposit =
+        |id: &str, sequence| stamped_event("Account", id, sequence, "Deposited", json!({}));
+    append("x", VersionCheck::New, vec![opened("x"), deposit("x", 2)]).await;
+    append("y", VersionCheck::New, vec![opened("y")]).await;
+
+    let read_models = Arc::new(SqliteReadModelStore::new(&db.file()).await.unwrap());
+    let checkpoint = async |projection: &str, id: &str| {
+        read_models
+            .checkpoint(&CheckpointKey::new(projection, "Account", id))
+            .await
+            .unwrap()
+            .map(|checkpoint| checkpoint.last_sequence)
+    };
+
+    // The Arc process.
+    let mut arc = ProjectionEngine::new(Box::new(SqliteEventStore::new(&db.file()).await.unwrap()));
+    arc.register_projector(
+        Box::new(AccountsView {
+            name: "accounts",
+            table: "accounts_view",
+        }),
+        read_models.clone(),
+        "accounts_view",
+    );
+    let report = arc.sync_all().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(report.rebuilt, ["accounts"]);
+    assert_eq!(checkpoint("accounts", "x").await, Some(2));
+
+    append("x", VersionCheck::Expected(2), vec![deposit("x", 3)]).await;
+    let report = arc.catch_up_all().await.unwrap();
+    assert_eq!(report.caught_up_events, 1);
+    assert!(report.rebuilt.is_empty());
+    assert_eq!(checkpoint("accounts", "x").await, Some(3));
+    assert_eq!(
+        view_rows(&read_models, "accounts_view").await,
+        [("x".to_owned(), 3), ("y".to_owned(), 1)]
+    );
+
+    // An engine on the Laravel store, under its own projection name (a name is a checkpoint
+    // identity: two engines sharing one would share checkpoints).
+    let mut laravel = ProjectionEngine::new(Box::new(LaravelEventStore::clone(&store)));
+    laravel.register_projector(
+        Box::new(AccountsView {
+            name: "accounts_laravel",
+            table: "accounts_laravel_view",
+        }),
+        read_models.clone(),
+        "accounts_laravel_view",
+    );
+    let report = app.scope(async || laravel.sync_all().await.unwrap()).await;
+    assert_eq!(report.rebuilt, ["accounts_laravel"]);
+    append("y", VersionCheck::Expected(1), vec![deposit("y", 2)]).await;
+    let report = app
+        .scope(async || laravel.catch_up_all().await.unwrap())
+        .await;
+    assert_eq!(report.caught_up_events, 1);
+    assert_eq!(checkpoint("accounts_laravel", "y").await, Some(2));
+    assert_eq!(
+        view_rows(&read_models, "accounts_laravel_view").await,
+        [("x".to_owned(), 3), ("y".to_owned(), 2)]
+    );
+}
+
+/// Like Arc's own stores, `LaravelEventStore` refuses at append an event whose aggregate type
+/// or id is blank: the projection checkpoint marker uses the empty identity.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn laravel_store_refuses_a_blank_stream_identity() {
+    let db = TestDb::sqlite();
+    let app = db.migrated().await;
+    let store = app.resolve::<LaravelEventStore>().await;
+    app.scope(async || {
+        for (aggregate_type, aggregate_id) in [(" ", "x"), ("Account", "")] {
+            let event = stamped_event(aggregate_type, aggregate_id, 1, "AccountOpened", json!({}));
+            let error = store
+                .append_to(aggregate_type, aggregate_id, VersionCheck::New, vec![event])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, EventStoreError::InvalidStreamIdentity { .. }),
+                "{error:?}"
+            );
+        }
+        assert_eq!(count("events", "").await, 0);
     })
     .await;
 }

@@ -67,6 +67,11 @@ Application::configure()
   e.g. after a crash within the ack flush interval): Arc handlers and Laravel listeners must be
   idempotent. Acknowledgements are shared through the file, so several processes on it don't
   redeliver each other's events.
+- **No read models here.** The crate has no read-model store and its migration does not create
+  `projection_checkpoints`. An Arc process on the same database applies Laravel appends to its
+  checkpointed projections at its startup sync and periodic catch-up; an engine reading through
+  `LaravelEventStore` works too but reads the whole log per pass (default
+  `stream_for_projection`). See "Projections and checkpoints" in `docs/laravel.md`.
 - Create the schema from one side only on SQLite: Laravel `migrate` or Arc's Diesel
   migrations. On PostgreSQL the migration is `IF NOT EXISTS` throughout and matches
   `PostgresEventStore::initialize_schema`, so either order works.

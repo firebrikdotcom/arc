@@ -725,6 +725,50 @@ async fn postgres_schema_matches_arc() {
     assert_eq!(pg_schema(&arc_db.url()).await, arc);
 }
 
+/// An `initialize_schema` stream index rebuild cut off between its `DROP INDEX CONCURRENTLY
+/// idx_events_aggregate` and its rename leaves only `idx_events_aggregate_build`. The migration
+/// must leave the stream index to the next `initialize_schema`, which finishes the swap: one
+/// stream index, no build index left behind.
+#[tokio::test]
+async fn the_migration_leaves_an_interrupted_stream_index_swap_to_arc_schema_setup() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let arc = PostgresEventStore::new(&db.url()).await.unwrap();
+    arc.initialize_schema().await.unwrap();
+    let mut connection = PgConnection::connect(&db.url()).await.unwrap();
+    for statement in [
+        "CREATE INDEX idx_events_aggregate_build ON events(aggregate_type, aggregate_id, sequence)",
+        "DROP INDEX idx_events_aggregate",
+    ] {
+        connection.execute(statement).await.unwrap();
+    }
+
+    db.migrated().await;
+    arc.initialize_schema().await.unwrap();
+
+    let indexes: Vec<(String, String)> = laravel::db::sqlx::query_as(
+        "SELECT ic.relname::text, pg_get_indexdef(ic.oid) FROM pg_index i \
+         JOIN pg_class ic ON ic.oid = i.indexrelid \
+         WHERE i.indrelid = 'events'::regclass \
+           AND ic.relname IN ('idx_events_aggregate', 'idx_events_aggregate_build') \
+         ORDER BY 1",
+    )
+    .fetch_all(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+    assert_eq!(indexes.len(), 1, "{indexes:?}");
+    assert_eq!(indexes[0].0, "idx_events_aggregate", "{indexes:?}");
+    assert!(
+        indexes[0]
+            .1
+            .ends_with("USING btree (aggregate_type, aggregate_id, sequence)"),
+        "{indexes:?}"
+    );
+}
+
 #[tokio::test]
 async fn rows_and_cursors_are_shared_with_the_arc_postgres_store() {
     if !postgres() {

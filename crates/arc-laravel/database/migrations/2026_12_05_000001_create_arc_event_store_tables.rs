@@ -7,10 +7,12 @@
 //!
 //! On PostgreSQL, in the final shape `arc_es_postgres::PostgresEventStore::initialize_schema`
 //! leaves them, so one database is readable by both stores; the `postgres_schema_matches_arc`
-//! test compares them. Every statement is `IF NOT EXISTS`, so the migration also runs on a
-//! database Arc's own store already initialized. On such a database with a large `events`
-//! table, `idx_events_type_id` is built inside the migration's transaction and blocks appends
-//! while it builds: create it first with `CREATE INDEX CONCURRENTLY` (as Arc's store does).
+//! test compares them. Every statement is `IF NOT EXISTS` (indexes are looked up in the catalog
+//! first, which takes no lock on `events`), so the migration also runs on a database Arc's own
+//! store already initialized. On a database with a large `events` table but without
+//! `idx_events_type_id`, that index is built inside the migration's transaction and blocks
+//! appends while it builds: create it first with `CREATE INDEX CONCURRENTLY` (as Arc's store
+//! does).
 //!
 //! The migration runs outside the migrator's transaction so that, on PostgreSQL, it can take
 //! the schema advisory lock `initialize_schema` holds (see `crate::schema_lock`) before its
@@ -119,11 +121,14 @@ BEGIN
             UNIQUE (aggregate_type, aggregate_id, sequence);
     END IF;
 END $$"#,
-    "CREATE INDEX IF NOT EXISTS idx_events_aggregate ON events(aggregate_type, aggregate_id, sequence)",
-    "CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type)",
-    r#"CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events("timestamp")"#,
-    "CREATE INDEX IF NOT EXISTS idx_events_actor_id ON events(actor_id)",
-    "CREATE INDEX IF NOT EXISTS idx_events_correlation_id ON events(correlation_id)",
+    // `CREATE INDEX IF NOT EXISTS` takes a SHARE lock on `events` before it checks whether the
+    // index exists, so on a database Arc's store already set up it would wait for (and queue
+    // appends behind) every open write transaction. Look each index up first, as
+    // `initialize_schema` does. An `idx_events_aggregate` of another shape (a database from
+    // before 0.6) is left to `initialize_schema`, which rebuilds it concurrently, and so is a
+    // missing one while its build index `idx_events_aggregate_build` exists (a rebuild cut off
+    // between its drop and its rename).
+    EVENTS_INDEXES,
     "CREATE TABLE IF NOT EXISTS snapshots (
     aggregate_type TEXT NOT NULL,
     aggregate_id TEXT NOT NULL,
@@ -140,8 +145,56 @@ END $$"#,
     last_event_id BIGINT NOT NULL
 )",
     "CREATE TABLE IF NOT EXISTS event_publication_acks (id BIGINT PRIMARY KEY)",
-    "CREATE INDEX IF NOT EXISTS idx_events_type_id ON events(aggregate_type, id)",
+    PUBLICATION_INDEX,
 ];
+
+/// The `events` indexes `initialize_schema` creates in its schema DDL, each created only when no
+/// relation of its name exists in the schema of the `events` table the search path resolves.
+///
+/// `idx_events_aggregate` is also skipped while `idx_events_aggregate_build` exists: an
+/// `initialize_schema` rebuild cut off after its `DROP INDEX CONCURRENTLY` and before its rename
+/// leaves only the build index. Creating the stream index here would build it with a plain,
+/// blocking `CREATE INDEX` inside this transaction, and `initialize_schema`, finding a valid
+/// `idx_events_aggregate`, would then keep both indexes forever. It finishes the swap instead.
+#[cfg(feature = "postgres")]
+const EVENTS_INDEXES: &str = r#"DO $$
+DECLARE
+    events_ns oid := (SELECT relnamespace FROM pg_class WHERE oid = 'events'::regclass);
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname IN ('idx_events_aggregate', 'idx_events_aggregate_build')
+                     AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_aggregate ON events(aggregate_type, aggregate_id, sequence);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_type' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_type ON events(event_type);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_timestamp' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_timestamp ON events("timestamp");
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_actor_id' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_actor_id ON events(actor_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_correlation_id' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_correlation_id ON events(correlation_id);
+    END IF;
+END $$"#;
+
+/// The relay's `(aggregate_type, id)` index, looked up first like [`EVENTS_INDEXES`].
+#[cfg(feature = "postgres")]
+const PUBLICATION_INDEX: &str = r#"DO $$
+DECLARE
+    events_ns oid := (SELECT relnamespace FROM pg_class WHERE oid = 'events'::regclass);
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_type_id' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_type_id ON events(aggregate_type, id);
+    END IF;
+END $$"#;
 
 pub async fn migrate(connection: &AnyConnection) -> laravel::Result<()> {
     match connection.driver() {

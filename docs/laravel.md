@@ -583,7 +583,14 @@ arc-laravel = { git = "https://github.com/firebrikdotcom/arc", features = ["post
 `arc_es_postgres::PostgresEventStore::initialize_schema` creates (`events.payload` is `json`,
 which keeps the JSON text as written; `snapshots.state` is `jsonb`), so one database is read and
 written by both stores. Every statement is `IF NOT EXISTS`, so the migration also runs on a
-database Arc's own store initialized.
+database Arc's own store initialized. Like `initialize_schema`, it looks each `events` index up
+in the catalog before creating it, so on a database that already has them it takes no lock on
+`events` and does not wait for open write transactions. It does not reshape an
+`idx_events_aggregate` left in the `(aggregate_id, sequence)` shape of databases created before
+Arc 0.6: `initialize_schema` rebuilds that one concurrently (see
+[PostgreSQL setup](postgres-setup.md)). Nor does it create `idx_events_aggregate` while
+`idx_events_aggregate_build` exists (an `initialize_schema` rebuild cut off between its drop and
+its rename): the next `initialize_schema` finishes that swap.
 
 **Starting together.** The migration and `initialize_schema` take the same session advisory
 lock, so a Laravel app and an Arc process can start on one database at the same time: each
@@ -598,10 +605,11 @@ limit) makes a longer wait fail `migrate` with an error naming that session, and
 not a whole number fails boot. See
 [Configuration](configuration.md#schema-setup-lock-wait-postgresql).
 
-**Index on a large table.** The migration builds `idx_events_type_id` inside its transaction,
-which blocks appends while it builds. On a large existing `events` table, create it first,
-without blocking: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_type_id ON
-events(aggregate_type, id)` (as Arc's store does); the migration then skips it.
+**Index on a large table.** When `idx_events_type_id` is missing, the migration builds it
+inside its transaction, which blocks appends while it builds. On a large existing `events`
+table, create it first, without blocking: `CREATE INDEX CONCURRENTLY IF NOT EXISTS
+idx_events_type_id ON events(aggregate_type, id)` (as Arc's store does); the migration then
+skips it.
 
 How it differs from SQLite:
 
@@ -708,6 +716,32 @@ encoding and integrity chain. `arc_es_sqlite::SqliteEventStore` can read and app
 that `LaravelEventStore` writes, and the reverse (the crate's `tests/parity.rs` checks
 both, and compares the schemas).
 
+## Projections and checkpoints
+
+This crate has no read-model store and no projection engine; its migration creates the event
+store's tables only, not `projection_checkpoints`, which belongs to the read-model store
+([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Two ways to keep Arc read
+models over events a Laravel app appends:
+
+- **An Arc process on the same database** (`arc serve` with `arc-es-sqlite` or
+  `arc-es-postgres`): its startup sync and its periodic catch-up
+  (`ARC_PROJECTIONS_CATCH_UP_SECS`, default 60 s) read past each aggregate's checkpoint and
+  apply the Laravel app's events. Its in-process bus never sees them, so they reach its read
+  models at the next pass, not before the Laravel request returns. On SQLite the file needs
+  Arc's `2026-12-20-000001_create_projection_checkpoints` migration (create the schema from
+  Arc's Diesel migrations, or add that table with a Laravel migration of your own); on
+  PostgreSQL `PostgresReadModelStore::initialize_schema` creates it.
+- **A `ProjectionEngine` in the Laravel app**, reading through `LaravelEventStore`, with a
+  checkpointing read-model store (`SqliteReadModelStore` on the shared file, or
+  `PostgresReadModelStore`), run inside a Laravel context. `LaravelEventStore` keeps the
+  trait's default `stream_for_projection`, which reads every event and filters by type in
+  memory: the result is correct (the engine re-checks each event against its checkpoint), but
+  every sync or catch-up pass reads the whole log.
+
+A projection's name is its checkpoint identity. `arc serve` refuses two registrations sharing
+one, but it cannot see an engine in another process: give every engine on one database its
+own projection names. `tests/parity.rs` covers both ways on SQLite.
+
 ## Caveats
 
 - The store and the bus need a Laravel context (a request, a command, a listener or
@@ -732,4 +766,5 @@ both, and compares the schemas).
   so both must be idempotent (key on `event.event_id`).
 - After-commit work is in memory: if the process stops between commit and delivery, the
   events stay pending and the relay delivers them later.
-- Out of scope for now: audit middleware, read-model queries, MySQL and MariaDB.
+- Out of scope for now: audit middleware, a read-model store of its own (see
+  [Projections and checkpoints](#projections-and-checkpoints)), MySQL and MariaDB.

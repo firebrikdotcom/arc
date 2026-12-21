@@ -1072,6 +1072,21 @@ Where the implementation had to be more precise than the text above:
   each its own snapshot while its sequence-assigned ids are not commit order,
   so the result would not be identical to the single read.
 
+- **arc-laravel.** `crates/arc-laravel` ships an `EventStore` and an
+  `EventBus` on a Laravel for Rust connection, but no `ReadModelStore` and no
+  projection engine, so this ADR's schema and engine changes do not apply to
+  it and its migration does not create `projection_checkpoints` (the
+  read-model store owns that DDL, section 2). Its store refuses blank stream
+  identities through `validate_audit_batch`, like the built-in stores. It keeps
+  the trait's default `stream_for_projection` (every event, filtered by type in
+  memory): an engine reading through it is still correct, because the engine
+  re-checks every event against its checkpoint, but each sync or catch-up pass
+  reads the whole log. An Arc process sharing the database reads Laravel's
+  appends through its own SQL store, so its startup sync and periodic catch-up
+  apply them; its in-process bus never sees them, so they reach its read
+  models at the next catch-up pass, not at once. Tested in
+  `crates/arc-laravel/tests/parity.rs`.
+
 ## Open questions (owner)
 
 1. ~~**Should NATS mode also run `sync_all` at startup?**~~ Closed: the

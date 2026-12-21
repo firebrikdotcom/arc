@@ -119,11 +119,11 @@ ACCESS EXCLUSIVE lock that blocks reads and writes while the new unique index
 builds, so appends keep going only on databases already at 0.6 or later; see
 [Postgres setup](postgres-setup.md#locks-and-index-builds-during-initialize_schema).
 
-### Transient-error retry (unreleased) - breaking changes
+### Transient-error retry (0.12.0, unreleased) — breaking changes
 
 The command bus now runs a command again when the database was busy (SQLite
 "database is locked", PostgreSQL `40001`, `40P01` or `55P03`). This changes the
-public API, so the release that ships it is a minor bump (`0.11.0`).
+public API, so the release that ships it is a minor bump (`0.12.0`).
 
 - **Commands must be `Clone`.** `CommandBus::dispatch` (and
   `LaravelCommandBus::dispatch`) require `A::Command: Clone`. Add
@@ -157,7 +157,7 @@ public API, so the release that ships it is a minor bump (`0.11.0`).
   (`busy_retry_attempts`, `busy_retry_max_ms`, `busy_retry_budget_ms`), so a
   struct literal needs them.
 
-### Automatic snapshots (unreleased) — breaking changes
+### Automatic snapshots (0.12.0, unreleased) — breaking changes
 
 The command bus now snapshots every aggregate by default, once five events have
 accumulated since its last snapshot. Arc is beta, so there is no compatibility
@@ -199,7 +199,7 @@ shim; update applications as follows.
   `acknowledge_publications`. `save_snapshot` must not replace a stored snapshot
   with a lower version (the bundled stores enforce this).
 
-### Event delivery timing and cursor publication (unreleased)
+### Event delivery timing and cursor publication (0.12.0, unreleased)
 
 Default behaviour is unchanged: event handlers, projections and the publication
 acknowledgement still run before `dispatch` returns. Things to know:
@@ -228,7 +228,10 @@ acknowledgement still run before `dispatch` returns. Things to know:
   after the last old node has stopped. The SQLite down migration rebuilds a
   marker for every event still pending, so a downgrade keeps them.
   Generated apps created before the cursor tables existed need the
-  `2026-12-05-000001` and `2026-12-06-000001` migrations copied in.
+  `2026-12-05-000001` and `2026-12-06-000001` migrations copied in. They are
+  dated before 0.11.0's `2026-12-20-000001_create_projection_checkpoints`;
+  Diesel runs every migration not yet applied, whatever its date, so an app
+  already on 0.11 applies them with its next `make migrate`.
 - **Acknowledgements are buffered.** `acknowledge_publication(s)` no longer
   writes; a background flush persists them every 250 ms (retried while it
   fails). Call `flush_publication_cursor()` (or `CommandBus::flush_publications()`)
