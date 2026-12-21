@@ -21,7 +21,7 @@ use arc_core::command_bus::{CommandBus, SnapshotPolicy};
 #[cfg(feature = "nats")]
 use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
-use arc_core::projection::{ProjectionEngine, ProjectionEngineHandler};
+use arc_core::projection::{ProjectionEngine, ProjectionEngineHandler, SyncReport};
 use arc_core::session::SessionStore;
 #[cfg(feature = "nats")]
 use arc_es_nats::NatsEventBus;
@@ -75,6 +75,32 @@ impl BuiltAggregateRuntime {
     }
 }
 
+/// One info line for the sync, one error line per projection or aggregate
+/// that could not be brought up to date.
+fn log_sync_report(aggregate_type: &str, report: &SyncReport) {
+    info!(
+        aggregate_type,
+        rebuilt = ?report.rebuilt,
+        caught_up_events = report.caught_up_events,
+        failures = report.failures.len(),
+        "Projections synced from event store"
+    );
+    for failure in &report.failures {
+        let (failed_type, failed_id) = failure
+            .aggregate
+            .as_ref()
+            .map_or(("", ""), |(t, id)| (t.as_str(), id.as_str()));
+        tracing::error!(
+            aggregate_type,
+            projection = %failure.projection,
+            failed_aggregate_type = failed_type,
+            failed_aggregate_id = failed_id,
+            error = %failure.error,
+            "Projection could not be synced at startup; its read model keeps its last committed state"
+        );
+    }
+}
+
 /// Build the typed runtime for one aggregate registration.
 pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     projectors: Vec<ProjectorReg>,
@@ -105,18 +131,15 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
                 io::Error::other(format!("failed to subscribe projection engine: {error}"))
             })?;
 
-        if let Err(error) = projection_engine.rebuild_all().await {
-            tracing::error!(
-                aggregate_type = A::aggregate_type(),
-                error = ?error,
-                "ProjectionEngine.rebuild_all failed at startup"
-            );
-        } else {
-            info!(
-                aggregate_type = A::aggregate_type(),
-                "Projections rebuilt from event store"
-            );
-        }
+        // Catch up from checkpoints; rebuild only projections never built or
+        // built by another projector version (ADR 0006).
+        let report = projection_engine.sync_all().await.map_err(|error| {
+            io::Error::other(format!(
+                "projection sync failed at startup for aggregate {}: {error}",
+                A::aggregate_type()
+            ))
+        })?;
+        log_sync_report(A::aggregate_type(), &report);
     } else {
         info!(
             aggregate_type = A::aggregate_type(),

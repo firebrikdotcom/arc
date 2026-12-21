@@ -13,7 +13,13 @@ storage adapters. It has no web framework or database dependency.
 - `Aggregate`: command handling and state reconstruction contract.
 - `CommandBus`: load aggregate, handle command, append events, publish events.
 - `ReadModelStore`: backend-neutral read-model persistence trait.
-- `Projector` and `ProjectionEngine`: rebuildable projection support.
+- `Projector` and `ProjectionEngine`: rebuildable projections with per-aggregate checkpoints.
+  `ProjectionEngine::sync_all()` is the startup entry point: it rebuilds a projection only when
+  it has no checkpoints or its `Projector::version()` changed, then catches up from each
+  aggregate's checkpoint. `process()` skips redeliveries and fills sequence gaps. Each
+  read-model change commits with its checkpoint through the staged `ReadModelTransaction` and
+  `ReadModelStore::commit_batch`, so readers never see an empty or half-built table. A custom
+  `Projection`, or a store without checkpoint support, keeps clear-and-replay. See ADR 0006.
 - Audit, access-log, session, snapshot, and integrity-chain primitives.
 
 ## Minimal Example

@@ -154,6 +154,16 @@ pub fn validate_audit_batch(aggregate_id: &str, events: &[Event]) -> EventStoreR
     Ok(())
 }
 
+/// Which events [`EventStore::stream_for_projection`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionRead<'a> {
+    /// Every event of the given types (full rebuild).
+    All,
+    /// Events past the projection's checkpoint for their aggregate, plus every
+    /// event of aggregates with no checkpoint row for that projection.
+    AfterCheckpoints { projection: &'a str },
+}
+
 /// Trait for event store implementations.
 ///
 /// `append` MUST invoke `validate_audit_batch` before persisting (HIPAA defense
@@ -265,6 +275,28 @@ pub trait EventStore: Send + Sync {
     }
 
     async fn stream_all(&self, from_position: i64) -> EventStoreResult<Vec<Event>>;
+
+    /// Events of `event_types` for a projection, ordered by append position
+    /// (`events.id`), with integrity verified as in [`stream_all`](Self::stream_all).
+    /// Empty `event_types` returns no events.
+    ///
+    /// The default reads everything with `stream_all(0)` and ignores `read`:
+    /// correctness never depends on the filter, because the projection engine
+    /// re-checks every event against its checkpoint. SQL stores override it
+    /// to read only events past each aggregate's checkpoint.
+    async fn stream_for_projection(
+        &self,
+        event_types: &[String],
+        read: ProjectionRead<'_>,
+    ) -> EventStoreResult<Vec<Event>> {
+        let _ = read;
+        if event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut events = self.stream_all(0).await?;
+        events.retain(|event| event_types.contains(&event.event_type));
+        Ok(events)
+    }
 
     async fn get_version(&self, aggregate_id: &str) -> EventStoreResult<i64>;
 

@@ -72,6 +72,7 @@ async fn sqlite_explicit_and_environment_builds_subscribe_once_without_automatic
             "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, aggregate_type TEXT NOT NULL, aggregate_id TEXT NOT NULL, sequence BIGINT NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL, timestamp BIGINT NOT NULL, actor_id TEXT NOT NULL, actor_session_id TEXT, source_ip TEXT, user_agent TEXT, timestamp_utc_us BIGINT NOT NULL, causation_id TEXT, correlation_id TEXT NOT NULL, integrity_signature TEXT, integrity_key_id TEXT, UNIQUE(aggregate_type, aggregate_id, sequence))",
             "CREATE TABLE snapshots (aggregate_type TEXT NOT NULL, aggregate_id TEXT NOT NULL, version BIGINT NOT NULL, state TEXT NOT NULL, created_at BIGINT NOT NULL, PRIMARY KEY(aggregate_type, aggregate_id))",
             "CREATE TABLE items (id TEXT PRIMARY KEY, data TEXT NOT NULL, version BIGINT NOT NULL)",
+            "CREATE TABLE projection_checkpoints (projection TEXT NOT NULL, version BIGINT NOT NULL, aggregate_type TEXT NOT NULL, aggregate_id TEXT NOT NULL, last_sequence BIGINT NOT NULL, PRIMARY KEY (projection, aggregate_type, aggregate_id))",
         ] {
             db.batch_execute(statement).unwrap();
         }
@@ -106,8 +107,13 @@ async fn sqlite_explicit_and_environment_builds_subscribe_once_without_automatic
         1,
         "construction must not replay events"
     );
-    stack.projection_engine.rebuild_all().await.unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let report = stack.projection_engine.sync_all().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "startup sync must not re-apply checkpointed events"
+    );
     drop(stack);
     std::env::remove_var("DATABASE_DRIVER");
     let _ = std::fs::remove_file(path);

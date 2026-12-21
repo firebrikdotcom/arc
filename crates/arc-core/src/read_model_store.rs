@@ -56,6 +56,15 @@ pub enum ReadModelError {
     /// Other error.
     #[error("Read model error: {message}")]
     Other { message: String },
+
+    /// A checkpoint compare-and-set or a reset condition did not hold.
+    /// Nothing was written.
+    #[error("Read model conflict: {message}")]
+    Conflict { message: String },
+
+    /// The store does not implement the requested optional operation.
+    #[error("Read model operation is not supported: {operation}")]
+    Unsupported { operation: String },
 }
 
 impl ReadModelError {
@@ -81,6 +90,140 @@ impl ReadModelError {
         ReadModelError::Other {
             message: message.into(),
         }
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        ReadModelError::Conflict {
+            message: message.into(),
+        }
+    }
+
+    pub fn unsupported(operation: impl Into<String>) -> Self {
+        ReadModelError::Unsupported {
+            operation: operation.into(),
+        }
+    }
+
+    /// True for [`ReadModelError::Conflict`].
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, ReadModelError::Conflict { .. })
+    }
+}
+
+/// Identity of one checkpoint row: a projection's progress through one
+/// aggregate stream.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CheckpointKey {
+    pub projection: String,
+    pub aggregate_type: String,
+    pub aggregate_id: String,
+}
+
+impl CheckpointKey {
+    pub fn new(
+        projection: impl Into<String>,
+        aggregate_type: impl Into<String>,
+        aggregate_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            projection: projection.into(),
+            aggregate_type: aggregate_type.into(),
+            aggregate_id: aggregate_id.into(),
+        }
+    }
+}
+
+/// Every handled event of the aggregate with `sequence <= last_sequence` has
+/// been applied, by a projector at `version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub version: i64,
+    pub last_sequence: i64,
+}
+
+/// Compare-and-set of one checkpoint row. `expected: None` means "no row".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointWrite {
+    pub key: CheckpointKey,
+    pub expected: Option<Checkpoint>,
+    pub next: Checkpoint,
+}
+
+/// When a [`ProjectionReset`] may proceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetCondition {
+    /// Forced rebuild (`rebuild_all`, `rebuild_projection`).
+    Always,
+    /// Startup rebuild: proceed unless the projection has at least one
+    /// checkpoint row and every row has exactly this version.
+    UnlessUniformAt(i64),
+}
+
+impl ResetCondition {
+    /// Whether the reset may proceed given the projection's
+    /// `(MIN(version), MAX(version))` over its checkpoint rows.
+    pub fn holds(&self, versions: Option<(i64, i64)>) -> bool {
+        match self {
+            ResetCondition::Always => true,
+            ResetCondition::UnlessUniformAt(version) => versions != Some((*version, *version)),
+        }
+    }
+}
+
+/// Delete a projection's checkpoints and every row of its table, first in a
+/// batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionReset {
+    pub projection: String,
+    pub table: String,
+    pub condition: ResetCondition,
+}
+
+/// One staged read-model row operation.
+#[derive(Debug, Clone)]
+pub enum RowOp {
+    Upsert(Upsert),
+    Delete { table: String, key: String },
+    Truncate { table: String },
+}
+
+/// Everything one transaction commits, all or nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ReadModelBatch {
+    pub reset: Option<ProjectionReset>,
+    pub checkpoints: Vec<CheckpointWrite>,
+    pub ops: Vec<RowOp>,
+}
+
+impl ReadModelBatch {
+    /// True when committing the batch would change nothing.
+    pub fn is_empty(&self) -> bool {
+        self.reset.is_none() && self.checkpoints.is_empty() && self.ops.is_empty()
+    }
+
+    /// Checks every backend applies before it writes: each checkpoint write
+    /// must move `last_sequence` forward (and start at 1 or above).
+    pub fn validate(&self) -> ReadModelResult<()> {
+        for write in &self.checkpoints {
+            let floor = write.expected.map_or(0, |cp| cp.last_sequence);
+            if write.next.last_sequence <= floor {
+                return Err(ReadModelError::write_failed(format!(
+                    "checkpoint for {}/{}/{} must advance past {floor}, got {}",
+                    write.key.projection,
+                    write.key.aggregate_type,
+                    write.key.aggregate_id,
+                    write.next.last_sequence
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checkpoint writes in key order, the order backends apply them in.
+    pub fn sorted_checkpoints(&self) -> Vec<&CheckpointWrite> {
+        let mut writes: Vec<&CheckpointWrite> = self.checkpoints.iter().collect();
+        writes.sort_by(|a, b| a.key.cmp(&b.key));
+        writes
     }
 }
 
@@ -232,6 +375,46 @@ pub trait ReadModelStore: Send + Sync {
 
     /// Wipe a table. Used during projection rebuild before replay.
     async fn truncate(&self, table: &str) -> ReadModelResult<()>;
+
+    /// True when the store implements [`checkpoint`](Self::checkpoint),
+    /// [`checkpoint_versions`](Self::checkpoint_versions) and
+    /// [`commit_batch`](Self::commit_batch). Projections over a store that
+    /// returns `false` keep the clear-and-replay behaviour.
+    fn supports_checkpoints(&self) -> bool {
+        false
+    }
+
+    /// Read one checkpoint row.
+    async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>> {
+        let _ = key;
+        Err(ReadModelError::unsupported("checkpoint"))
+    }
+
+    /// `(MIN(version), MAX(version))` over the projection's checkpoint rows;
+    /// `None` when it has no rows.
+    async fn checkpoint_versions(&self, projection: &str) -> ReadModelResult<Option<(i64, i64)>> {
+        let _ = projection;
+        Err(ReadModelError::unsupported("checkpoint_versions"))
+    }
+
+    /// Apply a batch in one database transaction, in this order:
+    ///
+    /// 1. `reset`: evaluate `condition` ([`ReadModelError::Conflict`] if it does
+    ///    not hold), then delete the projection's checkpoints and every row of
+    ///    its table;
+    /// 2. `checkpoints`, sorted by key: `expected: None` inserts and does
+    ///    nothing on an existing row; `expected: Some(e)` updates only a row
+    ///    still equal to `e`. A write that changes no row is a `Conflict`;
+    /// 3. `ops` in order, with the same SQL and version gate as the single-row
+    ///    methods.
+    ///
+    /// Any error rolls everything back. An empty batch is a no-op. A checkpoint
+    /// write that does not move `last_sequence` forward is rejected
+    /// ([`ReadModelBatch::validate`]).
+    async fn commit_batch(&self, batch: ReadModelBatch) -> ReadModelResult<()> {
+        let _ = batch;
+        Err(ReadModelError::unsupported("commit_batch"))
+    }
 }
 
 /// In-memory read model store for testing.
@@ -239,15 +422,40 @@ pub trait ReadModelStore: Send + Sync {
 /// Stores rows keyed by primary key in a per-table `HashMap`. Implements the
 /// version gate exactly the way SQLite does, so tests written against this
 /// store exercise the same idempotency semantics as production.
+///
+/// Checkpoints live beside the tables and are not durable: a new store
+/// instance has none, so its projections are rebuilt on the first sync.
 pub struct InMemoryReadModelStore {
     tables: Mutex<HashMap<String, HashMap<String, Row>>>,
+    /// Always locked after `tables` when both are held.
+    checkpoints: Mutex<HashMap<CheckpointKey, Checkpoint>>,
 }
 
 impl InMemoryReadModelStore {
     pub fn new() -> Self {
         Self {
             tables: Mutex::new(HashMap::new()),
+            checkpoints: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Every checkpoint row of a projection (test helper).
+    pub fn checkpoints_of(&self, projection: &str) -> Vec<(CheckpointKey, Checkpoint)> {
+        let mut rows: Vec<_> = self
+            .checkpoints
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.projection == projection)
+            .map(|(key, cp)| (key.clone(), *cp))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// Write a checkpoint row directly (test helper).
+    pub fn set_checkpoint(&self, key: CheckpointKey, checkpoint: Checkpoint) {
+        self.checkpoints.lock().unwrap().insert(key, checkpoint);
     }
 
     /// Get all rows in a table (test helper).
@@ -281,19 +489,35 @@ fn row_version(row: &Row) -> i64 {
     row.get("version").and_then(|v| v.as_i64()).unwrap_or(0)
 }
 
+fn gated_upsert(tables: &mut HashMap<String, HashMap<String, Row>>, op: Upsert) {
+    let table = tables.entry(op.table).or_default();
+    let incoming_version = row_version(&op.row);
+    let should_write = match table.get(&op.key) {
+        Some(existing) => row_version(existing) < incoming_version,
+        None => true,
+    };
+    if should_write {
+        table.insert(op.key, op.row);
+    }
+}
+
+fn checkpoint_versions_in(
+    checkpoints: &HashMap<CheckpointKey, Checkpoint>,
+    projection: &str,
+) -> Option<(i64, i64)> {
+    checkpoints
+        .iter()
+        .filter(|(key, _)| key.projection == projection)
+        .fold(None, |acc, (_, cp)| match acc {
+            None => Some((cp.version, cp.version)),
+            Some((min, max)) => Some((min.min(cp.version), max.max(cp.version))),
+        })
+}
+
 #[async_trait]
 impl ReadModelStore for InMemoryReadModelStore {
     async fn upsert(&self, op: Upsert) -> ReadModelResult<()> {
-        let mut tables = self.tables.lock().unwrap();
-        let table = tables.entry(op.table).or_default();
-        let incoming_version = row_version(&op.row);
-        let should_write = match table.get(&op.key) {
-            Some(existing) => row_version(existing) < incoming_version,
-            None => true,
-        };
-        if should_write {
-            table.insert(op.key, op.row);
-        }
+        gated_upsert(&mut self.tables.lock().unwrap(), op);
         Ok(())
     }
 
@@ -387,6 +611,384 @@ impl ReadModelStore for InMemoryReadModelStore {
     async fn truncate(&self, table: &str) -> ReadModelResult<()> {
         self.tables.lock().unwrap().remove(table);
         Ok(())
+    }
+
+    fn supports_checkpoints(&self) -> bool {
+        true
+    }
+
+    async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>> {
+        Ok(self.checkpoints.lock().unwrap().get(key).copied())
+    }
+
+    async fn checkpoint_versions(&self, projection: &str) -> ReadModelResult<Option<(i64, i64)>> {
+        Ok(checkpoint_versions_in(
+            &self.checkpoints.lock().unwrap(),
+            projection,
+        ))
+    }
+
+    async fn commit_batch(&self, batch: ReadModelBatch) -> ReadModelResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.validate()?;
+        let mut tables = self.tables.lock().unwrap();
+        let mut checkpoints = self.checkpoints.lock().unwrap();
+
+        // Check the reset condition and every compare-and-set against the
+        // state the batch would see, before anything is applied.
+        if let Some(reset) = &batch.reset {
+            if !reset
+                .condition
+                .holds(checkpoint_versions_in(&checkpoints, &reset.projection))
+            {
+                return Err(ReadModelError::conflict(format!(
+                    "projection '{}' is already built at its current version",
+                    reset.projection
+                )));
+            }
+        }
+        let reset_projection = batch.reset.as_ref().map(|r| r.projection.as_str());
+        let mut staged: HashMap<CheckpointKey, Checkpoint> = HashMap::new();
+        for write in batch.sorted_checkpoints() {
+            let current = match staged.get(&write.key) {
+                Some(cp) => Some(*cp),
+                None if reset_projection == Some(write.key.projection.as_str()) => None,
+                None => checkpoints.get(&write.key).copied(),
+            };
+            let applies = match write.expected {
+                None => current.is_none(),
+                Some(expected) => current == Some(expected),
+            };
+            if !applies {
+                return Err(ReadModelError::conflict(format!(
+                    "checkpoint {}/{}/{} changed concurrently",
+                    write.key.projection, write.key.aggregate_type, write.key.aggregate_id
+                )));
+            }
+            staged.insert(write.key.clone(), write.next);
+        }
+
+        if let Some(reset) = &batch.reset {
+            checkpoints.retain(|key, _| key.projection != reset.projection);
+            tables.remove(&reset.table);
+        }
+        checkpoints.extend(staged);
+        for op in batch.ops {
+            match op {
+                RowOp::Upsert(upsert) => gated_upsert(&mut tables, upsert),
+                RowOp::Delete { table, key } => {
+                    if let Some(rows) = tables.get_mut(&table) {
+                        rows.remove(&key);
+                    }
+                }
+                RowOp::Truncate { table } => {
+                    tables.remove(&table);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReadModelTransaction — staged writes committed by one `commit_batch`
+// ---------------------------------------------------------------------------
+
+/// Rows staged for one table. `None` is a staged delete.
+#[derive(Default)]
+struct TableOverlay {
+    truncated: bool,
+    rows: HashMap<String, Option<Row>>,
+}
+
+#[derive(Default)]
+struct Staged {
+    reset: Option<ProjectionReset>,
+    checkpoints: std::collections::BTreeMap<CheckpointKey, CheckpointWrite>,
+    ops: Vec<RowOp>,
+    tables: HashMap<String, TableOverlay>,
+}
+
+/// What a read of one key sees in the overlay.
+enum Staging {
+    /// Nothing staged for the key: read the base store.
+    Base,
+    /// The table was reset or truncated, or the key deleted.
+    Absent,
+    /// A staged row, possibly a tombstone.
+    Row(Row),
+}
+
+impl Staged {
+    fn lookup(&self, table: &str, key: &str) -> Staging {
+        match self.tables.get(table) {
+            Some(overlay) => match overlay.rows.get(key) {
+                Some(Some(row)) => Staging::Row(row.clone()),
+                Some(None) => Staging::Absent,
+                None if overlay.truncated => Staging::Absent,
+                None => Staging::Base,
+            },
+            None => Staging::Base,
+        }
+    }
+
+    fn table_cleared(&self, table: &str) -> bool {
+        self.tables
+            .get(table)
+            .is_some_and(|overlay| overlay.truncated)
+    }
+}
+
+/// The key of a row returned by a base read, taken from its `id` field.
+fn row_key(row: &Row) -> Option<String> {
+    match row.get("id")? {
+        serde_json::Value::String(id) => Some(id.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn field_matches(row: &Row, field: &str, value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => row.get(field).is_none_or(serde_json::Value::is_null),
+        value => row.get(field) == Some(value),
+    }
+}
+
+/// A read-model transaction staged in memory and committed with one
+/// [`ReadModelStore::commit_batch`].
+///
+/// Writes (`upsert`, `delete`, `truncate`) are recorded and kept in an
+/// overlay; nothing reaches the database until [`commit`](Self::commit).
+/// Reads see the overlay on top of the base store: staged rows, staged
+/// deletes and tombstones hidden, and base rows of a table reset or truncated
+/// in this transaction ignored. Base rows are matched to staged ones by their
+/// `id` field. `upsert` applies the version gate against the staged row, or
+/// the base row when none is staged; the commit's database gate stays the
+/// authority. `collection` is unsupported: it is a page reader for HTTP, not
+/// for projectors. Dropping the transaction without committing writes nothing.
+///
+/// Staging, rather than a held database transaction, keeps an SQLite write
+/// slot from being held across `await`s in projector code.
+pub struct ReadModelTransaction<'a> {
+    base: &'a dyn ReadModelStore,
+    staged: Mutex<Staged>,
+}
+
+impl<'a> ReadModelTransaction<'a> {
+    /// `Err(Unsupported)` unless `base.supports_checkpoints()`.
+    pub fn begin(base: &'a dyn ReadModelStore) -> ReadModelResult<Self> {
+        if !base.supports_checkpoints() {
+            return Err(ReadModelError::unsupported("ReadModelTransaction::begin"));
+        }
+        Ok(Self {
+            base,
+            staged: Mutex::new(Staged::default()),
+        })
+    }
+
+    /// Like [`begin`](Self::begin), with a reset the commit runs first. The
+    /// overlay starts with `reset.table` empty and the projection's
+    /// checkpoints absent.
+    pub fn begin_with_reset(
+        base: &'a dyn ReadModelStore,
+        reset: ProjectionReset,
+    ) -> ReadModelResult<Self> {
+        let tx = Self::begin(base)?;
+        {
+            let mut staged = tx.staged();
+            staged.tables.insert(
+                reset.table.clone(),
+                TableOverlay {
+                    truncated: true,
+                    rows: HashMap::new(),
+                },
+            );
+            staged.reset = Some(reset);
+        }
+        Ok(tx)
+    }
+
+    fn staged(&self) -> std::sync::MutexGuard<'_, Staged> {
+        self.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The staged checkpoint if any, else `None` after a reset of its
+    /// projection, else the base store's row.
+    pub async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>> {
+        {
+            let staged = self.staged();
+            if let Some(write) = staged.checkpoints.get(key) {
+                return Ok(Some(write.next));
+            }
+            if staged
+                .reset
+                .as_ref()
+                .is_some_and(|reset| reset.projection == key.projection)
+            {
+                return Ok(None);
+            }
+        }
+        self.base.checkpoint(key).await
+    }
+
+    /// Stage a checkpoint write. A second write to the same key keeps the
+    /// first one's `expected`, so the commit compares against the row as it
+    /// was read.
+    pub fn advance_checkpoint(&self, write: CheckpointWrite) {
+        let mut staged = self.staged();
+        match staged.checkpoints.get_mut(&write.key) {
+            Some(existing) => existing.next = write.next,
+            None => {
+                staged.checkpoints.insert(write.key.clone(), write);
+            }
+        }
+    }
+
+    /// Commit everything staged with one `base.commit_batch`.
+    pub async fn commit(self) -> ReadModelResult<()> {
+        let staged = self
+            .staged
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let batch = ReadModelBatch {
+            reset: staged.reset,
+            checkpoints: staged.checkpoints.into_values().collect(),
+            ops: staged.ops,
+        };
+        self.base.commit_batch(batch).await
+    }
+
+    /// Merge base rows with the overlay for `table`, keeping rows `keep`
+    /// accepts.
+    fn merge(&self, table: &str, base_rows: Vec<Row>, keep: impl Fn(&Row) -> bool) -> Vec<Row> {
+        let staged = self.staged();
+        let overlay = staged.tables.get(table);
+        let mut rows: Vec<Row> = base_rows
+            .into_iter()
+            .filter(|row| match (overlay, row_key(row)) {
+                (Some(overlay), Some(key)) => !overlay.rows.contains_key(&key),
+                _ => true,
+            })
+            .collect();
+        if let Some(overlay) = overlay {
+            rows.extend(
+                overlay
+                    .rows
+                    .values()
+                    .flatten()
+                    .filter(|row| !is_tombstone(row) && keep(row))
+                    .cloned(),
+            );
+        }
+        rows
+    }
+}
+
+#[async_trait]
+impl ReadModelStore for ReadModelTransaction<'_> {
+    async fn upsert(&self, op: Upsert) -> ReadModelResult<()> {
+        let staging = self.staged().lookup(&op.table, &op.key);
+        let current = match staging {
+            Staging::Row(row) => Some(row),
+            Staging::Absent => None,
+            Staging::Base => self.base.get(&op.table, &op.key).await?,
+        };
+        if current.is_some_and(|row| row_version(&row) >= row_version(&op.row)) {
+            return Ok(());
+        }
+        let mut staged = self.staged();
+        staged
+            .tables
+            .entry(op.table.clone())
+            .or_default()
+            .rows
+            .insert(op.key.clone(), Some(op.row.clone()));
+        staged.ops.push(RowOp::Upsert(op));
+        Ok(())
+    }
+
+    async fn delete(&self, table: &str, key: &str) -> ReadModelResult<()> {
+        let mut staged = self.staged();
+        staged
+            .tables
+            .entry(table.to_string())
+            .or_default()
+            .rows
+            .insert(key.to_string(), None);
+        staged.ops.push(RowOp::Delete {
+            table: table.to_string(),
+            key: key.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn get(&self, table: &str, key: &str) -> ReadModelResult<Option<Row>> {
+        let staging = self.staged().lookup(table, key);
+        match staging {
+            Staging::Row(row) => Ok((!is_tombstone(&row)).then_some(row)),
+            Staging::Absent => Ok(None),
+            Staging::Base => self.base.get(table, key).await,
+        }
+    }
+
+    async fn find_by(
+        &self,
+        table: &str,
+        field: &str,
+        value: &serde_json::Value,
+    ) -> ReadModelResult<Vec<Row>> {
+        let cleared = self.staged().table_cleared(table);
+        let base_rows = if cleared {
+            Vec::new()
+        } else {
+            self.base.find_by(table, field, value).await?
+        };
+        Ok(self.merge(table, base_rows, |row| field_matches(row, field, value)))
+    }
+
+    async fn list(&self, table: &str) -> ReadModelResult<Vec<Row>> {
+        let cleared = self.staged().table_cleared(table);
+        let base_rows = if cleared {
+            Vec::new()
+        } else {
+            self.base.list(table).await?
+        };
+        Ok(self.merge(table, base_rows, |_| true))
+    }
+
+    async fn collection(
+        &self,
+        _table: &str,
+        _query: &CollectionQuery,
+    ) -> ReadModelResult<CollectionPage> {
+        Err(ReadModelError::unsupported(
+            "collection inside a ReadModelTransaction",
+        ))
+    }
+
+    async fn truncate(&self, table: &str) -> ReadModelResult<()> {
+        let mut staged = self.staged();
+        staged.tables.insert(
+            table.to_string(),
+            TableOverlay {
+                truncated: true,
+                rows: HashMap::new(),
+            },
+        );
+        staged.ops.push(RowOp::Truncate {
+            table: table.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn commit_batch(&self, _batch: ReadModelBatch) -> ReadModelResult<()> {
+        Err(ReadModelError::unsupported(
+            "nested commit_batch inside a ReadModelTransaction",
+        ))
     }
 }
 
@@ -604,6 +1206,308 @@ mod tests {
             query.filter = filter;
             assert!(store.collection("users_view", &query).await.is_err());
         }
+    }
+
+    fn key(id: &str) -> CheckpointKey {
+        CheckpointKey::new("P", "User", id)
+    }
+
+    fn cp(version: i64, last_sequence: i64) -> Checkpoint {
+        Checkpoint {
+            version,
+            last_sequence,
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_batch_compare_and_set_conflicts_write_nothing() {
+        let store = InMemoryReadModelStore::new();
+        let insert = CheckpointWrite {
+            key: key("u1"),
+            expected: None,
+            next: cp(1, 2),
+        };
+        store
+            .commit_batch(ReadModelBatch {
+                checkpoints: vec![insert.clone()],
+                ops: vec![RowOp::Upsert(Upsert::new("t", "u1", row("u1", "A", 2)))],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.checkpoint(&key("u1")).await.unwrap(), Some(cp(1, 2)));
+
+        // A second insert, or an update from a stale expectation, conflicts and
+        // leaves the row and the checkpoint unchanged.
+        for stale in [
+            insert,
+            CheckpointWrite {
+                key: key("u1"),
+                expected: Some(cp(1, 1)),
+                next: cp(1, 3),
+            },
+        ] {
+            let error = store
+                .commit_batch(ReadModelBatch {
+                    checkpoints: vec![stale],
+                    ops: vec![RowOp::Upsert(Upsert::new("t", "u1", row("u1", "B", 3)))],
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(error.is_conflict(), "{error:?}");
+        }
+        assert_eq!(store.get("t", "u1").await.unwrap().unwrap()["name"], "A");
+        assert_eq!(store.checkpoint(&key("u1")).await.unwrap(), Some(cp(1, 2)));
+    }
+
+    #[tokio::test]
+    async fn commit_batch_rejects_checkpoints_that_do_not_advance() {
+        let store = InMemoryReadModelStore::new();
+        for write in [
+            CheckpointWrite {
+                key: key("u1"),
+                expected: None,
+                next: cp(1, 0),
+            },
+            CheckpointWrite {
+                key: key("u1"),
+                expected: Some(cp(1, 4)),
+                next: cp(1, 4),
+            },
+        ] {
+            let error = store
+                .commit_batch(ReadModelBatch {
+                    checkpoints: vec![write],
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ReadModelError::WriteFailed { .. }),
+                "{error:?}"
+            );
+        }
+        store.commit_batch(ReadModelBatch::default()).await.unwrap();
+        assert!(store.checkpoints_of("P").is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_condition_skips_a_projection_built_at_its_version() {
+        let store = InMemoryReadModelStore::new();
+        store.set_checkpoint(key("u1"), cp(2, 5));
+        store
+            .upsert(Upsert::new("t", "u1", row("u1", "Old", 5)))
+            .await
+            .unwrap();
+        let reset = |condition| ProjectionReset {
+            projection: "P".into(),
+            table: "t".into(),
+            condition,
+        };
+        let error = store
+            .commit_batch(ReadModelBatch {
+                reset: Some(reset(ResetCondition::UnlessUniformAt(2))),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is_conflict());
+        assert_eq!(store.list("t").await.unwrap().len(), 1);
+
+        store
+            .commit_batch(ReadModelBatch {
+                reset: Some(reset(ResetCondition::UnlessUniformAt(3))),
+                checkpoints: vec![CheckpointWrite {
+                    key: key("u2"),
+                    expected: None,
+                    next: cp(3, 1),
+                }],
+                ops: vec![RowOp::Upsert(Upsert::new("t", "u2", row("u2", "New", 1)))],
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.checkpoints_of("P"), vec![(key("u2"), cp(3, 1))]);
+        assert_eq!(store.list("t").await.unwrap(), vec![row("u2", "New", 1)]);
+        assert_eq!(store.checkpoint_versions("P").await.unwrap(), Some((3, 3)));
+        assert_eq!(store.checkpoint_versions("Other").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn transaction_reads_its_own_staged_writes_and_commits_them_at_once() {
+        let store = InMemoryReadModelStore::new();
+        for (id, name) in [("a", "Base"), ("b", "Gone"), ("c", "Kept")] {
+            store
+                .upsert(Upsert::new(
+                    "t",
+                    id,
+                    json!({"id": id, "name": name, "tag": "x", "version": 1}),
+                ))
+                .await
+                .unwrap();
+        }
+        let tx = ReadModelTransaction::begin(&store).unwrap();
+        tx.upsert(Upsert::new(
+            "t",
+            "a",
+            json!({"id": "a", "name": "Staged", "tag": "x", "version": 2}),
+        ))
+        .await
+        .unwrap();
+        // A stale write against the staged row is ignored by the overlay gate.
+        tx.upsert(Upsert::new(
+            "t",
+            "a",
+            json!({"id": "a", "name": "Stale", "tag": "x", "version": 1}),
+        ))
+        .await
+        .unwrap();
+        tx.delete("t", "b").await.unwrap();
+        tx.upsert(Upsert::new(
+            "t",
+            "d",
+            json!({"id": "d", "version": 1, "_arc_deleted": true}),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(tx.get("t", "a").await.unwrap().unwrap()["name"], "Staged");
+        assert!(tx.get("t", "b").await.unwrap().is_none());
+        assert!(
+            tx.get("t", "d").await.unwrap().is_none(),
+            "tombstones stay hidden"
+        );
+        let mut names: Vec<String> = tx
+            .find_by("t", "tag", &json!("x"))
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Kept", "Staged"]);
+        assert_eq!(tx.list("t").await.unwrap().len(), 2);
+        assert!(matches!(
+            tx.collection("t", &CollectionQuery::new(10, 0).unwrap())
+                .await,
+            Err(ReadModelError::Unsupported { .. })
+        ));
+
+        // Nothing reached the store before the commit.
+        assert_eq!(store.get("t", "a").await.unwrap().unwrap()["name"], "Base");
+        tx.advance_checkpoint(CheckpointWrite {
+            key: key("a"),
+            expected: None,
+            next: cp(1, 1),
+        });
+        tx.advance_checkpoint(CheckpointWrite {
+            key: key("a"),
+            expected: Some(cp(9, 9)),
+            next: cp(1, 2),
+        });
+        assert_eq!(tx.checkpoint(&key("a")).await.unwrap(), Some(cp(1, 2)));
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.get("t", "a").await.unwrap().unwrap()["name"],
+            "Staged"
+        );
+        assert!(store.get("t", "b").await.unwrap().is_none());
+        assert_eq!(
+            store.checkpoint(&key("a")).await.unwrap(),
+            Some(cp(1, 2)),
+            "a second advance keeps the first expectation"
+        );
+    }
+
+    #[tokio::test]
+    async fn transaction_truncate_and_reset_hide_base_rows_and_drop_writes_nothing() {
+        let store = InMemoryReadModelStore::new();
+        store
+            .upsert(Upsert::new("t", "a", row("a", "Base", 1)))
+            .await
+            .unwrap();
+        store.set_checkpoint(key("a"), cp(1, 1));
+
+        let tx = ReadModelTransaction::begin(&store).unwrap();
+        tx.truncate("t").await.unwrap();
+        assert!(tx.get("t", "a").await.unwrap().is_none());
+        assert!(tx.list("t").await.unwrap().is_empty());
+        drop(tx);
+        assert_eq!(store.list("t").await.unwrap().len(), 1);
+
+        let tx = ReadModelTransaction::begin_with_reset(
+            &store,
+            ProjectionReset {
+                projection: "P".into(),
+                table: "t".into(),
+                condition: ResetCondition::Always,
+            },
+        )
+        .unwrap();
+        assert!(tx.get("t", "a").await.unwrap().is_none());
+        assert_eq!(tx.checkpoint(&key("a")).await.unwrap(), None);
+        tx.upsert(Upsert::new("t", "a", row("a", "Rebuilt", 1)))
+            .await
+            .unwrap();
+        tx.advance_checkpoint(CheckpointWrite {
+            key: key("a"),
+            expected: None,
+            next: cp(1, 1),
+        });
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.get("t", "a").await.unwrap().unwrap()["name"],
+            "Rebuilt"
+        );
+    }
+
+    #[tokio::test]
+    async fn transactions_need_checkpoint_support_and_do_not_nest() {
+        struct Plain;
+        #[async_trait]
+        impl ReadModelStore for Plain {
+            async fn upsert(&self, _: Upsert) -> ReadModelResult<()> {
+                Ok(())
+            }
+            async fn delete(&self, _: &str, _: &str) -> ReadModelResult<()> {
+                Ok(())
+            }
+            async fn get(&self, _: &str, _: &str) -> ReadModelResult<Option<Row>> {
+                Ok(None)
+            }
+            async fn find_by(&self, _: &str, _: &str, _: &Row) -> ReadModelResult<Vec<Row>> {
+                Ok(Vec::new())
+            }
+            async fn list(&self, _: &str) -> ReadModelResult<Vec<Row>> {
+                Ok(Vec::new())
+            }
+            async fn collection(
+                &self,
+                _: &str,
+                _: &CollectionQuery,
+            ) -> ReadModelResult<CollectionPage> {
+                Ok(CollectionPage {
+                    rows: Vec::new(),
+                    has_next: false,
+                })
+            }
+            async fn truncate(&self, _: &str) -> ReadModelResult<()> {
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            ReadModelTransaction::begin(&Plain),
+            Err(ReadModelError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            Plain.commit_batch(ReadModelBatch::default()).await,
+            Err(ReadModelError::Unsupported { .. })
+        ));
+        let store = InMemoryReadModelStore::new();
+        let tx = ReadModelTransaction::begin(&store).unwrap();
+        assert!(!tx.supports_checkpoints());
+        assert!(ReadModelTransaction::begin(&tx).is_err());
+        assert!(tx.commit_batch(ReadModelBatch::default()).await.is_err());
     }
 
     #[test]

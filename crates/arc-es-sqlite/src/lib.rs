@@ -13,7 +13,8 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, VersionCheck,
+    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, ProjectionRead,
+    VersionCheck,
 };
 use arc_core::integrity::{EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError};
 use arc_core::snapshot::Snapshot;
@@ -249,9 +250,23 @@ mod schema {
             created_at -> BigInt,
         }
     }
+
+    // Owned by `SqliteReadModelStore` (ADR 0006); the event store only reads
+    // it to stream events past each aggregate's checkpoint.
+    diesel::table! {
+        projection_checkpoints (projection, aggregate_type, aggregate_id) {
+            projection -> Text,
+            version -> BigInt,
+            aggregate_type -> Text,
+            aggregate_id -> Text,
+            last_sequence -> BigInt,
+        }
+    }
+
+    diesel::allow_tables_to_appear_in_same_query!(events, projection_checkpoints);
 }
 
-use schema::{events, snapshots};
+use schema::{events, projection_checkpoints, snapshots};
 
 type Pool = r2d2::Pool<ConnectionManager<SqliteConnection>>;
 
@@ -560,6 +575,49 @@ fn verify_stream_integrity_records(
     Ok(events)
 }
 
+/// Verify a stream read that may skip sequences within an aggregate (events
+/// of other types filtered out). Each event is checked against its immediate
+/// predecessor: the previous event of the read when its sequence is the one
+/// just before, else the stored predecessor.
+fn verify_filtered_stream_integrity_records(
+    conn: &mut SqliteConnection,
+    integrity: &IntegrityConfig,
+    records: &[EventRecord],
+) -> EventStoreResult<Vec<Event>> {
+    use std::collections::HashMap;
+
+    let mut last_by_aggregate: HashMap<(String, String), (i64, EventSignature)> = HashMap::new();
+    let mut events = Vec::with_capacity(records.len());
+
+    for record in records {
+        let event = record.to_event()?;
+        let stream = (event.aggregate_type.clone(), event.aggregate_id.clone());
+        let previous = match last_by_aggregate.get(&stream) {
+            Some((sequence, sig)) if *sequence == event.sequence - 1 => sig.clone(),
+            _ => previous_signature_for_aggregate(
+                conn,
+                Some(&event.aggregate_type),
+                &event.aggregate_id,
+                event.sequence,
+            )?,
+        };
+
+        let expected = integrity.chain.sign_event(&previous, &event)?;
+        let claimed = required_signature(record, &event.aggregate_id, event.sequence)?;
+        if expected != claimed {
+            return Err(EventStoreError::from(IntegrityError::BrokenAt {
+                aggregate_id: event.aggregate_id,
+                sequence: event.sequence,
+            }));
+        }
+
+        last_by_aggregate.insert(stream, (event.sequence, claimed));
+        events.push(event);
+    }
+
+    Ok(events)
+}
+
 #[async_trait]
 impl EventStore for SqliteEventStore {
     async fn append(
@@ -857,6 +915,76 @@ impl EventStore for SqliteEventStore {
 
             match integrity.as_ref() {
                 Some(integrity) => verify_stream_integrity_records(&mut conn, integrity, &records),
+                None => records.iter().map(|r| r.to_event()).collect(),
+            }
+        })
+        .await
+        .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
+    }
+
+    async fn stream_for_projection(
+        &self,
+        event_types: &[String],
+        read: ProjectionRead<'_>,
+    ) -> EventStoreResult<Vec<Event>> {
+        if event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let event_types = event_types.to_vec();
+        let projection = match read {
+            ProjectionRead::All => None,
+            ProjectionRead::AfterCheckpoints { projection } => Some(projection.to_string()),
+        };
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+        let integrity = self.integrity.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mut conn = pool.get().map_err(|e| {
+                EventStoreError::database(format!("Failed to get connection: {}", e))
+            })?;
+            let _reading = gate.read(&mut conn);
+
+            let records: Vec<EventRecord> = match &projection {
+                None => events::table
+                    .filter(events::event_type.eq_any(&event_types))
+                    .order(events::id.asc())
+                    .load(&mut conn),
+                Some(projection) => events::table
+                    .left_join(
+                        projection_checkpoints::table.on(projection_checkpoints::projection
+                            .eq(projection)
+                            .and(projection_checkpoints::aggregate_type.eq(events::aggregate_type))
+                            .and(projection_checkpoints::aggregate_id.eq(events::aggregate_id))),
+                    )
+                    .filter(events::event_type.eq_any(&event_types))
+                    .filter(
+                        projection_checkpoints::last_sequence
+                            .nullable()
+                            .is_null()
+                            .or(events::sequence
+                                .nullable()
+                                .gt(projection_checkpoints::last_sequence.nullable())),
+                    )
+                    .select(events::all_columns)
+                    .order(events::id.asc())
+                    .load(&mut conn),
+            }
+            .map_err(|e| {
+                let message = e.to_string();
+                if message.contains("no such table: projection_checkpoints") {
+                    EventStoreError::database(
+                        read_model_store::MISSING_CHECKPOINTS_TABLE.to_string(),
+                    )
+                } else {
+                    EventStoreError::database(message)
+                }
+            })?;
+
+            match integrity.as_ref() {
+                Some(integrity) => {
+                    verify_filtered_stream_integrity_records(&mut conn, integrity, &records)
+                }
                 None => records.iter().map(|r| r.to_event()).collect(),
             }
         })
@@ -1495,6 +1623,78 @@ mod tests {
             assert_eq!(row.integrity_signature.as_deref().map(str::len), Some(64));
             assert_eq!(row.integrity_key_id.as_deref(), Some("test-key"));
         }
+    }
+
+    #[tokio::test]
+    async fn stream_for_projection_filters_by_type_and_checkpoint_and_verifies_gaps() {
+        let store = setup_integrity_test_store().await;
+        let events = [
+            (1, "Created"),
+            (2, "Ignored"),
+            (3, "Renamed"),
+            (4, "Renamed"),
+        ]
+        .into_iter()
+        .map(|(sequence, ty)| stamped_event("Item", "a", sequence, ty, json!({})))
+        .collect();
+        store.append("a", VersionCheck::New, events).await.unwrap();
+        let handles = vec!["Created".to_string(), "Renamed".to_string()];
+        let sequences = |events: Vec<Event>| events.iter().map(|e| e.sequence).collect::<Vec<_>>();
+
+        // Sequence 3 follows an unhandled 2: it is verified against 2's signature.
+        let all = store
+            .stream_for_projection(&handles, ProjectionRead::All)
+            .await
+            .unwrap();
+        assert_eq!(sequences(all), [1, 3, 4]);
+        assert!(store
+            .stream_for_projection(&[], ProjectionRead::All)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let pool = store.pool.clone();
+        let exec = move |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    diesel::sql_query(sql)
+                        .execute(&mut *pool.get().unwrap())
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+            }
+        };
+        exec("INSERT INTO projection_checkpoints VALUES ('P', 1, 'Item', 'a', 3)").await;
+        let after = ProjectionRead::AfterCheckpoints { projection: "P" };
+        assert_eq!(
+            sequences(store.stream_for_projection(&handles, after).await.unwrap()),
+            [4]
+        );
+        let other = ProjectionRead::AfterCheckpoints {
+            projection: "Other",
+        };
+        assert_eq!(
+            sequences(store.stream_for_projection(&handles, other).await.unwrap()),
+            [1, 3, 4]
+        );
+
+        exec("UPDATE events SET payload = '{\"x\": 1}' WHERE sequence = 4").await;
+        assert!(matches!(
+            store.stream_for_projection(&handles, after).await,
+            Err(EventStoreError::Integrity { .. })
+        ));
+
+        exec("DROP TABLE projection_checkpoints").await;
+        let error = store
+            .stream_for_projection(&handles, after)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("create_projection_checkpoints"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
