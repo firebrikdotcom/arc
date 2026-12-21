@@ -10,10 +10,10 @@ use arc_core::integrity::{EventSignature, HmacSha256Chain, IntegrityChain, Integ
 use arc_core::snapshot::Snapshot;
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-#[cfg(test)]
 use sqlx::AssertSqlSafe;
 use sqlx::Row;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 // Re-export for convenience, matching arc-es-sqlite.
@@ -65,14 +65,218 @@ BEGIN
             UNIQUE (aggregate_type, aggregate_id, sequence);
     END IF;
 END $$;
-DROP INDEX IF EXISTS idx_events_aggregate;
-CREATE INDEX idx_events_aggregate
-    ON events(aggregate_type, aggregate_id, sequence);
-CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
-CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events("timestamp");
-CREATE INDEX IF NOT EXISTS idx_events_actor_id ON events(actor_id);
-CREATE INDEX IF NOT EXISTS idx_events_correlation_id ON events(correlation_id);
+-- `CREATE INDEX IF NOT EXISTS` takes a SHARE lock on `events` before it checks
+-- whether the index exists, so it would wait for (and queue new appends behind)
+-- any open write transaction on every start. Look the index up first instead.
+DO $$
+DECLARE
+    events_ns oid := (SELECT relnamespace FROM pg_class WHERE oid = 'events'::regclass);
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_type' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_type ON events(event_type);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_timestamp' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_timestamp ON events("timestamp");
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_actor_id' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_actor_id ON events(actor_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_class
+                   WHERE relname = 'idx_events_correlation_id' AND relnamespace = events_ns) THEN
+        CREATE INDEX idx_events_correlation_id ON events(correlation_id);
+    END IF;
+END $$;
 "#;
+
+/// The stream index `idx_events_aggregate` must cover exactly these columns, in
+/// this order. Databases created before aggregate types were part of a stream's
+/// identity have it on `(aggregate_id, sequence)`.
+const AGGREGATE_INDEX: &str = "idx_events_aggregate";
+
+/// The name `idx_events_aggregate` is rebuilt under before it replaces the old
+/// one (see [`ensure_aggregate_index`]).
+const AGGREGATE_INDEX_BUILD: &str = "idx_events_aggregate_build";
+
+/// One row: the quoted schema of the `events` table `search_path` resolves to,
+/// and whether its `idx_events_aggregate` is usable as is: NULL when there is
+/// none, false when it has another shape or is INVALID (an interrupted
+/// `CREATE INDEX CONCURRENTLY`), true when it is a valid plain b-tree on
+/// `(aggregate_type, aggregate_id, sequence)`. Catalog reads only: no lock on
+/// `events`.
+const AGGREGATE_INDEX_STATE: &str = r#"
+SELECT quote_ident(n.nspname) AS events_schema,
+       (SELECT i.indisvalid
+               AND i.indrelid = t.oid
+               AND i.indpred IS NULL
+               AND i.indexprs IS NULL
+               AND am.amname = 'btree'
+               AND ARRAY(SELECT a.attname::text
+                         FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                         JOIN pg_attribute a
+                           ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                         ORDER BY k.ord)
+                   = ARRAY['aggregate_type', 'aggregate_id', 'sequence']
+        FROM pg_class ic
+        JOIN pg_index i ON i.indexrelid = ic.oid
+        JOIN pg_am am ON am.oid = ic.relam
+        WHERE ic.relname = 'idx_events_aggregate'
+          AND ic.relnamespace = t.relnamespace) AS usable
+FROM pg_class t
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE t.oid = 'events'::regclass
+"#;
+
+/// Session advisory lock that serializes [`PostgresEventStore::initialize_schema`]
+/// across processes (several replicas running `migrate` at once). The same key
+/// as the relay-index build on the `feat/arc-laravel` branch, so both kinds of
+/// schema setup take turns once that branch lands.
+const EVENTS_SCHEMA_LOCK: i64 = 0x4172_6349_6478_0001;
+
+/// How often a waiting initializer retries [`EVENTS_SCHEMA_LOCK`].
+const SCHEMA_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How often a waiting initializer logs that it is still waiting.
+const SCHEMA_LOCK_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+fn db_error(error: impl std::fmt::Display) -> EventStoreError {
+    EventStoreError::database(error.to_string())
+}
+
+/// Take [`EVENTS_SCHEMA_LOCK`] on `conn`, waiting as long as it takes.
+///
+/// Polls with `pg_try_advisory_lock` rather than blocking in `pg_advisory_lock`:
+/// a session blocked in that call keeps a snapshot open, and the holder's
+/// `CREATE INDEX CONCURRENTLY` waits for every older snapshot, so the two would
+/// deadlock. Between polls the waiter holds no snapshot.
+async fn acquire_schema_lock(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+    let started = Instant::now();
+    let mut next_warning = SCHEMA_LOCK_WARN_INTERVAL;
+    loop {
+        let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+            .bind(EVENTS_SCHEMA_LOCK)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_error)?;
+        if locked {
+            return Ok(());
+        }
+        let waited = started.elapsed();
+        if waited >= next_warning {
+            next_warning += SCHEMA_LOCK_WARN_INTERVAL;
+            tracing::warn!(
+                waited_secs = waited.as_secs(),
+                "still waiting for another process to finish setting up the event store schema"
+            );
+        }
+        tokio::time::sleep(SCHEMA_LOCK_POLL_INTERVAL).await;
+    }
+}
+
+/// Release [`EVENTS_SCHEMA_LOCK`] and close `conn`. When the unlock fails,
+/// dropping the connection closes its session, which releases the lock.
+async fn release_schema_lock(mut conn: sqlx::PgConnection) {
+    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(EVENTS_SCHEMA_LOCK)
+        .execute(&mut conn)
+        .await;
+    if unlocked.is_ok() {
+        let _ = sqlx::Connection::close(conn).await;
+    }
+}
+
+/// Run one statement on its own, outside any transaction (`CONCURRENTLY`
+/// requires that).
+async fn execute_alone(conn: &mut sqlx::PgConnection, statement: String) -> EventStoreResult<()> {
+    sqlx::raw_sql(AssertSqlSafe(statement))
+        .execute(&mut *conn)
+        .await
+        .map_err(db_error)
+        .map(drop)
+}
+
+/// Make `idx_events_aggregate` a valid index on
+/// `(aggregate_type, aggregate_id, sequence)`. The caller holds
+/// [`EVENTS_SCHEMA_LOCK`] on `conn`, outside a transaction.
+///
+/// A correct index is left alone: the check reads the catalog only, so a start
+/// against an up-to-date database takes no lock on `events`. Otherwise (missing,
+/// old `(aggregate_id, sequence)` shape, or INVALID) the index is rebuilt
+/// without blocking appends: `CREATE INDEX CONCURRENTLY` under a temporary
+/// name, then `DROP INDEX CONCURRENTLY` of the old one and a rename. Building
+/// first keeps the old index serving reads for the whole build; the drop and
+/// rename that follow are short. A run cut off mid-way leaves either the old
+/// index plus an INVALID build index or only the build index; both are cleaned
+/// up and finished by the next run, which drops any leftover build index first.
+async fn ensure_aggregate_index(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+    let state = sqlx::query(AGGREGATE_INDEX_STATE)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_error)?;
+    let schema: String = state.try_get("events_schema").map_err(db_error)?;
+    let usable: Option<bool> = state.try_get("usable").map_err(db_error)?;
+    if usable == Some(true) {
+        return Ok(());
+    }
+    if usable.is_none() {
+        tracing::info!(
+            index = AGGREGATE_INDEX,
+            "creating the events stream index concurrently"
+        );
+    } else {
+        tracing::warn!(
+            index = AGGREGATE_INDEX,
+            "rebuilding the outdated or invalid events stream index concurrently; \
+             appends continue meanwhile"
+        );
+    }
+    let build = format!("{schema}.{AGGREGATE_INDEX_BUILD}");
+    execute_alone(conn, format!("DROP INDEX CONCURRENTLY IF EXISTS {build}")).await?;
+    execute_alone(
+        conn,
+        format!(
+            "CREATE INDEX CONCURRENTLY {AGGREGATE_INDEX_BUILD} \
+             ON {schema}.events (aggregate_type, aggregate_id, sequence)"
+        ),
+    )
+    .await?;
+    execute_alone(
+        conn,
+        format!("DROP INDEX CONCURRENTLY IF EXISTS {schema}.{AGGREGATE_INDEX}"),
+    )
+    .await?;
+    execute_alone(
+        conn,
+        format!("ALTER INDEX {build} RENAME TO {AGGREGATE_INDEX}"),
+    )
+    .await
+}
+
+/// The DDL of [`PostgresEventStore::initialize_schema`], under [`EVENTS_SCHEMA_LOCK`].
+async fn initialize_locked(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+    sqlx::raw_sql(EVENTS_SCHEMA)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_error)?;
+    sqlx::raw_sql(EVENTS_PAYLOAD_JSON_MIGRATION)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_error)?;
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS event_publications \
+         (event_id TEXT PRIMARY KEY REFERENCES events(event_id))",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    sqlx::raw_sql(SNAPSHOTS_SCHEMA)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_error)?;
+    ensure_aggregate_index(conn).await
+}
 
 /// Forward migration for databases created before event payloads retained JSON
 /// text. The type check makes this safe to run on both fresh and upgraded DBs.
@@ -523,23 +727,31 @@ impl PostgresEventStore {
     }
 
     /// Create the `events` and `snapshots` tables and their indexes if absent.
-    /// Idempotent; safe to call on every startup.
+    /// Idempotent; safe to call on every startup, and from several processes at
+    /// once: they take turns under a session advisory lock.
+    ///
+    /// Against an up-to-date schema it reads the catalog and changes nothing,
+    /// so it does not block appends. When `idx_events_aggregate` is missing,
+    /// has the pre-0.10 `(aggregate_id, sequence)` shape or is INVALID, it is
+    /// rebuilt with `CREATE INDEX CONCURRENTLY`: appends continue, but the
+    /// build waits for transactions already open on the database to finish.
+    ///
+    /// # Errors
+    ///
+    /// A database error from any of the DDL statements.
     pub async fn initialize_schema(&self) -> EventStoreResult<()> {
-        sqlx::raw_sql(EVENTS_SCHEMA)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
-        sqlx::raw_sql(EVENTS_PAYLOAD_JSON_MIGRATION)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
-        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS event_publications (event_id TEXT PRIMARY KEY REFERENCES events(event_id))")
-            .execute(&self.pool).await.map_err(|e| EventStoreError::database(e.to_string()))?;
-        sqlx::raw_sql(SNAPSHOTS_SCHEMA)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
-        Ok(())
+        // A connection of its own, outside the pool: the advisory lock belongs to
+        // its session, and `CONCURRENTLY` needs statements run outside a
+        // transaction. If this future is dropped mid-way, the connection closes
+        // and the server releases the lock.
+        let mut conn = self.pool.acquire().await.map_err(db_error)?.detach();
+        let initialized = async {
+            acquire_schema_lock(&mut conn).await?;
+            initialize_locked(&mut conn).await
+        }
+        .await;
+        release_schema_lock(conn).await;
+        initialized
     }
 
     async fn required_signature(
@@ -2112,8 +2324,8 @@ mod tests {
             .execute(&mut *lock_tx)
             .await
             .unwrap();
-        // Isolate the migration's idempotent lock behavior from the existing
-        // startup index refresh, which independently acquires table locks.
+        // Run the migration on its own, so this checks its guard rather than the
+        // rest of the initializer.
         for _ in 0..2 {
             sqlx::raw_sql(EVENTS_PAYLOAD_JSON_MIGRATION)
                 .execute(target_store.pool())
@@ -3101,5 +3313,287 @@ mod tests {
 
         drop_guard_scratch(&pool).await;
         pool.close().await;
+    }
+
+    /// A store whose `search_path` is a schema of its own, recreated for the test, so
+    /// it can reshape `events` and its indexes without touching other tests' tables.
+    /// `lock_timeout` turns a wait for a lock on `events` into an error instead of a hang.
+    async fn isolated_store(name: &str) -> Option<(PostgresEventStore, String)> {
+        let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").ok()?;
+        let schema = format!("arc_idx_{name}_{}", std::process::id());
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        admin.close().await;
+        Some((isolated_store_in(&url, &schema).await, schema))
+    }
+
+    async fn isolated_store_in(url: &str, schema: &str) -> PostgresEventStore {
+        let options = PgConnectOptions::from_str(url)
+            .unwrap()
+            .options([("search_path", schema), ("lock_timeout", "2s")]);
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        PostgresEventStore::with_pool(pool)
+    }
+
+    async fn drop_isolated_schema(store: &PostgresEventStore, schema: &str) {
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    /// `idx_events_aggregate` as the catalog has it: its oid, relfilenode, whether it
+    /// is valid, and its definition. `None` when it does not exist.
+    async fn aggregate_index(store: &PostgresEventStore) -> Option<(i64, i64, bool, String)> {
+        let row = sqlx::query(
+            "SELECT c.oid::int8 AS oid, c.relfilenode::int8 AS filenode, i.indisvalid, \
+                    pg_get_indexdef(c.oid) AS def \
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+             WHERE c.oid = to_regclass('idx_events_aggregate')",
+        )
+        .fetch_optional(store.pool())
+        .await
+        .unwrap()?;
+        Some((
+            row.get("oid"),
+            row.get("filenode"),
+            row.get("indisvalid"),
+            row.get("def"),
+        ))
+    }
+
+    /// Assert `idx_events_aggregate` is the one valid index on the stream columns and
+    /// no build index is left over; returns its oid.
+    async fn assert_correct_aggregate_index(store: &PostgresEventStore) -> i64 {
+        let (oid, _, valid, def) = aggregate_index(store).await.expect("index exists");
+        assert!(valid, "idx_events_aggregate is valid");
+        assert!(
+            def.ends_with("USING btree (aggregate_type, aggregate_id, sequence)"),
+            "unexpected definition: {def}"
+        );
+        let leftover: bool =
+            sqlx::query_scalar("SELECT to_regclass('idx_events_aggregate_build') IS NOT NULL")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(!leftover, "the build index was left behind");
+        oid
+    }
+
+    async fn insert_raw_event(executor: impl sqlx::PgExecutor<'_>, sequence: i64) {
+        sqlx::query(
+            "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, \
+                                 payload, \"timestamp\") \
+             VALUES (gen_random_uuid()::text, 'Idx', 'idx-1', $1, 'Seen', '{}', 0)",
+        )
+        .bind(sequence)
+        .execute(executor)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_initialize_schema_leaves_a_correct_aggregate_index_untouched() {
+        let Some((store, schema)) = isolated_store("untouched").await else {
+            return;
+        };
+        store.initialize_schema().await.unwrap();
+        let first = aggregate_index(&store).await.expect("index exists");
+        assert_correct_aggregate_index(&store).await;
+
+        store.initialize_schema().await.unwrap();
+        store.initialize_schema().await.unwrap();
+
+        let after = aggregate_index(&store).await.expect("index exists");
+        assert_eq!(
+            (first.0, first.1),
+            (after.0, after.1),
+            "a correct index must be neither dropped nor rebuilt"
+        );
+        drop_isolated_schema(&store, &schema).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_initialize_schema_replaces_the_old_aggregate_index_shape() {
+        let Some((store, schema)) = isolated_store("old_shape").await else {
+            return;
+        };
+        store.initialize_schema().await.unwrap();
+        for sequence in 1..=3 {
+            insert_raw_event(store.pool(), sequence).await;
+        }
+        // The pre-0.10 index, before aggregate types were part of a stream's identity.
+        sqlx::raw_sql(
+            "DROP INDEX idx_events_aggregate; \
+             CREATE INDEX idx_events_aggregate ON events(aggregate_id, sequence)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let (old_oid, ..) = aggregate_index(&store).await.expect("old index exists");
+
+        store.initialize_schema().await.unwrap();
+
+        let new_oid = assert_correct_aggregate_index(&store).await;
+        assert_ne!(old_oid, new_oid, "the old-shape index was replaced");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        drop_isolated_schema(&store, &schema).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_initialize_schema_rebuilds_an_invalid_aggregate_index() {
+        let Some((store, schema)) = isolated_store("invalid").await else {
+            return;
+        };
+        store.initialize_schema().await.unwrap();
+        insert_raw_event(store.pool(), 1).await;
+        // What an interrupted CREATE INDEX CONCURRENTLY leaves behind, both for the
+        // index itself and for an earlier rebuild cut off before its rename.
+        sqlx::raw_sql(
+            "CREATE INDEX idx_events_aggregate_build ON events(aggregate_id); \
+             UPDATE pg_index SET indisvalid = false \
+             WHERE indexrelid IN (to_regclass('idx_events_aggregate'), \
+                                  to_regclass('idx_events_aggregate_build'))",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let (invalid_oid, _, valid, _) = aggregate_index(&store).await.expect("index exists");
+        assert!(!valid, "the setup marked the index INVALID");
+
+        store.initialize_schema().await.unwrap();
+
+        let rebuilt_oid = assert_correct_aggregate_index(&store).await;
+        assert_ne!(invalid_oid, rebuilt_oid, "the INVALID index was rebuilt");
+
+        // A run cut off between dropping the old index and the rename: only the
+        // build index is left.
+        sqlx::raw_sql("ALTER INDEX idx_events_aggregate RENAME TO idx_events_aggregate_build")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(aggregate_index(&store).await.is_none());
+        store.initialize_schema().await.unwrap();
+        assert_correct_aggregate_index(&store).await;
+        drop_isolated_schema(&store, &schema).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_initialize_schema_does_not_block_appends_on_an_up_to_date_schema() {
+        let Some((store, schema)) = isolated_store("no_block").await else {
+            return;
+        };
+        store.initialize_schema().await.unwrap();
+        let before = aggregate_index(&store).await.expect("index exists");
+
+        // An append in flight: its transaction holds ROW EXCLUSIVE on `events`. Every
+        // lock that would block an append conflicts with that lock, so an initializer
+        // that needs one waits here until `lock_timeout` (2 s) fails it.
+        let mut writer = store.pool().begin().await.unwrap();
+        insert_raw_event(&mut *writer, 1).await;
+
+        let initialized =
+            tokio::time::timeout(Duration::from_secs(10), store.initialize_schema()).await;
+        assert!(
+            matches!(initialized, Ok(Ok(()))),
+            "initialize_schema waited on the open append: {initialized:?}"
+        );
+        // Another append goes through while the first is still open.
+        insert_raw_event(store.pool(), 2).await;
+        writer.commit().await.unwrap();
+
+        let after = aggregate_index(&store).await.expect("index exists");
+        assert_eq!((before.0, before.1), (after.0, after.1));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        drop_isolated_schema(&store, &schema).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn test_live_concurrent_initialize_schema_calls_end_with_one_valid_index() {
+        let Some((first, schema)) = isolated_store("concurrent").await else {
+            return;
+        };
+        let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap();
+        let second = isolated_store_in(&url, &schema).await;
+        let third = isolated_store_in(&url, &schema).await;
+
+        // A fresh schema: every caller races to create the tables and the index.
+        let (a, b, c) = tokio::join!(
+            first.initialize_schema(),
+            second.initialize_schema(),
+            third.initialize_schema()
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        assert_correct_aggregate_index(&first).await;
+
+        // An old-shape index: every caller finds it outdated and races to rebuild.
+        insert_raw_event(first.pool(), 1).await;
+        sqlx::raw_sql(
+            "DROP INDEX idx_events_aggregate; \
+             CREATE INDEX idx_events_aggregate ON events(aggregate_id, sequence)",
+        )
+        .execute(first.pool())
+        .await
+        .unwrap();
+        let (a, b, c) = tokio::join!(
+            first.initialize_schema(),
+            second.initialize_schema(),
+            third.initialize_schema()
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        assert_correct_aggregate_index(&first).await;
+        let stream_indexes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_index \
+             WHERE indrelid = 'events'::regclass AND NOT indisunique \
+               AND pg_get_indexdef(indexrelid) LIKE '%(aggregate_type, aggregate_id, sequence)'",
+        )
+        .fetch_one(first.pool())
+        .await
+        .unwrap();
+        assert_eq!(stream_indexes, 1, "exactly one non-unique stream index");
+
+        // Every session let go of the advisory lock.
+        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(EVENTS_SCHEMA_LOCK)
+            .fetch_one(first.pool())
+            .await
+            .unwrap();
+        assert!(free, "an initializer kept the schema lock");
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(EVENTS_SCHEMA_LOCK)
+            .execute(first.pool())
+            .await
+            .unwrap();
+        drop_isolated_schema(&first, &schema).await;
     }
 }

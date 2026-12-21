@@ -108,6 +108,13 @@ application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection` to
 types do not unify. Move the application to sqlx 0.9 and Rust 1.94, or stay on
 Arc 0.10.x.
 
+After 0.11.1, `PostgresEventStore::initialize_schema()` (and so `migrate`) no
+longer rebuilds `idx_events_aggregate` on every call; a correct index is left
+alone and appends are not blocked. Nothing to do. A database whose index is
+missing, has the old shape or is INVALID gets it rebuilt once with
+`CREATE INDEX CONCURRENTLY`, which waits for transactions already open; see
+[Postgres setup](postgres-setup.md#locks-and-index-builds-during-initialize_schema).
+
 ### Projection checkpoints (0.11.0) — upgrade steps
 
 `arc serve` no longer clears and replays every read model at every start

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `PostgresEventStore::initialize_schema()` (run by `migrate` and at
+  startup) no longer drops and recreates `idx_events_aggregate` on every
+  call. That rebuild locked `events` against appends for as long as the
+  index took to build. Now a correct index is left alone and no lock is
+  taken on `events`. An index that is missing, still has the old
+  `(aggregate_id, sequence)` shape, or was left INVALID by an interrupted
+  build is rebuilt with `CREATE INDEX CONCURRENTLY`, so appends keep going.
+  Several processes initializing at once take turns under an advisory
+  lock. The other `events` indexes are looked up before being created, so
+  an open append no longer makes startup wait.
+
 ## 0.11.1 - 2026-12-21
 
 ### Fixed
