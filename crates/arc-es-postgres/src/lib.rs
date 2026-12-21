@@ -101,14 +101,22 @@ const AGGREGATE_INDEX: &str = "idx_events_aggregate";
 const AGGREGATE_INDEX_BUILD: &str = "idx_events_aggregate_build";
 
 /// One row: the quoted schema of the `events` table `search_path` resolves to,
-/// and whether its `idx_events_aggregate` is usable as is: NULL when there is
-/// none, false when it has another shape or is INVALID (an interrupted
-/// `CREATE INDEX CONCURRENTLY`), true when it is a valid plain b-tree on
-/// `(aggregate_type, aggregate_id, sequence)`. Catalog reads only: no lock on
-/// `events`.
+/// and whether its `idx_events_aggregate` (`usable`) and
+/// `idx_events_aggregate_build` (`build_usable`) are usable as they are: NULL
+/// when there is none, false when it has another shape or is INVALID (an
+/// interrupted `CREATE INDEX CONCURRENTLY`), true when it is a valid plain
+/// b-tree on `events (aggregate_type, aggregate_id, sequence)`. Catalog reads
+/// only: no lock on `events`.
 const AGGREGATE_INDEX_STATE: &str = r#"
 SELECT quote_ident(n.nspname) AS events_schema,
-       (SELECT i.indisvalid
+       bool_or(ix.usable) FILTER (WHERE ix.relname = 'idx_events_aggregate') AS usable,
+       bool_or(ix.usable) FILTER (WHERE ix.relname = 'idx_events_aggregate_build')
+           AS build_usable
+FROM pg_class t
+JOIN pg_namespace n ON n.oid = t.relnamespace
+LEFT JOIN LATERAL (
+    SELECT ic.relname,
+           i.indisvalid
                AND i.indrelid = t.oid
                AND i.indpred IS NULL
                AND i.indexprs IS NULL
@@ -118,15 +126,15 @@ SELECT quote_ident(n.nspname) AS events_schema,
                          JOIN pg_attribute a
                            ON a.attrelid = i.indrelid AND a.attnum = k.attnum
                          ORDER BY k.ord)
-                   = ARRAY['aggregate_type', 'aggregate_id', 'sequence']
-        FROM pg_class ic
-        JOIN pg_index i ON i.indexrelid = ic.oid
-        JOIN pg_am am ON am.oid = ic.relam
-        WHERE ic.relname = 'idx_events_aggregate'
-          AND ic.relnamespace = t.relnamespace) AS usable
-FROM pg_class t
-JOIN pg_namespace n ON n.oid = t.relnamespace
+                   = ARRAY['aggregate_type', 'aggregate_id', 'sequence'] AS usable
+    FROM pg_class ic
+    JOIN pg_index i ON i.indexrelid = ic.oid
+    JOIN pg_am am ON am.oid = ic.relam
+    WHERE ic.relname IN ('idx_events_aggregate', 'idx_events_aggregate_build')
+      AND ic.relnamespace = t.relnamespace
+) ix ON true
 WHERE t.oid = 'events'::regclass
+GROUP BY n.nspname
 "#;
 
 /// Session advisory lock that serializes [`PostgresEventStore::initialize_schema`]
@@ -207,9 +215,16 @@ async fn execute_alone(conn: &mut sqlx::PgConnection, statement: String) -> Even
 /// without blocking appends: `CREATE INDEX CONCURRENTLY` under a temporary
 /// name, then `DROP INDEX CONCURRENTLY` of the old one and a rename. Building
 /// first keeps the old index serving reads for the whole build; the drop and
-/// rename that follow are short. A run cut off mid-way leaves either the old
-/// index plus an INVALID build index or only the build index; both are cleaned
-/// up and finished by the next run, which drops any leftover build index first.
+/// rename that follow are short.
+///
+/// A run cut off mid-way leaves a build index behind, next to the old index or
+/// alone. When the client goes away during the build, the server usually
+/// finishes the in-flight `CREATE INDEX CONCURRENTLY` before it ends the
+/// session (and only then releases the lock), so the build index is often
+/// complete and VALID. The next run reuses a valid build index of the right
+/// shape and goes straight to the drop and rename, so a large table never has
+/// to be indexed twice; it drops and rebuilds a build index that is INVALID or
+/// has another shape.
 async fn ensure_aggregate_index(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
     let state = sqlx::query(AGGREGATE_INDEX_STATE)
         .fetch_one(&mut *conn)
@@ -217,36 +232,54 @@ async fn ensure_aggregate_index(conn: &mut sqlx::PgConnection) -> EventStoreResu
         .map_err(db_error)?;
     let schema: String = state.try_get("events_schema").map_err(db_error)?;
     let usable: Option<bool> = state.try_get("usable").map_err(db_error)?;
+    let build_usable: Option<bool> = state.try_get("build_usable").map_err(db_error)?;
     if usable == Some(true) {
         return Ok(());
     }
-    if usable.is_none() {
+    let build = format!("{schema}.{AGGREGATE_INDEX_BUILD}");
+    if build_usable == Some(true) {
         tracing::info!(
             index = AGGREGATE_INDEX,
-            "creating the events stream index concurrently"
+            build_index = AGGREGATE_INDEX_BUILD,
+            "finishing an earlier events stream index build: reusing its valid build index"
         );
     } else {
-        tracing::warn!(
-            index = AGGREGATE_INDEX,
-            "rebuilding the outdated or invalid events stream index concurrently; \
-             appends continue meanwhile"
-        );
+        if usable.is_none() {
+            tracing::info!(
+                index = AGGREGATE_INDEX,
+                "creating the events stream index concurrently"
+            );
+        } else {
+            tracing::warn!(
+                index = AGGREGATE_INDEX,
+                "rebuilding the outdated or invalid events stream index concurrently; \
+                 appends continue meanwhile"
+            );
+        }
+        if build_usable.is_some() {
+            tracing::warn!(
+                build_index = AGGREGATE_INDEX_BUILD,
+                "dropping a leftover events stream build index that is INVALID or has \
+                 another shape"
+            );
+            execute_alone(conn, format!("DROP INDEX CONCURRENTLY IF EXISTS {build}")).await?;
+        }
+        execute_alone(
+            conn,
+            format!(
+                "CREATE INDEX CONCURRENTLY {AGGREGATE_INDEX_BUILD} \
+                 ON {schema}.events (aggregate_type, aggregate_id, sequence)"
+            ),
+        )
+        .await?;
     }
-    let build = format!("{schema}.{AGGREGATE_INDEX_BUILD}");
-    execute_alone(conn, format!("DROP INDEX CONCURRENTLY IF EXISTS {build}")).await?;
-    execute_alone(
-        conn,
-        format!(
-            "CREATE INDEX CONCURRENTLY {AGGREGATE_INDEX_BUILD} \
-             ON {schema}.events (aggregate_type, aggregate_id, sequence)"
-        ),
-    )
-    .await?;
-    execute_alone(
-        conn,
-        format!("DROP INDEX CONCURRENTLY IF EXISTS {schema}.{AGGREGATE_INDEX}"),
-    )
-    .await?;
+    if usable.is_some() {
+        execute_alone(
+            conn,
+            format!("DROP INDEX CONCURRENTLY IF EXISTS {schema}.{AGGREGATE_INDEX}"),
+        )
+        .await?;
+    }
     execute_alone(
         conn,
         format!("ALTER INDEX {build} RENAME TO {AGGREGATE_INDEX}"),
@@ -732,9 +765,13 @@ impl PostgresEventStore {
     ///
     /// Against an up-to-date schema it reads the catalog and changes nothing,
     /// so it does not block appends. When `idx_events_aggregate` is missing,
-    /// has the pre-0.10 `(aggregate_id, sequence)` shape or is INVALID, it is
-    /// rebuilt with `CREATE INDEX CONCURRENTLY`: appends continue, but the
-    /// build waits for transactions already open on the database to finish.
+    /// has the `(aggregate_id, sequence)` shape of databases created before 0.6, or
+    /// is INVALID, it is rebuilt with `CREATE INDEX CONCURRENTLY`: appends
+    /// continue, but the build waits for transactions already open on the
+    /// database to finish. A database from before 0.6 also has its old unique
+    /// constraint `events_aggregate_id_sequence_key` replaced, which takes an
+    /// ACCESS EXCLUSIVE lock on `events` and blocks reads and writes while the
+    /// new unique index builds; that happens once.
     ///
     /// # Errors
     ///
@@ -742,8 +779,10 @@ impl PostgresEventStore {
     pub async fn initialize_schema(&self) -> EventStoreResult<()> {
         // A connection of its own, outside the pool: the advisory lock belongs to
         // its session, and `CONCURRENTLY` needs statements run outside a
-        // transaction. If this future is dropped mid-way, the connection closes
-        // and the server releases the lock.
+        // transaction. If this future is dropped mid-way, the connection closes;
+        // the server releases the lock when it ends the session, which can be
+        // only after the statement in flight (such as a concurrent index build)
+        // has finished.
         let mut conn = self.pool.acquire().await.map_err(db_error)?.detach();
         let initialized = async {
             acquire_schema_lock(&mut conn).await?;
@@ -3437,7 +3476,8 @@ mod tests {
         for sequence in 1..=3 {
             insert_raw_event(store.pool(), sequence).await;
         }
-        // The pre-0.10 index, before aggregate types were part of a stream's identity.
+        // The index of databases from before 0.6, when aggregate types were not yet
+        // part of a stream's identity.
         sqlx::raw_sql(
             "DROP INDEX idx_events_aggregate; \
              CREATE INDEX idx_events_aggregate ON events(aggregate_id, sequence)",
@@ -3495,6 +3535,79 @@ mod tests {
         assert!(aggregate_index(&store).await.is_none());
         store.initialize_schema().await.unwrap();
         assert_correct_aggregate_index(&store).await;
+        drop_isolated_schema(&store, &schema).await;
+    }
+
+    /// The oid of the index called `name`, or `None` when there is none.
+    async fn index_oid(store: &PostgresEventStore, name: &str) -> Option<i64> {
+        sqlx::query_scalar("SELECT to_regclass($1)::oid::int8")
+            .bind(name)
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_initialize_schema_reuses_a_valid_build_index() {
+        let Some((store, schema)) = isolated_store("reuse_build").await else {
+            return;
+        };
+        store.initialize_schema().await.unwrap();
+        for sequence in 1..=3 {
+            insert_raw_event(store.pool(), sequence).await;
+        }
+        // What a run cut off after its concurrent build completed leaves behind:
+        // the server finishes the in-flight build after the client is gone, so
+        // a complete, VALID build index sits next to the old-shape index.
+        sqlx::raw_sql(
+            "DROP INDEX idx_events_aggregate; \
+             CREATE INDEX idx_events_aggregate ON events(aggregate_id, sequence); \
+             CREATE INDEX idx_events_aggregate_build \
+                 ON events(aggregate_type, aggregate_id, sequence)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let build_oid = index_oid(&store, "idx_events_aggregate_build")
+            .await
+            .expect("build index exists");
+
+        store.initialize_schema().await.unwrap();
+
+        let final_oid = assert_correct_aggregate_index(&store).await;
+        assert_eq!(
+            final_oid, build_oid,
+            "the valid build index must be renamed into place, not rebuilt"
+        );
+
+        // A valid build index of another shape is not reused: it is dropped and
+        // the index built again.
+        sqlx::raw_sql(
+            "ALTER INDEX idx_events_aggregate RENAME TO idx_events_aggregate_build; \
+             DROP INDEX idx_events_aggregate_build; \
+             CREATE INDEX idx_events_aggregate_build ON events(aggregate_id, sequence)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let wrong_oid = index_oid(&store, "idx_events_aggregate_build")
+            .await
+            .expect("build index exists");
+        assert!(aggregate_index(&store).await.is_none());
+
+        store.initialize_schema().await.unwrap();
+
+        let rebuilt_oid = assert_correct_aggregate_index(&store).await;
+        assert_ne!(
+            rebuilt_oid, wrong_oid,
+            "the wrong-shape build index was dropped"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
         drop_isolated_schema(&store, &schema).await;
     }
 
@@ -3582,18 +3695,22 @@ mod tests {
         .unwrap();
         assert_eq!(stream_indexes, 1, "exactly one non-unique stream index");
 
-        // Every session let go of the advisory lock.
+        // Every session let go of the advisory lock. Take and release it on one
+        // connection: a session lock belongs to the session that took it.
+        let mut session = first.pool().acquire().await.unwrap();
         let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(EVENTS_SCHEMA_LOCK)
-            .fetch_one(first.pool())
+            .fetch_one(&mut *session)
             .await
             .unwrap();
         assert!(free, "an initializer kept the schema lock");
-        sqlx::query("SELECT pg_advisory_unlock($1)")
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
             .bind(EVENTS_SCHEMA_LOCK)
-            .execute(first.pool())
+            .fetch_one(&mut *session)
             .await
             .unwrap();
+        assert!(unlocked, "the check released the schema lock it took");
+        drop(session);
         drop_isolated_schema(&first, &schema).await;
     }
 }

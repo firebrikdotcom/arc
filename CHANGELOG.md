@@ -8,11 +8,16 @@
   startup) no longer drops and recreates `idx_events_aggregate` on every
   call. That rebuild locked `events` against appends for as long as the
   index took to build. Now a correct index is left alone and no lock is
-  taken on `events`. An index that is missing, still has the old
-  `(aggregate_id, sequence)` shape, or was left INVALID by an interrupted
-  build is rebuilt with `CREATE INDEX CONCURRENTLY`, so appends keep going.
-  Several processes initializing at once take turns under an advisory
-  lock. The other `events` indexes are looked up before being created, so
+  taken on `events`. An index that is missing, still has the
+  `(aggregate_id, sequence)` shape of databases created before 0.6, or was
+  left INVALID by an interrupted build is rebuilt with
+  `CREATE INDEX CONCURRENTLY`, so appends keep going on databases already at
+  0.6 or later. A database from before 0.6 also has its old unique
+  constraint `events_aggregate_id_sequence_key` replaced once, which takes an
+  ACCESS EXCLUSIVE lock and blocks reads and writes while the new unique
+  index builds. A valid build index left by an interrupted run is reused
+  rather than built again. Several processes initializing at once take turns
+  under an advisory lock. The other `events` indexes are looked up before being created, so
   an open append no longer makes startup wait.
 
 ## 0.11.1 - 2026-12-21
