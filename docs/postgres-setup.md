@@ -74,6 +74,14 @@ The `initialize_schema()` method is called during application startup (in `build
 `ArcAppBuilder::serve` also creates `jwt_sessions` (the JWT session-revocation
 registry) through `PostgresSessionStore::initialize_schema()`.
 
+Processes that start at once run this setup one at a time under an advisory lock. A process that
+finds it taken waits with no limit by default, logging a warning every 30 seconds that names the
+holding session (pid, `application_name`, state, duration, query); set
+`ARC_SCHEMA_LOCK_TIMEOUT_SECS` to fail instead after that many seconds, with the holder in the
+error. See [Configuration](configuration.md#schema-setup-lock-wait-postgresql). Every table is
+created before `idx_events_type_id` is built concurrently, so a process that starts during a long
+build finds all of them and lacks only that index.
+
 This "self-healing" schema boundary ensures that the database is always ready for use without requiring manual migration steps during initial setup or testing.
 
 ### Locks and index builds during `initialize_schema()`
@@ -194,4 +202,4 @@ has the expected schema.
 - **Audit Metadata**: Audit fields (who, when, from where, why) are persisted inline on each event row.
 - **Integrity Metadata**: When `EVENT_INTEGRITY_KEY` is configured, signatures and key ids are persisted inline on each event row and verified on load/stream.
 - **Upgrading to 0.10.0 with `EVENT_INTEGRITY_KEY` set**: before 0.10.0 the stores built by `arc-stack` (and so every Arc application) ignored `EVENT_INTEGRITY_KEY` on PostgreSQL and wrote unsigned events. From 0.10.0 the key is honoured, so a PostgreSQL deployment that already sets the key over that unsigned history fails appends with `IntegrityError::BrokenAt`. Before upgrading, either unset `EVENT_INTEGRITY_KEY` (keep writing unsigned events) or begin signing on a fresh event log; unsigned history is never resealed.
-- **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first statement of every event-store write transaction (appends, publication acknowledgements, snapshot saves), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.
+- **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first query of every event-store write transaction (appends, publication acknowledgements, snapshot saves; each is READ COMMITTED whatever `default_transaction_isolation` says), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.

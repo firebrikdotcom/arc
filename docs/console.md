@@ -251,8 +251,9 @@ configuration and history are used unchanged.
 - `arc console` is tested on Linux only. On Windows it does not link the
   application's top-level files into the prelude, so modules that read them at
   compile time (for example with `include_str!`) may be skipped.
-- `dispatch` does not apply the snapshot policy (`.snapshot_policy(..)`).
-  Snapshots are only a load cache, so the written events are the same.
+- `dispatch` uses the default snapshot policy (a snapshot every 5 events),
+  not the application's `.snapshot_policy(..)`. Snapshots are only a load
+  cache, so the written events are the same.
 - `env!("CARGO_PKG_NAME")` inside application modules evaluates to
   `irust_prelude`, and modules that need the application's `build.rs` output
   are skipped.

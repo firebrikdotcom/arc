@@ -60,6 +60,7 @@ dependencies = [
  "async-trait",
  "diesel",
  "libsqlite3-sys",
+ "serde",
  "serde_json",
  "uniffi",
 ]

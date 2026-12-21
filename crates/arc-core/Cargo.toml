@@ -19,7 +19,7 @@ async-trait.workspace = true
 thiserror.workspace = true
 
 # Async runtime (for async traits)
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
 
 # Logging
 tracing.workspace = true
@@ -35,7 +35,8 @@ default = []
 test-utils = []
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+# Paused clock for the retry backoff tests.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 tracing-subscriber.workspace = true
 
 [[test]]

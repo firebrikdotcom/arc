@@ -13,16 +13,23 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, ProjectionRead,
-    VersionCheck,
+    validate_audit_batch, AppendRequest, EventStore, EventStoreError, EventStoreResult,
+    ProjectionRead, VersionCheck,
 };
-use arc_core::integrity::{EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError};
+use arc_core::integrity::{
+    open_sealed_snapshot, seal_snapshot, EventSignature, HmacSha256Chain, IntegrityChain,
+    IntegrityError,
+};
+use arc_core::publication::{
+    FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
+};
 use arc_core::snapshot::Snapshot;
 use async_trait::async_trait;
 use diesel::prelude::*;
 use diesel::r2d2::{self, ConnectionManager};
 use diesel::sqlite::SqliteConnection;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 // Re-export for convenience
@@ -44,13 +51,27 @@ pub use read_model_store::SqliteReadModelStore;
 mod test_support;
 
 #[derive(QueryableByName)]
-struct PublicationIdentity {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    aggregate_type: String,
+struct PendingRow {
     #[diesel(sql_type = diesel::sql_types::Text)]
     aggregate_id: String,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     sequence: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    timestamp_utc_us: i64,
+}
+
+#[derive(QueryableByName)]
+struct EventPosition {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    aggregate_type: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    id: i64,
+}
+
+#[derive(QueryableByName)]
+struct OptionalId {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    id: Option<i64>,
 }
 
 /// Database row used for inserting events.
@@ -271,11 +292,24 @@ use schema::{events, projection_checkpoints, snapshots};
 type Pool = r2d2::Pool<ConnectionManager<SqliteConnection>>;
 
 /// SQLite implementation of EventStore.
+///
+/// ## Durable publication
+///
+/// Cursor-based (see [`arc_core::publication`]): one row per aggregate type in
+/// `event_publication_cursors`, delivered ids above it in `event_publication_acks`. The append
+/// transaction writes no publication rows, except that a type's first durable append in a
+/// process seeds its cursor (`INSERT OR IGNORE`); acknowledgements are buffered in memory and
+/// persisted in batches by a background flush every
+/// [ack flush interval](Self::with_ack_flush_interval), in a short write transaction of its
+/// own. Clones share the buffer.
 #[derive(Clone)]
 pub struct SqliteEventStore {
     pool: Arc<Pool>,
     gate: Arc<file_gate::FileGate>,
     integrity: Option<Arc<IntegrityConfig>>,
+    publication: Arc<PublicationLedger>,
+    grace: Duration,
+    ack_flush: Duration,
     paging: ProjectionPaging,
 }
 
@@ -292,6 +326,7 @@ impl SqliteEventStore {
         version_check: VersionCheck,
         new_events: Vec<Event>,
         queue_publication: bool,
+        snapshot: Option<Snapshot>,
     ) -> EventStoreResult<()> {
         if new_events.is_empty() {
             return Ok(());
@@ -300,104 +335,230 @@ impl SqliteEventStore {
         // Defense-in-depth: reject any event with invalid audit before touching the DB.
         validate_audit_batch(aggregate_id, &new_events)?;
 
+        let aggregate_type_for_ledger = aggregate_type.to_string();
+        // Once per process and type: make sure the cursor exists, inside the append
+        // transaction, so a crash right after the commit cannot leave the event unpublished.
+        let seed = queue_publication && self.publication.needs_seed(aggregate_type);
         let aggregate_type = aggregate_type.to_string();
         let aggregate_id = aggregate_id.to_string();
         let pool = self.pool.clone();
         let gate = self.gate.clone();
         let integrity = self.integrity.clone();
 
-        tokio::task::spawn_blocking(move || -> EventStoreResult<()> {
-            // Queue fairly behind this process's other writers of the file;
-            // SQLite's own busy retry is left to contention from outside.
-            let permit = gate.write(&pool);
+        let inserted =
+            tokio::task::spawn_blocking(move || -> EventStoreResult<Vec<(Uuid, i64)>> {
+                // Queue fairly behind this process's other writers of the file;
+                // SQLite's own busy retry is left to contention from outside.
+                let permit = gate.write(&pool);
 
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+                let mut conn = pool
+                    .get()
+                    .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
 
-            // The writer is reserved before the version is read.
-            let result = connection::write_transaction(
-                &mut conn,
-                &permit,
-                EventStoreError::database,
-                |conn| -> EventStoreResult<()> {
-                    let current_version = events::table
-                        .filter(events::aggregate_type.eq(&aggregate_type))
-                        .filter(events::aggregate_id.eq(&aggregate_id))
-                        .select(diesel::dsl::max(events::sequence))
-                        .first::<Option<i64>>(&mut *conn)
-                        .map_err(|e| EventStoreError::database(e.to_string()))?
-                        .unwrap_or(0);
+                // The writer is reserved before the version is read.
+                let result = connection::write_transaction(
+                    &mut conn,
+                    &permit,
+                    database_error,
+                    |conn| -> EventStoreResult<Vec<(Uuid, i64)>> {
+                        let current_version = events::table
+                            .filter(events::aggregate_type.eq(&aggregate_type))
+                            .filter(events::aggregate_id.eq(&aggregate_id))
+                            .select(diesel::dsl::max(events::sequence))
+                            .first::<Option<i64>>(&mut *conn)
+                            .map_err(|e| database_error(e.to_string()))?
+                            .unwrap_or(0);
 
-                    if let Some(expected) = version_check.version() {
-                        if current_version != expected {
-                            return Err(EventStoreError::ConcurrencyConflict {
-                                aggregate_id: aggregate_id.clone(),
-                                expected,
-                                actual: current_version,
-                            });
-                        }
-                    }
-
-                    for (expected_sequence, event) in (current_version + 1..).zip(new_events.iter())
-                    {
-                        if event.sequence != expected_sequence {
-                            return Err(EventStoreError::InvalidSequence {
-                                aggregate_id: aggregate_id.clone(),
-                                expected: expected_sequence,
-                                actual: event.sequence,
-                            });
-                        }
-                    }
-
-                    let mut previous_signature = if integrity.is_some() {
-                        previous_signature_for_aggregate(
-                            conn,
-                            Some(&aggregate_type),
-                            &aggregate_id,
-                            current_version + 1,
-                        )?
-                    } else {
-                        EventSignature::genesis()
-                    };
-
-                    for event in &new_events {
-                        let mut record = NewEventRecord::from_event(event, None, None)?;
-
-                        if let Some(integrity) = integrity.as_ref() {
-                            let mut persisted_event = event.clone();
-                            persisted_event.timestamp = (record.timestamp as u64) * 1000;
-                            let signature = integrity
-                                .chain
-                                .sign_event(&previous_signature, &persisted_event)
-                                .map_err(EventStoreError::from)?;
-                            previous_signature = signature.clone();
-                            record.integrity_signature = Some(signature.0);
-                            record.integrity_key_id = Some(integrity.key_id.clone());
+                        if let Some(expected) = version_check.version() {
+                            if current_version != expected {
+                                return Err(EventStoreError::ConcurrencyConflict {
+                                    aggregate_id: aggregate_id.clone(),
+                                    expected,
+                                    actual: current_version,
+                                });
+                            }
                         }
 
-                        diesel::insert_into(events::table)
-                            .values(&record)
-                            .execute(&mut *conn)
-                            .map_err(|e| EventStoreError::database(e.to_string()))?;
-                        if queue_publication {
+                        for (expected_sequence, event) in
+                            (current_version + 1..).zip(new_events.iter())
+                        {
+                            if event.sequence != expected_sequence {
+                                return Err(EventStoreError::InvalidSequence {
+                                    aggregate_id: aggregate_id.clone(),
+                                    expected: expected_sequence,
+                                    actual: event.sequence,
+                                });
+                            }
+                        }
+
+                        let mut previous_signature = if integrity.is_some() {
+                            previous_signature_for_aggregate(
+                                conn,
+                                Some(&aggregate_type),
+                                &aggregate_id,
+                                current_version + 1,
+                            )?
+                        } else {
+                            EventSignature::genesis()
+                        };
+
+                        let mut inserted = Vec::new();
+                        for event in &new_events {
+                            let mut record = NewEventRecord::from_event(event, None, None)?;
+
+                            if let Some(integrity) = integrity.as_ref() {
+                                let mut persisted_event = event.clone();
+                                persisted_event.timestamp = (record.timestamp as u64) * 1000;
+                                let signature = integrity
+                                    .chain
+                                    .sign_event(&previous_signature, &persisted_event)
+                                    .map_err(EventStoreError::from)?;
+                                previous_signature = signature.clone();
+                                record.integrity_signature = Some(signature.0);
+                                record.integrity_key_id = Some(integrity.key_id.clone());
+                            }
+
+                            diesel::insert_into(events::table)
+                                .values(&record)
+                                .execute(&mut *conn)
+                                .map_err(|e| database_error(e.to_string()))?;
+                            if queue_publication {
+                                // Read only: the event is pending because it sits after its
+                                // type's cursor; nothing is written for publication here.
+                                let id =
+                                    diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                                        "last_insert_rowid()",
+                                    ))
+                                    .get_result::<i64>(&mut *conn)
+                                    .map_err(|e| database_error(e.to_string()))?;
+                                inserted.push((event.event_id, id));
+                            }
+                        }
+
+                        if let (true, Some((_, first))) = (seed, inserted.first()) {
+                            // SQLite commits in id order under its single writer, so a cursor
+                            // that already exists is below this event.
                             diesel::sql_query(
-                                "INSERT INTO event_publications (event_id) VALUES (?)",
+                                "INSERT OR IGNORE INTO event_publication_cursors \
+                             (aggregate_type, last_event_id) VALUES (?, ?)",
                             )
-                            .bind::<diesel::sql_types::Text, _>(event.event_id.to_string())
+                            .bind::<diesel::sql_types::Text, _>(&aggregate_type)
+                            .bind::<diesel::sql_types::BigInt, _>(first - 1)
                             .execute(&mut *conn)
-                            .map_err(|e| EventStoreError::database(e.to_string()))?;
+                            .map_err(|e| database_error(e.to_string()))?;
                         }
-                    }
 
-                    Ok(())
-                },
-            );
+                        // The snapshot commits with the events or not at all.
+                        if let Some(snapshot) = snapshot.as_ref() {
+                            let last_sequence = new_events.last().map(|event| event.sequence);
+                            let signature = (integrity.is_some()
+                                && last_sequence == Some(snapshot.version))
+                            .then(|| previous_signature.clone());
+                            upsert_snapshot(conn, integrity.as_deref(), snapshot, signature)?;
+                        }
+
+                        Ok(inserted)
+                    },
+                );
+                permit.finish(&result);
+                result
+            })
+            .await
+            .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))??;
+
+        if queue_publication {
+            self.publication
+                .appended(&aggregate_type_for_ledger, &inserted);
+            if seed {
+                self.publication.seeded(&aggregate_type_for_ledger);
+            }
+        }
+        Ok(())
+    }
+
+    fn from_parts(pool: Pool, integrity: Option<Arc<IntegrityConfig>>) -> Self {
+        SqliteEventStore {
+            pool: Arc::new(pool),
+            gate: file_gate::FileGate::new(),
+            integrity,
+            publication: Arc::default(),
+            grace: DEFAULT_PUBLICATION_GRACE,
+            ack_flush: DEFAULT_ACK_FLUSH_INTERVAL,
+            paging: ProjectionPaging::default(),
+        }
+    }
+
+    /// How long a freshly appended event stays out of `pending_publications`
+    /// ([`DEFAULT_PUBLICATION_GRACE`] by default), so a relay does not redeliver an event
+    /// whose delivery is still running. Zero returns every pending event.
+    pub fn with_publication_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    /// How long acknowledgements may stay only in memory before a background flush persists
+    /// them in one transaction ([`DEFAULT_ACK_FLUSH_INTERVAL`] by default). Keep it below the
+    /// publication grace, or other processes' relays redeliver acknowledged events.
+    pub fn with_ack_flush_interval(mut self, interval: Duration) -> Self {
+        self.ack_flush = interval;
+        self
+    }
+
+    /// Persist buffered acknowledgements and advance their publication cursors now, in one
+    /// short write transaction. Commands never call it; a background
+    /// flush does. Call it before a process stops so nothing acknowledged is lost
+    /// (acknowledgements lost in a crash are only redelivered, never skipped).
+    pub async fn flush_publication_cursor(&self) -> EventStoreResult<()> {
+        self.flush_cursors(None).await.map(drop)
+    }
+
+    /// Flush (`only` one type, or every type with work) and return `only`'s cursor.
+    async fn flush_cursors(&self, only: Option<&str>) -> EventStoreResult<Option<i64>> {
+        let plans = self.publication.flush_types(only);
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+        let only = only.map(str::to_owned);
+        if plans.is_empty() {
+            // Nothing to write: read the cursor without taking the write lock.
+            let Some(aggregate_type) = only else {
+                return Ok(None);
+            };
+            let ledger = self.publication.clone();
+            return tokio::task::spawn_blocking(move || {
+                let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
+                let _reading = gate.read(&mut conn);
+                cursor_query(
+                    &mut conn,
+                    diesel::sql_query(
+                        "SELECT last_event_id AS id FROM event_publication_cursors \
+                         WHERE aggregate_type = ?",
+                    )
+                    .bind::<diesel::sql_types::Text, _>(aggregate_type.clone()),
+                )
+                .inspect(|cursor| {
+                    if cursor.is_none() {
+                        ledger.unseed(&aggregate_type);
+                    }
+                })
+            })
+            .await
+            .map_err(|e| EventStoreError::other(e.to_string()))?;
+        }
+        let ledger = self.publication.clone();
+        let (outcome, cursor) = tokio::task::spawn_blocking(move || {
+            let permit = gate.write(&pool);
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
+            let result =
+                connection::write_transaction(&mut conn, &permit, database_error, |conn| {
+                    flush_plans(conn, &ledger, plans, only.as_deref())
+                });
             permit.finish(&result);
             result
         })
         .await
-        .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
+        .map_err(|e| EventStoreError::other(e.to_string()))??;
+        self.publication.flushed(&outcome);
+        Ok(cursor)
     }
 
     pub async fn new(database_url: &str) -> EventStoreResult<Self> {
@@ -406,14 +567,9 @@ impl SqliteEventStore {
             .max_size(10)
             .connection_customizer(Box::new(connection::BusyTimeout))
             .build(manager)
-            .map_err(|e| EventStoreError::database(format!("Failed to create pool: {}", e)))?;
+            .map_err(|e| database_error(format!("Failed to create pool: {}", e)))?;
 
-        Ok(SqliteEventStore {
-            pool: Arc::new(pool),
-            gate: file_gate::FileGate::new(),
-            paging: ProjectionPaging::default(),
-            integrity: None,
-        })
+        Ok(SqliteEventStore::from_parts(pool, None))
     }
 
     pub async fn new_with_integrity_key(
@@ -432,12 +588,7 @@ impl SqliteEventStore {
     /// Use a caller-configured pool. The caller must set a bounded busy timeout
     /// on every new/replacement connection; this constructor does not alter it.
     pub fn with_pool(pool: Pool) -> Self {
-        SqliteEventStore {
-            pool: Arc::new(pool),
-            gate: file_gate::FileGate::new(),
-            paging: ProjectionPaging::default(),
-            integrity: None,
-        }
+        SqliteEventStore::from_parts(pool, None)
     }
 
     /// Like `with_pool`, preserves caller connection configuration, including
@@ -447,16 +598,143 @@ impl SqliteEventStore {
         key: impl Into<Vec<u8>>,
         key_id: impl Into<String>,
     ) -> EventStoreResult<Self> {
-        Ok(SqliteEventStore {
-            pool: Arc::new(pool),
-            gate: file_gate::FileGate::new(),
-            paging: ProjectionPaging::default(),
-            integrity: Some(Arc::new(IntegrityConfig {
+        Ok(SqliteEventStore::from_parts(
+            pool,
+            Some(Arc::new(IntegrityConfig {
                 chain: Arc::new(HmacSha256Chain::new(key).map_err(EventStoreError::from)?),
                 key_id: key_id.into(),
             })),
-        })
+        ))
     }
+}
+
+/// SQLite's text for `SQLITE_LOCKED` (a table locked by another connection of the same
+/// shared cache), as Diesel reports it.
+const TABLE_LOCKED: &str = "database table is locked";
+
+/// The store error for a database failure: [`EventStoreError::Transient`] when SQLite was busy
+/// or locked (`SQLITE_BUSY`/`SQLITE_LOCKED`: another connection held the lock past the busy
+/// timeout and nothing was written), so the command bus retries the command; otherwise
+/// [`EventStoreError::DatabaseError`].
+pub(crate) fn database_error(message: String) -> EventStoreError {
+    if message.contains(file_gate::LOCKED) || message.contains(TABLE_LOCKED) {
+        EventStoreError::transient(message)
+    } else {
+        EventStoreError::database(message)
+    }
+}
+
+fn cursor_query<T>(conn: &mut SqliteConnection, query: T) -> EventStoreResult<Option<i64>>
+where
+    T: diesel::query_dsl::LoadQuery<'static, SqliteConnection, OptionalId>,
+{
+    query
+        .get_result::<OptionalId>(conn)
+        .optional()
+        .map(|row| row.and_then(|row| row.id))
+        .map_err(|e| database_error(e.to_string()))
+}
+
+fn run<Q>(conn: &mut SqliteConnection, query: Q) -> EventStoreResult<()>
+where
+    Q: RunQueryDsl<SqliteConnection> + diesel::query_dsl::methods::ExecuteDsl<SqliteConnection>,
+{
+    query
+        .execute(conn)
+        .map(drop)
+        .map_err(|e| database_error(e.to_string()))
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> EventStoreResult<String> {
+    serde_json::to_string(value).map_err(|e| EventStoreError::serialization(e.to_string()))
+}
+
+/// The SQL half of a cursor flush (see [`PublicationLedger`]), inside a write transaction that
+/// holds SQLite's write lock, so no other connection can commit an event below the ids it
+/// reads. Returns the outcome to apply once committed, and `only`'s cursor.
+fn flush_plans(
+    conn: &mut SqliteConnection,
+    ledger: &PublicationLedger,
+    types: Vec<String>,
+    only: Option<&str>,
+) -> EventStoreResult<(FlushOutcome, Option<i64>)> {
+    use diesel::sql_types::{BigInt, Text};
+    let mut outcome = FlushOutcome::default();
+    let mut only_cursor = None;
+    for aggregate_type in types {
+        let aggregate_type = aggregate_type.as_str();
+        let Some(cursor) = cursor_query(
+            conn,
+            diesel::sql_query(
+                "SELECT last_event_id AS id FROM event_publication_cursors WHERE aggregate_type = ?",
+            )
+            .bind::<Text, _>(aggregate_type.to_owned()),
+        )?
+        else {
+            // No cursor: nothing of the type is pending, so nothing to acknowledge.
+            ledger.discard(aggregate_type);
+            continue;
+        };
+        let acked = ledger.take_above(aggregate_type, cursor);
+        if !acked.is_empty() {
+            // One batched statement per type.
+            run(
+                conn,
+                diesel::sql_query(
+                    "INSERT OR IGNORE INTO event_publication_acks (id) SELECT value FROM json_each(?)",
+                )
+                .bind::<Text, _>(to_json(&acked)?),
+            )?;
+            outcome
+                .persisted
+                .extend(acked.iter().map(|id| (aggregate_type.to_owned(), *id)));
+        }
+        // The cursor moves to the last event before the first one nobody acknowledged.
+        let first_unacked = cursor_query(
+            conn,
+            diesel::sql_query(
+                "SELECT MIN(e.id) AS id FROM events e WHERE e.aggregate_type = ? AND e.id > ? \
+                 AND NOT EXISTS (SELECT 1 FROM event_publication_acks a WHERE a.id = e.id)",
+            )
+            .bind::<Text, _>(aggregate_type.to_owned())
+            .bind::<BigInt, _>(cursor),
+        )?;
+        let advanced = cursor_query(
+            conn,
+            diesel::sql_query(
+                "SELECT MAX(id) AS id FROM events WHERE aggregate_type = ? AND id > ? AND id < ?",
+            )
+            .bind::<Text, _>(aggregate_type.to_owned())
+            .bind::<BigInt, _>(cursor)
+            .bind::<BigInt, _>(first_unacked.unwrap_or(i64::MAX)),
+        )?;
+        let mut current = cursor;
+        if let Some(advanced) = advanced {
+            run(
+                conn,
+                diesel::sql_query(
+                    "UPDATE event_publication_cursors SET last_event_id = ? WHERE aggregate_type = ?",
+                )
+                .bind::<BigInt, _>(advanced)
+                .bind::<Text, _>(aggregate_type.to_owned()),
+            )?;
+            run(
+                conn,
+                diesel::sql_query(
+                    "DELETE FROM event_publication_acks WHERE id IN (SELECT id FROM events \
+                     WHERE aggregate_type = ? AND id > ? AND id <= ?)",
+                )
+                .bind::<Text, _>(aggregate_type.to_owned())
+                .bind::<BigInt, _>(cursor)
+                .bind::<BigInt, _>(advanced),
+            )?;
+            current = advanced;
+        }
+        if only == Some(aggregate_type) {
+            only_cursor = Some(current);
+        }
+    }
+    Ok((outcome, only_cursor))
 }
 
 #[cfg(test)]
@@ -545,12 +823,117 @@ fn previous_signature_for_aggregate(
         .order(events::sequence.desc())
         .first::<EventRecord>(conn)
         .optional()
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(|e| database_error(e.to_string()))?;
 
     match record {
         Some(record) => required_signature(&record, aggregate_id, record.sequence),
         None => Ok(EventSignature::genesis()),
     }
+}
+
+/// Stored integrity signature of the event at exactly `sequence`, if present.
+fn event_signature_at(
+    conn: &mut SqliteConnection,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    sequence: i64,
+) -> EventStoreResult<Option<EventSignature>> {
+    let record = events::table
+        .filter(events::aggregate_type.eq(aggregate_type))
+        .filter(events::aggregate_id.eq(aggregate_id))
+        .filter(events::sequence.eq(sequence))
+        .first::<EventRecord>(conn)
+        .optional()
+        .map_err(|e| database_error(e.to_string()))?;
+    record
+        .map(|record| required_signature(&record, aggregate_id, sequence))
+        .transpose()
+}
+
+/// Upsert one snapshot per stream. With an integrity key the state carries a
+/// MAC bound to the event signature at `snapshot.version` (`signature` when the
+/// caller already has it, else read from the events table).
+fn upsert_snapshot(
+    conn: &mut SqliteConnection,
+    integrity: Option<&IntegrityConfig>,
+    snapshot: &Snapshot,
+    signature: Option<EventSignature>,
+) -> EventStoreResult<()> {
+    let sealed;
+    let snapshot = match integrity {
+        Some(integrity) => {
+            let signature = match signature {
+                Some(signature) => signature,
+                None => event_signature_at(
+                    conn,
+                    &snapshot.aggregate_type,
+                    &snapshot.aggregate_id,
+                    snapshot.version,
+                )?
+                .ok_or_else(|| {
+                    EventStoreError::from(IntegrityError::BrokenAt {
+                        aggregate_id: snapshot.aggregate_id.clone(),
+                        sequence: snapshot.version,
+                    })
+                })?,
+            };
+            sealed = seal_snapshot(
+                integrity.chain.as_ref(),
+                &integrity.key_id,
+                snapshot,
+                &signature,
+            )?;
+            &sealed
+        }
+        None => snapshot,
+    };
+    let record = NewSnapshotRecord::from_snapshot(snapshot)?;
+    // One row per stream; never replace a newer snapshot with an older one.
+    diesel::sql_query(
+        "INSERT INTO snapshots (aggregate_id, aggregate_type, version, state, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (aggregate_type, aggregate_id) DO UPDATE
+           SET version = excluded.version,
+               state = excluded.state,
+               created_at = excluded.created_at
+           WHERE snapshots.version <= excluded.version",
+    )
+    .bind::<diesel::sql_types::Text, _>(&record.aggregate_id)
+    .bind::<diesel::sql_types::Text, _>(&record.aggregate_type)
+    .bind::<diesel::sql_types::BigInt, _>(record.version)
+    .bind::<diesel::sql_types::Text, _>(&record.state)
+    .bind::<diesel::sql_types::BigInt, _>(record.created_at)
+    .execute(conn)
+    .map(drop)
+    .map_err(|e| database_error(e.to_string()))
+}
+
+/// Decode a stored snapshot. With an integrity key, a snapshot whose MAC does
+/// not verify against the event chain is treated as absent (→ replay).
+fn read_snapshot(
+    conn: &mut SqliteConnection,
+    integrity: Option<&IntegrityConfig>,
+    record: SnapshotRecord,
+) -> EventStoreResult<Option<Snapshot>> {
+    let snapshot = record.to_snapshot()?;
+    let Some(integrity) = integrity else {
+        return Ok(Some(snapshot));
+    };
+    let signature = match event_signature_at(
+        conn,
+        &snapshot.aggregate_type,
+        &snapshot.aggregate_id,
+        snapshot.version,
+    ) {
+        Ok(Some(signature)) => signature,
+        Ok(None) | Err(EventStoreError::Integrity { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let opened = open_sealed_snapshot(integrity.chain.as_ref(), snapshot, &signature);
+    if opened.is_none() {
+        tracing::warn!("snapshot failed integrity verification; replaying events");
+    }
+    Ok(opened)
 }
 
 fn verify_stream_integrity_records(
@@ -878,6 +1261,7 @@ impl EventStore for SqliteEventStore {
             version_check,
             new_events,
             false,
+            None,
         )
         .await
     }
@@ -895,35 +1279,109 @@ impl EventStore for SqliteEventStore {
             version_check,
             new_events,
             true,
+            None,
         )
         .await
     }
 
+    /// Events, publication markers, and the snapshot commit in one transaction.
+    async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
+        self.append_internal(
+            request.aggregate_type,
+            request.aggregate_id,
+            request.version_check,
+            request.events,
+            request.queue_publication,
+            request.snapshot,
+        )
+        .await
+    }
+
+    /// Buffers the acknowledgements in memory and schedules a batched background flush.
+    /// Writes nothing on the caller's path.
+    async fn acknowledge_publications(&self, event_ids: &[Uuid]) -> EventStoreResult<()> {
+        let unknown: Vec<String> = event_ids
+            .iter()
+            .filter(|id| !self.publication.acknowledge_stashed(**id))
+            .map(Uuid::to_string)
+            .collect();
+        if !unknown.is_empty() {
+            // Appended by another process (or before a restart): look up type and id.
+            let pool = self.pool.clone();
+            let gate = self.gate.clone();
+            let positions =
+                tokio::task::spawn_blocking(move || -> EventStoreResult<Vec<EventPosition>> {
+                    let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
+                    let _reading = gate.read(&mut conn);
+                    diesel::sql_query(
+                        "SELECT aggregate_type, id FROM events \
+                     WHERE event_id IN (SELECT value FROM json_each(?))",
+                    )
+                    .bind::<diesel::sql_types::Text, _>(
+                        serde_json::to_string(&unknown)
+                            .map_err(|e| EventStoreError::serialization(e.to_string()))?,
+                    )
+                    .load(&mut *conn)
+                    .map_err(|e| database_error(e.to_string()))
+                })
+                .await
+                .map_err(|e| EventStoreError::other(e.to_string()))??;
+            for position in positions {
+                self.publication
+                    .acknowledge(position.aggregate_type, position.id);
+            }
+        }
+        let store = self.clone();
+        arc_core::publication::schedule_ack_flush(&self.publication, self.ack_flush, move || {
+            let store = store.clone();
+            async move { store.flush_publication_cursor().await }
+        })
+        .await;
+        Ok(())
+    }
+
+    async fn flush_publications(&self) -> EventStoreResult<()> {
+        self.flush_publication_cursor().await
+    }
+
+    /// Events of the type after its cursor without an acknowledgement, in append order,
+    /// stopping at the first one inside the grace window. Flushes this process's buffered
+    /// acknowledgements of the type first.
     async fn pending_publications(
         &self,
         aggregate_type: &str,
         limit: usize,
     ) -> EventStoreResult<Vec<Event>> {
+        let Some(cursor) = self.flush_cursors(Some(aggregate_type)).await? else {
+            return Ok(Vec::new());
+        };
         let pool = self.pool.clone();
         let gate = self.gate.clone();
-        let aggregate_type = aggregate_type.to_string();
-        let identities = tokio::task::spawn_blocking(move || -> EventStoreResult<Vec<PublicationIdentity>> {
-            let mut conn = pool.get().map_err(|e| EventStoreError::database(e.to_string()))?;
+        let owned_type = aggregate_type.to_string();
+        let rows = tokio::task::spawn_blocking(move || -> EventStoreResult<Vec<PendingRow>> {
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             let _reading = gate.read(&mut conn);
-            diesel::sql_query("SELECT e.aggregate_type, e.aggregate_id, e.sequence FROM event_publications p JOIN events e ON e.event_id = p.event_id WHERE e.aggregate_type = ? ORDER BY e.id LIMIT ?")
-                .bind::<diesel::sql_types::Text, _>(&aggregate_type)
-                .bind::<diesel::sql_types::BigInt, _>(limit.min(1000) as i64)
-                .load(&mut *conn)
-                .map_err(|e| EventStoreError::database(e.to_string()))
-        }).await.map_err(|e| EventStoreError::other(e.to_string()))??;
-        let mut pending = Vec::with_capacity(identities.len());
-        for identity in identities {
+            diesel::sql_query(
+                "SELECT e.aggregate_id, e.sequence, e.timestamp_utc_us FROM events e \
+                 WHERE e.aggregate_type = ? AND e.id > ? AND NOT EXISTS \
+                 (SELECT 1 FROM event_publication_acks a WHERE a.id = e.id) \
+                 ORDER BY e.id LIMIT ?",
+            )
+            .bind::<diesel::sql_types::Text, _>(&owned_type)
+            .bind::<diesel::sql_types::BigInt, _>(cursor)
+            .bind::<diesel::sql_types::BigInt, _>(limit.min(1000) as i64)
+            .load(&mut *conn)
+            .map_err(|e| database_error(e.to_string()))
+        })
+        .await
+        .map_err(|e| EventStoreError::other(e.to_string()))??;
+        let mut pending = Vec::with_capacity(rows.len());
+        for row in rows {
+            if arc_core::publication::in_grace_window(row.timestamp_utc_us, self.grace) {
+                break;
+            }
             let event = self
-                .load_event(
-                    &identity.aggregate_type,
-                    &identity.aggregate_id,
-                    identity.sequence,
-                )
+                .load_event(aggregate_type, &row.aggregate_id, row.sequence)
                 .await?
                 .ok_or_else(|| {
                     EventStoreError::other("queued event is missing from authoritative store")
@@ -934,30 +1392,7 @@ impl EventStore for SqliteEventStore {
     }
 
     async fn acknowledge_publication(&self, event_id: Uuid) -> EventStoreResult<()> {
-        let pool = self.pool.clone();
-        let gate = self.gate.clone();
-        tokio::task::spawn_blocking(move || -> EventStoreResult<()> {
-            let permit = gate.write(&pool);
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
-            let result = crate::connection::write_transaction(
-                &mut conn,
-                &permit,
-                EventStoreError::database,
-                |conn| {
-                    diesel::sql_query("DELETE FROM event_publications WHERE event_id = ?")
-                        .bind::<diesel::sql_types::Text, _>(event_id.to_string())
-                        .execute(conn)
-                        .map(drop)
-                        .map_err(|e| EventStoreError::database(e.to_string()))
-                },
-            );
-            permit.finish(&result);
-            result
-        })
-        .await
-        .map_err(|e| EventStoreError::other(e.to_string()))?
+        self.acknowledge_publications(&[event_id]).await
     }
 
     async fn load(&self, aggregate_id: &str) -> EventStoreResult<Vec<Event>> {
@@ -988,13 +1423,13 @@ impl EventStore for SqliteEventStore {
             use diesel::connection::AnsiTransactionManager;
             use diesel::connection::TransactionManager;
 
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
             let _reading = gate.read(&mut conn);
 
             AnsiTransactionManager::begin_transaction(&mut *conn)
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(|e| database_error(e.to_string()))?;
 
             let result = (|| -> EventStoreResult<Option<Event>> {
                 let record = events::table
@@ -1003,7 +1438,7 @@ impl EventStore for SqliteEventStore {
                     .filter(events::sequence.eq(sequence))
                     .first::<EventRecord>(&mut *conn)
                     .optional()
-                    .map_err(|e| EventStoreError::database(e.to_string()))?;
+                    .map_err(|e| database_error(e.to_string()))?;
 
                 let Some(record) = record else {
                     return Ok(None);
@@ -1027,7 +1462,7 @@ impl EventStore for SqliteEventStore {
             match result {
                 Ok(event) => {
                     AnsiTransactionManager::commit_transaction(&mut *conn)
-                        .map_err(|e| EventStoreError::database(e.to_string()))?;
+                        .map_err(|e| database_error(e.to_string()))?;
                     Ok(event)
                 }
                 Err(error) => {
@@ -1051,9 +1486,9 @@ impl EventStore for SqliteEventStore {
         let integrity = self.integrity.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
             let _reading = gate.read(&mut conn);
 
             let records: Vec<EventRecord> = events::table
@@ -1061,7 +1496,7 @@ impl EventStore for SqliteEventStore {
                 .filter(events::sequence.ge(from_sequence))
                 .order(events::sequence.asc())
                 .load(&mut conn)
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(|e| database_error(e.to_string()))?;
 
             match integrity.as_ref() {
                 Some(integrity) => {
@@ -1093,9 +1528,9 @@ impl EventStore for SqliteEventStore {
         let integrity = self.integrity.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
             let _reading = gate.read(&mut conn);
 
             let records: Vec<EventRecord> = events::table
@@ -1104,7 +1539,7 @@ impl EventStore for SqliteEventStore {
                 .filter(events::sequence.ge(from_sequence))
                 .order(events::sequence.asc())
                 .load(&mut conn)
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(|e| database_error(e.to_string()))?;
 
             match integrity.as_ref() {
                 Some(integrity) => {
@@ -1129,16 +1564,16 @@ impl EventStore for SqliteEventStore {
         let integrity = self.integrity.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
             let _reading = gate.read(&mut conn);
 
             let records: Vec<EventRecord> = events::table
                 .filter(events::id.ge(from_position as i32))
                 .order(events::id.asc())
                 .load(&mut conn)
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(|e| database_error(e.to_string()))?;
 
             match integrity.as_ref() {
                 Some(integrity) => verify_stream_integrity_records(&mut conn, integrity, &records),
@@ -1207,16 +1642,16 @@ impl EventStore for SqliteEventStore {
         let gate = self.gate.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
             let _reading = gate.read(&mut conn);
 
             let version = events::table
                 .filter(events::aggregate_id.eq(&aggregate_id))
                 .select(diesel::dsl::max(events::sequence))
                 .first::<Option<i64>>(&mut conn)
-                .map_err(|e| EventStoreError::database(e.to_string()))?
+                .map_err(|e| database_error(e.to_string()))?
                 .unwrap_or(0);
 
             Ok(version)
@@ -1236,9 +1671,9 @@ impl EventStore for SqliteEventStore {
         let gate = self.gate.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
             let _reading = gate.read(&mut conn);
             events::table
                 .filter(events::aggregate_type.eq(&aggregate_type))
@@ -1246,44 +1681,30 @@ impl EventStore for SqliteEventStore {
                 .select(diesel::dsl::max(events::sequence))
                 .first::<Option<i64>>(&mut conn)
                 .map(|version| version.unwrap_or(0))
-                .map_err(|e| EventStoreError::database(e.to_string()))
+                .map_err(|e| database_error(e.to_string()))
         })
         .await
         .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
     }
 
     async fn save_snapshot(&self, snapshot: &Snapshot) -> EventStoreResult<()> {
-        let record = NewSnapshotRecord::from_snapshot(snapshot)?;
+        let snapshot = snapshot.clone();
         let pool = self.pool.clone();
         let gate = self.gate.clone();
+        let integrity = self.integrity.clone();
 
         tokio::task::spawn_blocking(move || -> EventStoreResult<()> {
             let permit = gate.write(&pool);
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
 
             // One snapshot per aggregate: replace the stored row in place rather
             // than accumulating stale versions.
-            let result = crate::connection::write_transaction(
-                &mut conn,
-                &permit,
-                EventStoreError::database,
-                |conn| {
-                    diesel::insert_into(snapshots::table)
-                        .values(&record)
-                        .on_conflict((snapshots::aggregate_type, snapshots::aggregate_id))
-                        .do_update()
-                        .set((
-                            snapshots::version.eq(record.version),
-                            snapshots::state.eq(&record.state),
-                            snapshots::created_at.eq(record.created_at),
-                        ))
-                        .execute(conn)
-                        .map(drop)
-                        .map_err(|e| EventStoreError::database(e.to_string()))
-                },
-            );
+            let result =
+                crate::connection::write_transaction(&mut conn, &permit, database_error, |conn| {
+                    upsert_snapshot(conn, integrity.as_deref(), &snapshot, None)
+                });
             permit.finish(&result);
             result
         })
@@ -1292,26 +1713,7 @@ impl EventStore for SqliteEventStore {
     }
 
     async fn load_snapshot(&self, aggregate_id: &str) -> EventStoreResult<Option<Snapshot>> {
-        let aggregate_id = aggregate_id.to_string();
-        let pool = self.pool.clone();
-        let gate = self.gate.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
-            let _reading = gate.read(&mut conn);
-
-            let record: Option<SnapshotRecord> = snapshots::table
-                .filter(snapshots::aggregate_id.eq(&aggregate_id))
-                .first::<SnapshotRecord>(&mut conn)
-                .optional()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
-
-            record.map(|r| r.to_snapshot()).transpose()
-        })
-        .await
-        .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
+        self.read_snapshot_row(None, aggregate_id).await
     }
 
     async fn load_snapshot_for(
@@ -1319,25 +1721,44 @@ impl EventStore for SqliteEventStore {
         aggregate_type: &str,
         aggregate_id: &str,
     ) -> EventStoreResult<Option<Snapshot>> {
-        let aggregate_type = aggregate_type.to_string();
+        self.read_snapshot_row(Some(aggregate_type), aggregate_id)
+            .await
+    }
+}
+
+impl SqliteEventStore {
+    async fn read_snapshot_row(
+        &self,
+        aggregate_type: Option<&str>,
+        aggregate_id: &str,
+    ) -> EventStoreResult<Option<Snapshot>> {
+        let aggregate_type = aggregate_type.map(str::to_string);
         let aggregate_id = aggregate_id.to_string();
         let pool = self.pool.clone();
         let gate = self.gate.clone();
+        let integrity = self.integrity.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| {
-                EventStoreError::database(format!("Failed to get connection: {}", e))
-            })?;
+            let mut conn = pool
+                .get()
+                .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
             let _reading = gate.read(&mut conn);
 
-            let record: Option<SnapshotRecord> = snapshots::table
-                .filter(snapshots::aggregate_type.eq(&aggregate_type))
+            let mut query = snapshots::table
                 .filter(snapshots::aggregate_id.eq(&aggregate_id))
+                .into_boxed();
+            if let Some(aggregate_type) = aggregate_type.as_ref() {
+                query = query.filter(snapshots::aggregate_type.eq(aggregate_type));
+            }
+            let record: Option<SnapshotRecord> = query
                 .first::<SnapshotRecord>(&mut conn)
                 .optional()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(|e| database_error(e.to_string()))?;
 
-            record.map(|record| record.to_snapshot()).transpose()
+            match record {
+                Some(record) => read_snapshot(&mut conn, integrity.as_deref(), record),
+                None => Ok(None),
+            }
         })
         .await
         .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
@@ -1361,7 +1782,8 @@ mod tests {
         crate::test_support::migrate(&mut conn);
         drop(conn);
 
-        SqliteEventStore::with_pool(pool)
+        // Tests of other behaviour see pending events at once; the grace window has its own.
+        SqliteEventStore::with_pool(pool).with_publication_grace(Duration::ZERO)
     }
 
     async fn setup_integrity_test_store() -> SqliteEventStore {
@@ -1435,13 +1857,14 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct PublicationCommand;
     impl arc_core::aggregate::Command for PublicationCommand {
         fn aggregate_id(&self) -> &str {
             "command-recovery"
         }
     }
-    #[derive(Default)]
+    #[derive(Default, Serialize, Deserialize)]
     struct PublicationAggregate {
         version: i64,
     }
@@ -1527,7 +1950,10 @@ mod tests {
         let event = stamped_event("User", "recover", 1, "UserCreated", json!({"name": "Ada"}))
             .with_stored_timestamp_precision();
         {
-            let store = SqliteEventStore::new(url).await.unwrap();
+            let store = SqliteEventStore::new(url)
+                .await
+                .unwrap()
+                .with_publication_grace(Duration::ZERO);
             let mut conn = store.pool.get().unwrap();
             crate::test_support::migrate(&mut conn);
             conn.batch_execute("PRAGMA journal_mode=WAL;").unwrap();
@@ -1546,10 +1972,14 @@ mod tests {
                 .append_to_with_publication("Product", "other", VersionCheck::New, vec![other])
                 .await
                 .unwrap();
-            // Dropping every store handle models a process stopping after commit,
-            // before it ever attempts publication.
+            // Crash window: dropping every store handle right after the commit, with no flush,
+            // models a process stopping before it ever attempts publication. The append
+            // transactions seeded the cursors, so another process still relays the events.
         }
-        let store = SqliteEventStore::new(url).await.unwrap();
+        let store = SqliteEventStore::new(url)
+            .await
+            .unwrap()
+            .with_publication_grace(Duration::ZERO);
         assert_eq!(
             store.pending_publications("User", 0).await.unwrap().len(),
             0
@@ -1592,25 +2022,384 @@ mod tests {
         assert_eq!(*bus.delivered.lock().unwrap(), vec![event.clone(), event]);
     }
 
-    #[tokio::test]
-    async fn publication_marker_failure_rolls_back_event_append() {
+    #[derive(QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+
+    fn count(store: &SqliteEventStore, sql: &str) -> i64 {
+        diesel::sql_query(sql)
+            .get_result::<Count>(&mut *store.pool.get().unwrap())
+            .unwrap()
+            .n
+    }
+
+    /// Log every write to a publication table, from now on.
+    fn log_publication_writes(store: &SqliteEventStore) {
         use diesel::connection::SimpleConnection;
-        let store = setup_test_store().await;
-        store.pool.get().unwrap().batch_execute(
-            "CREATE TRIGGER reject_publication BEFORE INSERT ON event_publications BEGIN SELECT RAISE(ABORT, 'injected queue failure'); END;"
-        ).unwrap();
-        let event = stamped_event("User", "rollback", 1, "UserCreated", json!({}));
-        assert!(store
-            .append_to_with_publication("User", "rollback", VersionCheck::New, vec![event])
+        let mut sql = String::from("CREATE TABLE publication_writes (tbl TEXT, op TEXT);");
+        for table in [
+            "event_publications",
+            "event_publication_cursors",
+            "event_publication_acks",
+        ] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                sql.push_str(&format!(
+                    "CREATE TRIGGER log_{table}_{op} AFTER {op} ON {table} BEGIN \
+                     INSERT INTO publication_writes VALUES ('{table}', '{op}'); END;"
+                ));
+            }
+        }
+        store.pool.get().unwrap().batch_execute(&sql).unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_commands_write_no_publication_rows_and_acks_are_batched() {
+        use arc_core::command_bus::{CommandBus, CommandContext};
+        let store = setup_test_store()
             .await
-            .is_err());
+            .with_ack_flush_interval(Duration::from_secs(3600));
+        let bus = CommandBus::<PublicationAggregate>::new(
+            Box::new(store.clone()),
+            Box::new(PublicationBus::default()),
+        )
+        .with_durable_publication()
+        .unwrap();
+        // The type's first durable append in this process also seeds its cursor (once).
+        bus.dispatch(PublicationCommand, CommandContext::for_actor("test"))
+            .await
+            .unwrap();
+        store.flush_publication_cursor().await.unwrap();
+
+        log_publication_writes(&store);
+        for _ in 0..5 {
+            // Delivered and acknowledged inline, before dispatch returns.
+            bus.dispatch(PublicationCommand, CommandContext::for_actor("test"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) AS n FROM publication_writes"),
+            0,
+            "neither the append transaction nor the response path writes publication rows"
+        );
+        assert!(store.publication.has_unpersisted());
+
+        // One flush persists all five acknowledgements and moves the cursor once.
+        store.flush_publication_cursor().await.unwrap();
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) AS n FROM publication_writes \
+                 WHERE tbl = 'event_publication_cursors' AND op = 'UPDATE'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) AS n FROM publication_writes \
+                 WHERE tbl = 'event_publication_acks' AND op = 'INSERT'"
+            ),
+            5
+        );
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) AS n FROM event_publication_acks"),
+            0
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT last_event_id AS n FROM event_publication_cursors \
+                 WHERE aggregate_type = 'PublicationTest'"
+            ),
+            count(&store, "SELECT MAX(id) AS n FROM events")
+        );
         assert!(store
-            .load_stream("User", "rollback")
+            .pending_publications("PublicationTest", 100)
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_flush_persists_acknowledgements() {
+        let store = setup_test_store()
+            .await
+            .with_ack_flush_interval(Duration::from_millis(20));
+        let event = stamped_event("User", "flushed", 1, "UserCreated", json!({}));
+        store
+            .append_to_with_publication("User", "flushed", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+        store
+            .acknowledge_publications(&[event.event_id])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.publication.has_unpersisted()
+                || count(
+                    &store,
+                    "SELECT COUNT(*) AS n FROM event_publication_cursors WHERE last_event_id = 1",
+                ) == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a background flush persists the acknowledgement");
+    }
+
+    #[tokio::test]
+    async fn grace_window_hides_fresh_events_from_the_relay() {
+        let store = setup_test_store()
+            .await
+            .with_publication_grace(DEFAULT_PUBLICATION_GRACE);
+        let event = stamped_event("User", "fresh", 1, "UserCreated", json!({}));
+        store
+            .append_to_with_publication("User", "fresh", VersionCheck::New, vec![event])
+            .await
+            .unwrap();
         assert!(store
-            .pending_publications("User", 100)
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+        let store = store.with_publication_grace(Duration::ZERO);
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn processes_sharing_a_database_keep_one_cursor() {
+        use arc_core::publication::relay_pending_publications;
+        use diesel::connection::SimpleConnection;
+        let path = std::env::temp_dir().join(format!("arc-cursor-{}.sqlite", Uuid::new_v4()));
+        let _cleanup = RemoveDatabase(path.clone());
+        let url = path.to_str().unwrap();
+        let open = || async {
+            SqliteEventStore::new(url)
+                .await
+                .unwrap()
+                .with_publication_grace(Duration::ZERO)
+        };
+        let a = open().await;
+        let mut conn = a.pool.get().unwrap();
+        crate::test_support::migrate(&mut conn);
+        conn.batch_execute("PRAGMA journal_mode=WAL;").unwrap();
+        drop(conn);
+        // Two processes: separate in-memory ledgers on one file.
+        let b = open().await;
+
+        let first = stamped_event("User", "a", 1, "UserCreated", json!({}))
+            .with_stored_timestamp_precision();
+        let second = stamped_event("User", "b", 1, "UserCreated", json!({}))
+            .with_stored_timestamp_precision();
+        let third = stamped_event("User", "a", 2, "UserChanged", json!({}))
+            .with_stored_timestamp_precision();
+        a.append_to_with_publication("User", "a", VersionCheck::New, vec![first.clone()])
+            .await
+            .unwrap();
+        b.append_to_with_publication("User", "b", VersionCheck::New, vec![second.clone()])
+            .await
+            .unwrap();
+        a.append_to_with_publication("User", "a", VersionCheck::Expected(1), vec![third.clone()])
+            .await
+            .unwrap();
+        // Both seeded in their append transactions; neither skips the other's event.
+
+        // A delivers its own events; B's (never delivered: B "crashed") stays pending.
+        a.acknowledge_publications(&[first.event_id, third.event_id])
+            .await
+            .unwrap();
+        a.flush_publication_cursor().await.unwrap();
+        assert_eq!(
+            a.pending_publications("User", 10).await.unwrap(),
+            vec![second.clone()]
+        );
+
+        // A's relay redelivers B's event; afterwards the shared cursor passes all three.
+        let bus = PublicationBus::default();
+        assert_eq!(
+            relay_pending_publications(&a, &bus, "User", 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(*bus.delivered.lock().unwrap(), vec![second]);
+        // A's background flush (every 250 ms by default) persists the acknowledgement.
+        a.flush_publication_cursor().await.unwrap();
+        assert!(b.pending_publications("User", 10).await.unwrap().is_empty());
+        assert_eq!(
+            count(
+                &a,
+                "SELECT last_event_id AS n FROM event_publication_cursors"
+            ),
+            3
+        );
+        assert_eq!(
+            count(&a, "SELECT COUNT(*) AS n FROM event_publication_acks"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn events_appended_without_durable_publication_after_the_cursor_are_relayed() {
+        use arc_core::publication::relay_pending_publications;
+        let store = setup_test_store().await;
+        let durable = stamped_event("User", "seeded", 1, "UserCreated", json!({}))
+            .with_stored_timestamp_precision();
+        let seeder = stamped_event("User", "seeded", 2, "UserChanged", json!({}))
+            .with_stored_timestamp_precision();
+        store
+            .append_to_with_publication("User", "seeded", VersionCheck::New, vec![durable.clone()])
+            .await
+            .unwrap();
+        // A seeder or `arc console` write without durable publication.
+        store
+            .append_to(
+                "User",
+                "seeded",
+                VersionCheck::Expected(1),
+                vec![seeder.clone()],
+            )
+            .await
+            .unwrap();
+        let bus = PublicationBus::default();
+        assert_eq!(
+            relay_pending_publications(&store, &bus, "User", 10)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(*bus.delivered.lock().unwrap(), vec![durable, seeder]);
+        store.flush_publication_cursor().await.unwrap();
+        // The cursor does not stall on the non-durable event.
+        assert_eq!(
+            count(
+                &store,
+                "SELECT last_event_id AS n FROM event_publication_cursors"
+            ),
+            2
+        );
+        assert!(store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_cursor_row_is_reseeded_by_the_next_append() {
+        use diesel::connection::SimpleConnection;
+        let store = setup_test_store().await;
+        let first = stamped_event("User", "reset", 1, "UserCreated", json!({}));
+        store
+            .append_to_with_publication("User", "reset", VersionCheck::New, vec![first])
+            .await
+            .unwrap();
+        // A database reset under the running process.
+        store
+            .pool
+            .get()
+            .unwrap()
+            .batch_execute("DELETE FROM event_publication_cursors")
+            .unwrap();
+        assert!(store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+        let next = stamped_event("User", "reset", 2, "UserChanged", json!({}))
+            .with_stored_timestamp_precision();
+        store
+            .append_to_with_publication(
+                "User",
+                "reset",
+                VersionCheck::Expected(1),
+                vec![next.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap(),
+            vec![next]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_durable_append_seeds_the_cursor_in_its_own_transaction() {
+        let store = setup_test_store().await;
+        let event = stamped_event("User", "seed", 1, "UserCreated", json!({}));
+        store
+            .append_to_with_publication("User", "seed", VersionCheck::New, vec![event])
+            .await
+            .unwrap();
+        // No flush ran: the cursor is already there.
+        assert_eq!(
+            count(
+                &store,
+                "SELECT last_event_id AS n FROM event_publication_cursors"
+            ),
+            0
+        );
+        log_publication_writes(&store);
+        let next = stamped_event("User", "seed", 2, "UserChanged", json!({}));
+        store
+            .append_to_with_publication("User", "seed", VersionCheck::Expected(1), vec![next])
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) AS n FROM publication_writes"),
+            0,
+            "only the type's first durable append in a process writes the cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_response_failure_stays_pending_and_the_relay_redelivers() {
+        use arc_core::command_bus::{CommandBus, CommandContext};
+        use arc_core::delivery::Delivery;
+        let store = setup_test_store().await;
+        let offline = PublicationBus::default();
+        offline
+            .fail_ack
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let bus =
+            CommandBus::<PublicationAggregate>::new(Box::new(store.clone()), Box::new(offline))
+                .with_delivery(Delivery::AfterResponse)
+                .with_durable_publication()
+                .unwrap();
+        let committed = bus
+            .dispatch(PublicationCommand, CommandContext::for_actor("test"))
+            .await
+            .unwrap();
+        bus.wait_for_deliveries().await;
+        assert_eq!(
+            store
+                .pending_publications("PublicationTest", 10)
+                .await
+                .unwrap(),
+            committed
+        );
+        let recovered = PublicationBus::default();
+        assert_eq!(
+            arc_core::publication::relay_pending_publications(
+                &store,
+                &recovered,
+                "PublicationTest",
+                10
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(*recovered.delivered.lock().unwrap(), committed);
+        assert!(store
+            .pending_publications("PublicationTest", 10)
             .await
             .unwrap()
             .is_empty());
@@ -1813,15 +2602,13 @@ mod tests {
 
         let pool = store.pool.clone();
         let rows = tokio::task::spawn_blocking(move || -> EventStoreResult<Vec<SignatureRow>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             diesel::sql_query(
                 "SELECT integrity_signature, integrity_key_id
                  FROM events WHERE aggregate_id = 'signed-1' ORDER BY sequence",
             )
             .load(&mut *conn)
-            .map_err(|e| EventStoreError::database(e.to_string()))
+            .map_err(|e| database_error(e.to_string()))
         })
         .await
         .unwrap()
@@ -1988,6 +2775,9 @@ mod tests {
                     pool: pool.clone(),
                     gate: store.gate.clone(),
                     integrity: store.integrity.clone(),
+                    publication: store.publication.clone(),
+                    grace: store.grace,
+                    ack_flush: store.ack_flush,
                     paging: ProjectionPaging::default(),
                 }
                 .with_projection_paging(ids, None)
@@ -2382,14 +3172,12 @@ mod tests {
 
         let pool = store.pool.clone();
         tokio::task::spawn_blocking(move || -> EventStoreResult<()> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             diesel::sql_query(
                 "UPDATE events SET payload = '{\"ok\": false}' WHERE aggregate_id = 'tamper-1'",
             )
             .execute(&mut *conn)
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+            .map_err(|e| database_error(e.to_string()))?;
             Ok(())
         })
         .await
@@ -2427,14 +3215,12 @@ mod tests {
 
         let pool = store.pool.clone();
         tokio::task::spawn_blocking(move || -> EventStoreResult<()> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             diesel::sql_query(
                 "UPDATE events SET integrity_signature = NULL WHERE aggregate_id = 'missing-sig'",
             )
             .execute(&mut *conn)
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+            .map_err(|e| database_error(e.to_string()))?;
             Ok(())
         })
         .await
@@ -2747,14 +3533,12 @@ mod tests {
         // EXPLAIN QUERY PLAN must show an index search on actor_id
         let pool = store.pool.clone();
         let plan = tokio::task::spawn_blocking(move || -> EventStoreResult<Vec<String>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             let plan: Vec<(i32, i32, i32, String)> = diesel::sql_query(
                 "EXPLAIN QUERY PLAN SELECT * FROM events WHERE actor_id = 'alice-uuid'",
             )
             .load::<ExplainRow>(&mut *conn)
-            .map_err(|e| EventStoreError::database(e.to_string()))?
+            .map_err(|e| database_error(e.to_string()))?
             .into_iter()
             .map(|r| (r.id, r.parent, r.notused, r.detail))
             .collect();
@@ -2830,9 +3614,7 @@ mod tests {
         let huge_ts: i64 = 9_999_999_999; // year 2286 — would never fit in i32
 
         let inserted = tokio::task::spawn_blocking(move || -> EventStoreResult<usize> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             diesel::sql_query(format!(
                 "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence,
                     event_type, payload, timestamp,
@@ -2844,7 +3626,7 @@ mod tests {
                 ts = huge_ts,
             ))
             .execute(&mut *conn)
-            .map_err(|e| EventStoreError::database(e.to_string()))
+            .map_err(|e| database_error(e.to_string()))
         })
         .await
         .unwrap()
@@ -2870,9 +3652,7 @@ mod tests {
         let pool = store.pool.clone();
 
         let inserted_count = tokio::task::spawn_blocking(move || -> EventStoreResult<usize> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             diesel::sql_query(
                 "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence,
                     event_type, payload, timestamp,
@@ -2883,7 +3663,7 @@ mod tests {
                     '00000000-0000-0000-0000-000000000000')",
             )
             .execute(&mut *conn)
-            .map_err(|e| EventStoreError::database(e.to_string()))
+            .map_err(|e| database_error(e.to_string()))
         })
         .await
         .unwrap()
@@ -2904,9 +3684,7 @@ mod tests {
         let pool = store.pool.clone();
 
         tokio::task::spawn_blocking(move || -> EventStoreResult<()> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             diesel::sql_query(
                 "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence,
                     event_type, payload, timestamp,
@@ -2917,7 +3695,7 @@ mod tests {
                     'not-a-uuid')",
             )
             .execute(&mut *conn)
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+            .map_err(|e| database_error(e.to_string()))?;
             Ok(())
         })
         .await
@@ -2940,10 +3718,11 @@ mod tests {
         use arc_core::event_bus::InProcessEventBus;
 
         // Trivial aggregate so we can exercise CommandBus + SqliteEventStore together.
-        #[derive(Default)]
+        #[derive(Default, Serialize, Deserialize)]
         struct Counter {
             v: i64,
         }
+        #[derive(Clone)]
         struct Cmd {
             id: String,
         }
@@ -3061,9 +3840,357 @@ mod tests {
             .unwrap();
         let newer = Snapshot::new("agg-2", "User", 9, json!({ "v": 9 }));
         store.save_snapshot(&newer).await.unwrap();
+        store
+            .save_snapshot(&Snapshot::new("agg-2", "User", 4, json!({ "v": 4 })))
+            .await
+            .unwrap();
         let loaded = store.load_snapshot("agg-2").await.unwrap().unwrap();
         assert_eq!(loaded.version, 9);
         assert_eq!(loaded.state["v"], 9);
+    }
+
+    async fn append_with_snapshot(
+        store: &SqliteEventStore,
+        aggregate_id: &str,
+        sequence: i64,
+    ) -> EventStoreResult<()> {
+        let version_check = if sequence == 1 {
+            VersionCheck::New
+        } else {
+            VersionCheck::Expected(sequence - 1)
+        };
+        let events = vec![stamped_event(
+            "User",
+            aggregate_id,
+            sequence,
+            "UserChanged",
+            json!({ "n": sequence }),
+        )];
+        let snapshot = Snapshot::new(
+            aggregate_id,
+            "User",
+            sequence,
+            json!({ "revision": 1, "state": { "n": sequence } }),
+        );
+        store
+            .append_request(AppendRequest {
+                aggregate_type: "User",
+                aggregate_id,
+                version_check,
+                events,
+                snapshot: Some(snapshot),
+                queue_publication: true,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn append_request_commits_events_and_snapshot_together() {
+        let store = setup_test_store().await;
+        append_with_snapshot(&store, "atomic", 1).await.unwrap();
+        append_with_snapshot(&store, "atomic", 2).await.unwrap();
+        assert_eq!(store.load_stream("User", "atomic").await.unwrap().len(), 2);
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap().len(),
+            2
+        );
+        let snap = store
+            .load_snapshot_for("User", "atomic")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.version, 2);
+        assert_eq!(snap.state, json!({ "revision": 1, "state": { "n": 2 } }));
+    }
+
+    #[tokio::test]
+    async fn snapshot_write_failure_rolls_back_the_append() {
+        use diesel::connection::SimpleConnection;
+        let store = setup_test_store().await;
+        append_with_snapshot(&store, "atomic", 1).await.unwrap();
+        store.pool.get().unwrap().batch_execute(
+            "CREATE TRIGGER reject_snapshot BEFORE UPDATE ON snapshots BEGIN SELECT RAISE(ABORT, 'injected snapshot failure'); END;"
+        ).unwrap();
+        let err = append_with_snapshot(&store, "atomic", 2).await.unwrap_err();
+        assert!(
+            err.to_string().contains("injected snapshot failure"),
+            "{err}"
+        );
+        assert_eq!(store.load_stream("User", "atomic").await.unwrap().len(), 1);
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .load_snapshot_for("User", "atomic")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledge_publications_removes_the_batch() {
+        let store = setup_test_store().await;
+        append_with_snapshot(&store, "acks", 1).await.unwrap();
+        append_with_snapshot(&store, "acks", 2).await.unwrap();
+        let ids: Vec<Uuid> = store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| event.event_id)
+            .collect();
+        store.acknowledge_publications(&ids).await.unwrap();
+        assert!(store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[derive(QueryableByName)]
+    struct StateRow {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        state: String,
+    }
+
+    fn stored_snapshot_state(store: &SqliteEventStore, aggregate_id: &str) -> serde_json::Value {
+        let row: StateRow = diesel::sql_query("SELECT state FROM snapshots WHERE aggregate_id = ?")
+            .bind::<diesel::sql_types::Text, _>(aggregate_id)
+            .get_result(&mut store.pool.get().unwrap())
+            .unwrap();
+        serde_json::from_str(&row.state).unwrap()
+    }
+
+    fn set_stored_snapshot_state(
+        store: &SqliteEventStore,
+        aggregate_id: &str,
+        state: &serde_json::Value,
+    ) {
+        diesel::sql_query("UPDATE snapshots SET state = ? WHERE aggregate_id = ?")
+            .bind::<diesel::sql_types::Text, _>(state.to_string())
+            .bind::<diesel::sql_types::Text, _>(aggregate_id)
+            .execute(&mut store.pool.get().unwrap())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn integrity_store_seals_and_verifies_snapshots() {
+        let store = setup_integrity_test_store().await;
+        append_with_snapshot(&store, "sealed", 1).await.unwrap();
+        let stored = stored_snapshot_state(&store, "sealed");
+        assert_eq!(stored["key_id"], "test-key");
+        assert_eq!(stored["mac"].as_str().map(str::len), Some(64));
+        let loaded = store
+            .load_snapshot_for("User", "sealed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.state, json!({ "revision": 1, "state": { "n": 1 } }));
+        assert!(store.load_snapshot("sealed").await.unwrap().is_some());
+
+        // Standalone save_snapshot seals against the stored event signature too.
+        store
+            .save_snapshot(&Snapshot::new(
+                "sealed",
+                "User",
+                1,
+                json!({ "revision": 1, "state": { "n": 1 } }),
+            ))
+            .await
+            .unwrap();
+        assert!(store
+            .load_snapshot_for("User", "sealed")
+            .await
+            .unwrap()
+            .is_some());
+        // ...and refuses a version with no signed event behind it.
+        assert!(store
+            .save_snapshot(&Snapshot::new(
+                "sealed",
+                "User",
+                7,
+                json!({ "revision": 1, "state": {} })
+            ))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn tampered_or_unsealed_snapshot_is_ignored_by_integrity_store() {
+        let store = setup_integrity_test_store().await;
+        append_with_snapshot(&store, "tamper", 1).await.unwrap();
+        let mut stored = stored_snapshot_state(&store, "tamper");
+
+        stored["state"]["n"] = json!(999);
+        set_stored_snapshot_state(&store, "tamper", &stored);
+        assert_eq!(
+            store.load_snapshot_for("User", "tamper").await.unwrap(),
+            None
+        );
+
+        set_stored_snapshot_state(
+            &store,
+            "tamper",
+            &json!({ "revision": 1, "state": { "n": 1 } }),
+        );
+        assert_eq!(
+            store.load_snapshot_for("User", "tamper").await.unwrap(),
+            None
+        );
+        assert_eq!(store.load_snapshot("tamper").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn command_bus_recovers_when_events_are_truncated_below_the_snapshot() {
+        use arc_core::command_bus::{CommandBus, CommandContext, SnapshotPolicy};
+
+        #[derive(Clone, Debug)]
+        struct Bump;
+        impl arc_core::aggregate::Command for Bump {
+            fn aggregate_id(&self) -> &str {
+                "trunc"
+            }
+        }
+        #[derive(Default, Serialize, Deserialize)]
+        struct Count {
+            n: i64,
+            version: i64,
+        }
+        #[async_trait]
+        impl arc_core::aggregate::Aggregate for Count {
+            type Command = Bump;
+            type Event = ();
+            type Error = std::io::Error;
+            fn aggregate_type() -> &'static str {
+                "Count"
+            }
+            fn version(&self) -> i64 {
+                self.version
+            }
+            async fn handle(&self, _: Bump) -> Result<Vec<Event>, Self::Error> {
+                Ok(vec![Event::new(NewEvent {
+                    aggregate_type: "Count",
+                    aggregate_id: "trunc",
+                    sequence: self.version + 1,
+                    event_type: "Bumped",
+                    payload: json!({}),
+                })])
+            }
+            fn apply(&mut self, event: &Event) {
+                self.n += 1;
+                self.version = event.sequence;
+            }
+        }
+
+        let store = setup_test_store().await;
+        let bus = CommandBus::<Count>::new(
+            Box::new(store.clone()),
+            Box::new(arc_core::event_bus::InProcessEventBus::new()),
+        )
+        // Snapshot on every command so each dispatch exercises the snapshot path.
+        .with_snapshot_policy(SnapshotPolicy::EveryNEvents(1));
+        for _ in 0..3 {
+            bus.dispatch(Bump, CommandContext::system()).await.unwrap();
+        }
+        // Events-only restore: the stream loses versions 2 and 3, the snapshot
+        // (version 3) survives.
+        diesel::sql_query("DELETE FROM events WHERE aggregate_id = 'trunc' AND sequence > 1")
+            .execute(&mut store.pool.get().unwrap())
+            .unwrap();
+
+        for expected in [2, 3, 4] {
+            let events = bus.dispatch(Bump, CommandContext::system()).await.unwrap();
+            assert_eq!(events[0].sequence, expected);
+        }
+        let snap = store
+            .load_snapshot_for("Count", "trunc")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.version, 4);
+        assert_eq!(snap.state["state"]["n"], json!(4));
+    }
+
+    #[tokio::test]
+    async fn command_bus_replays_and_reseals_after_snapshot_tamper() {
+        use arc_core::command_bus::{CommandBus, CommandContext, SnapshotPolicy};
+
+        #[derive(Clone, Debug)]
+        struct Add(i64);
+        impl arc_core::aggregate::Command for Add {
+            fn aggregate_id(&self) -> &str {
+                "tally"
+            }
+        }
+        #[derive(Default, Serialize, Deserialize)]
+        struct Tally {
+            total: i64,
+            version: i64,
+        }
+        #[async_trait]
+        impl arc_core::aggregate::Aggregate for Tally {
+            type Command = Add;
+            type Event = ();
+            type Error = std::io::Error;
+            fn aggregate_type() -> &'static str {
+                "Tally"
+            }
+            fn version(&self) -> i64 {
+                self.version
+            }
+            async fn handle(&self, command: Add) -> Result<Vec<Event>, Self::Error> {
+                Ok(vec![Event::new(NewEvent {
+                    aggregate_type: "Tally",
+                    aggregate_id: "tally",
+                    sequence: self.version + 1,
+                    event_type: "Added",
+                    payload: json!({ "n": command.0, "total": self.total + command.0 }),
+                })])
+            }
+            fn apply(&mut self, event: &Event) {
+                self.total += event.payload["n"].as_i64().unwrap_or(0);
+                self.version = event.sequence;
+            }
+        }
+
+        let store = setup_integrity_test_store().await;
+        let bus = CommandBus::<Tally>::new(
+            Box::new(store.clone()),
+            Box::new(arc_core::event_bus::InProcessEventBus::new()),
+        )
+        // Snapshot on every command so each dispatch exercises the snapshot path.
+        .with_snapshot_policy(SnapshotPolicy::EveryNEvents(1));
+        bus.dispatch(Add(2), CommandContext::system())
+            .await
+            .unwrap();
+        bus.dispatch(Add(3), CommandContext::system())
+            .await
+            .unwrap();
+
+        // An attacker with DB write access inflates the snapshot.
+        let mut stored = stored_snapshot_state(&store, "tally");
+        assert_eq!(stored["state"]["total"], json!(5));
+        stored["state"]["total"] = json!(1_000_000);
+        set_stored_snapshot_state(&store, "tally", &stored);
+
+        // The forged snapshot is rejected; the verified event chain is replayed.
+        let events = bus
+            .dispatch(Add(4), CommandContext::system())
+            .await
+            .unwrap();
+        assert_eq!(events[0].payload["total"], json!(9));
+        let resealed = store
+            .load_snapshot_for("Tally", "tally")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resealed.version, 3);
+        assert_eq!(resealed.state["state"]["total"], json!(9));
     }
 }
 

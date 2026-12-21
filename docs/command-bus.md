@@ -23,15 +23,205 @@ bus.dispatch(product_command, context).await
 
 For one dispatch, the command bus:
 
-1. Uses the command's aggregate ID to load that aggregate's event stream.
-2. Rebuilds the aggregate's current state from its snapshot and events.
+1. Loads the aggregate's latest snapshot and the events after it (or the whole
+   stream when no usable snapshot exists).
+2. Rebuilds the aggregate's current state from that snapshot and events.
 3. Calls the aggregate's `handle` method with the command.
 4. Adds audit information from the command context.
-5. Saves the new events with an optimistic version check.
-6. Publishes the saved events through the configured event bus.
-7. Creates a snapshot when the aggregate's snapshot policy requires one.
+5. Applies the new events to the aggregate and serializes it as the new snapshot.
+6. Saves the new events and the snapshot in one `append_request`, with an
+   optimistic version check.
+7. Delivers the saved events: first to the before-response bus, if one is set,
+   then to the main event bus, inline by default or in the background (see
+   [Delivery timing](#delivery-timing)).
 
 If the aggregate rejects the command or saving fails, `dispatch` returns an error.
+
+## Retrying transient database errors
+
+Two writers can race for the same database. When loading or appending loses that
+race in a way that wrote nothing, the store returns
+`EventStoreError::Transient`: SQLite `BUSY`/`LOCKED` ("database is locked",
+after the busy timeout), or PostgreSQL `40001` (serialization failure), `40P01`
+(deadlock) or `55P03` (lock timeout). `dispatch` then runs the whole command
+again: it reloads the aggregate, calls `handle` again, and appends again.
+`CommandBusError::is_transient()` tells whether an error is of this kind.
+
+- A `ConcurrencyConflict` is never retried (the command was decided on a stale
+  version), nor are handler, audit or delivery errors.
+- Events are delivered once: a transient error only happens before the append
+  commits, and delivery runs after it.
+- `handle` can run more than once for one dispatch, so keep it free of side
+  effects: decide and return events there, and put side effects (emails, calls
+  to other systems) in event handlers.
+
+Pauses grow exponentially with jitter: before retry `n` the bus sleeps between
+half of `d` and `d`, where `d = min(10 ms * 2^n, max)`. The defaults are 5
+retries, a 500 ms cap, and a 15 s budget: no retry starts after the budget (a
+pause that would end past it is not taken), but the last attempt can add up to
+the database's busy or lock timeout, so a dispatch can take somewhat longer than
+the budget. When retries run out, the last error is
+returned and logged once (`error`, with `attempts` and `elapsed_ms`); each retry
+is logged at `warn` (the first) or `debug` (later ones) with the aggregate, the
+attempt, `delay_ms` and the error.
+
+```rust
+use arc_core::retry::RetryPolicy;
+
+let bus = CommandBus::<ProductAggregate>::new(store, event_bus)
+    .with_retry_policy(RetryPolicy::from_env()?); // or RetryPolicy::disabled()
+```
+
+`CommandBus::new` uses the defaults and never reads the environment;
+`arc_stack::es_stack` and `arc-web`'s `serve` read these variables, and an
+invalid value stops startup:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARC_BUSY_RETRY_ATTEMPTS` | `5` | Retries after the first attempt, `0..=20`; `0` turns retrying off. |
+| `ARC_BUSY_RETRY_MAX_MS` | `500` | Longest pause in milliseconds, `10..=10000`. |
+| `ARC_BUSY_RETRY_BUDGET_MS` | `15000` | Milliseconds from the first attempt after which no retry starts, `1..=600000`. The last attempt can add up to the database's busy or lock timeout. |
+
+`dispatch` needs `A::Command: Clone` to run a command again.
+Retrying pauses with `tokio::time::sleep`, so it needs a Tokio runtime with the time
+driver enabled (for example `enable_all()`). On a runtime built without timers the first
+pause panics: build the runtime with timers or use `RetryPolicy::disabled()`.
+
+`CommandBus::dispatch_once` runs one attempt without retrying and needs no
+`Clone`. Before each retry the bus asks the event store
+(`EventStore::retry_allowed`, `true` by default; `arc-laravel`'s store answers
+`false` inside an open Laravel transaction, so even a plain `CommandBus` on it
+never retries there) and an optional `CommandBus::with_retry_guard(fn() -> bool)`
+that lets a wrapper veto a retry.
+
+## Delivery timing
+
+By default (`Delivery::BeforeResponse`) every handler runs before `dispatch`
+returns, exactly as before: read models are current when the command returns,
+and with durable publication the acknowledgement runs inline too.
+
+`Delivery::AfterResponse` is an opt-in: `dispatch` returns as soon as the event's
+transaction commits, and a background tokio task publishes to the main bus and
+acknowledges afterwards. Batches of one command bus run one at a time; the events
+of one aggregate arrive in commit order, but batches of different aggregates can
+run in a different order than they committed. Handlers that the response depends on, such as projections, go on a
+before-response bus, which always runs inline:
+
+```rust
+use arc_core::command_bus::CommandBus;
+use arc_core::delivery::Delivery;
+
+let bus = CommandBus::<ProductAggregate>::new(store, Box::new(side_effects))
+    .with_before_response(Box::new(projections)) // inline, before dispatch returns
+    .with_delivery(Delivery::AfterResponse);     // side_effects run afterwards
+
+bus.dispatch(command, context).await?;  // products_view is current
+bus.wait_for_deliveries().await;        // tests and shutdown: side effects ran
+```
+
+Applications built with `ArcAppBuilder` (the reference app and `arc new` apps)
+read the choice from `ARC_EVENT_DELIVERY` (`before_response`, the default, or
+`after_response`). They always register projectors on the before-response bus,
+so `users_view`, the session user and admin pages read their own writes in both
+modes. Under `EVENT_BUS=nats`, `after_response` moves the NATS publish off the
+request path. `arc_stack::es_stack::build` reads the same variable.
+
+Trade-offs of `after_response`:
+
+- **Read models fed by the main bus are not up to date on return.** Only the
+  before-response bus is.
+- **Failures are logged, not returned.** With durable publication the event stays
+  pending and the relay delivers it again; without it (`EVENT_BUS=inprocess`), a
+  failed after-response handler is not retried.
+- **Redelivery after a crash.** A process that stops after the commit but before
+  the background delivery leaves durable events pending, and the relay delivers
+  them later (at least once). Handlers must be idempotent.
+- **Shutdown.** `CommandBus::wait_for_deliveries()` (one bus) and
+  `arc_core::delivery::wait_for_deliveries()` (the whole process) wait for queued
+  deliveries; `arc-web` waits up to ten seconds after the server stops, then
+  flushes buffered acknowledgements. Do not call either from a handler. An event
+  bus that finishes delivery in a task of its own after `publish` returns (as
+  arc-laravel's does) registers it with `arc_core::delivery::track`, so the
+  process-wide wait and the relay's in-flight check see it.
+
+A before-response failure skips the main bus. Without durable publication
+`dispatch` returns `PublishFailed` (the events stay committed); with it, the events
+stay pending and `CommandBus::relay_pending_publications` delivers both buses again.
+
+## Durable publication
+
+`CommandBus::with_durable_publication()` (used under `EVENT_BUS=nats`) keeps every
+committed event pending until its delivery is acknowledged. The SQLite and
+Postgres stores track this with a cursor per aggregate type
+(`event_publication_cursors`) and the delivered ids above it
+(`event_publication_acks`): an event is pending when it sits after its type's
+cursor without an acknowledgement, whether or not it was appended durably (seeders
+and console writes of the type are published too). The only publication write on
+the command path is one statement per type per process: the type's first durable
+append makes sure its cursor exists, in the same transaction, so a crash right
+after that commit cannot strand the event. Acknowledgements are buffered in memory
+and a background flush persists them in one short transaction every 250 ms
+(`with_ack_flush_interval`), moving the cursor over the delivered run; a failed
+flush keeps them buffered and is retried every interval. On Postgres the flush
+writes the acknowledgements first, in a transaction without a table lock, then
+moves the cursor in a second, READ COMMITTED transaction (whatever
+`default_transaction_isolation` says) under a lock on `events` that keeps
+concurrent appends out for a few statements, waiting at most 50 ms for it
+(`lock_timeout`), so it never queues appends behind autovacuum or
+`CREATE INDEX CONCURRENTLY`. When the lock is not available the
+acknowledgements still commit and only the cursor move waits for the next flush,
+so a relay never delivers an acknowledged event again.
+
+`pending_publications` skips events younger than a 5-second grace window
+(`with_publication_grace`) so a relay does not redeliver deliveries still in
+flight in another process, and the relay skips events whose delivery is running
+in this process. Several processes can share one database. Acknowledgements lost
+in a crash are only delivered again, never skipped. Call
+`CommandBus::flush_publications()` (or the store's `flush_publication_cursor()`)
+before a process stops.
+
+## Snapshots
+
+Once five events have accumulated since the last snapshot, the command that
+crosses that threshold also writes a snapshot of the aggregate
+(`SnapshotPolicy::EveryNEvents(5)`, the default). Later commands load that
+snapshot plus any later events instead of replaying the whole stream. The event
+log stays the source of truth; a snapshot only makes loading cheaper.
+
+- **Aggregates are serializable.** `Aggregate` requires `Serialize` and
+  `Deserialize`; derive both on the aggregate struct. `to_snapshot` and
+  `from_snapshot` default to `serde_json` and rarely need overriding.
+- **Revisions.** A snapshot is stored as `{"revision": R, "state": ...}`, where
+  `R` is the aggregate's `SNAPSHOT_REVISION` (default `1`). When you change
+  `apply` or what a field means, bump it:
+
+  ```rust
+  impl Aggregate for ProductAggregate {
+      const SNAPSHOT_REVISION: u32 = 2;
+      // ...
+  }
+  ```
+
+  Snapshots from another revision, and state that no longer decodes, are
+  ignored: the bus replays the stream and the next command that crosses the
+  threshold rewrites the snapshot.
+- **Atomic where supported.** The SQLite store commits the events and the
+  snapshot in one transaction; if the snapshot
+  write fails, the command fails and nothing is saved. Other stores (Postgres,
+  custom stores using the default `append_request`) save the snapshot after
+  the append, and a snapshot failure only logs a warning.
+- **Integrity.** With `EVENT_INTEGRITY_KEY` set, the SQLite and Postgres stores
+  add a `mac` and `key_id` to the stored snapshot. The MAC covers the aggregate
+  type and ID, the version, the state, and the integrity signature of the event
+  at that version. A snapshot that does not verify is ignored and the signed
+  event stream is replayed instead.
+- **Opting out.** `CommandBus::with_snapshot_policy(SnapshotPolicy::Disabled)`
+  (or `USER_SNAPSHOT_INTERVAL_EVENTS=0` for the reference app's user
+  aggregate) replays the full stream on every command and never writes
+  snapshots. `EveryNEvents(n)` snapshots once `n` events have accumulated
+  since the snapshot the command loaded from; `EveryNEvents(1)` writes one
+  with every command. The reference app reads `n` from
+  `USER_SNAPSHOT_INTERVAL_EVENTS` (default `5`).
 
 ## Why it exists
 

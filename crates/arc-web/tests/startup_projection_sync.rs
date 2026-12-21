@@ -20,10 +20,11 @@ mod env_guard;
 
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Item {
     version: i64,
 }
+#[derive(Clone)]
 struct Create(String);
 impl Command for Create {
     fn aggregate_id(&self) -> &str {

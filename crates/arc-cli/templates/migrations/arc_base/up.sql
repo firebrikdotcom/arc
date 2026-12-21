@@ -57,3 +57,14 @@ CREATE TABLE projection_checkpoints (
     last_sequence  BIGINT NOT NULL,
     PRIMARY KEY (projection, aggregate_type, aggregate_id)
 );
+
+CREATE TABLE event_publication_cursors (
+    aggregate_type TEXT PRIMARY KEY,
+    last_event_id INTEGER NOT NULL
+);
+
+CREATE INDEX idx_events_type_id ON events(aggregate_type, id);
+
+CREATE TABLE event_publication_acks (
+    id INTEGER PRIMARY KEY
+);

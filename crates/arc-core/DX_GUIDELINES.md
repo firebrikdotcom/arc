@@ -373,6 +373,9 @@ pub async fn create_user_simple(
 // Add business logic with aggregates
 use arc_core::{Aggregate, Command, Event, EventStore};
 
+// Serialize/Deserialize: the command bus snapshots the aggregate every 5
+// events by default. Bump `SNAPSHOT_REVISION` when `apply` changes.
+#[derive(Default, Serialize, Deserialize)]
 pub struct UserAggregate {
     id: Option<String>,
     email: Option<String>,

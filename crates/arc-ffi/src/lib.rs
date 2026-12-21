@@ -49,6 +49,7 @@ impl FfiError {
 }
 
 /// Delegate assembly to arc-stack. The caller prepares schema and chooses replay.
+/// `snapshot_policy: None` keeps the default, a snapshot every 5 events.
 pub async fn build_stack<A: Aggregate>(
     driver: DatabaseDriver,
     database_url: &str,

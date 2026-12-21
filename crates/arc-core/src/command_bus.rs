@@ -11,9 +11,16 @@
 //! 4. **Stamp** each event with a fully-validated [`AuditMetadata`] derived from
 //!    the request-scoped [`CommandContext`] and canonicalize the millisecond
 //!    event timestamp to the whole-second precision persisted by event stores
-//! 5. Append events to `EventStore` with optimistic concurrency check; the
-//!    store re-validates audit (defense-in-depth)
-//! 6. Publish events to `EventBus` for projections and side effects
+//! 5. Fold the new events onto the aggregate and serialize a snapshot
+//!    (`{"revision": R, "state": ..}`, see [`SnapshotEnvelope`])
+//! 6. Append events and snapshot in one [`AppendRequest`] with an optimistic
+//!    concurrency check; the store re-validates audit (defense-in-depth) and,
+//!    where supported (SQLite), commits the snapshot in the same transaction
+//! 7. Publish events to `EventBus` for projections and side effects
+//!
+//! Loading prefers the latest snapshot plus the event tail after it. A missing,
+//! unreadable, revision-mismatched, or undecodable snapshot falls back to a full
+//! replay, and that command's append rewrites the snapshot.
 //!
 //! ## Audit invariant
 //!
@@ -23,13 +30,18 @@
 
 use crate::aggregate::{Aggregate, Command};
 use crate::audit::{AuditError, AuditMetadata, SYSTEM_ACTOR};
+use crate::delivery::{Delivery, Job, Lane, Ticket};
 use crate::event::Event;
 #[cfg(test)]
 use crate::event::NewEvent;
 use crate::event_bus::{EventBus, EventBusError};
-use crate::event_store::{EventStore, EventStoreError, VersionCheck};
-use crate::snapshot::Snapshot;
+use crate::event_store::{AppendRequest, EventStore, EventStoreError, VersionCheck};
+use crate::publication::PublicationError;
+use crate::retry::RetryPolicy;
+use crate::snapshot::{Snapshot, SnapshotEnvelope};
+use async_trait::async_trait;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -170,60 +182,175 @@ impl CommandBusError {
             message: message.into(),
         }
     }
+
+    /// Whether the command failed only because the database lost a race (a transient store
+    /// error while loading or appending), so dispatching it again can succeed. A
+    /// [`EventStoreError::ConcurrencyConflict`] is never transient.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            CommandBusError::LoadFailed { source, .. }
+            | CommandBusError::AppendFailed { source, .. } => source.is_transient(),
+            _ => false,
+        }
+    }
 }
 
 pub type CommandBusResult<T> = Result<T, CommandBusError>;
 
-/// Controls whether [`CommandBus`] maintains snapshots on the command/write
-/// rehydrate path.
+/// Controls how [`CommandBus`] maintains snapshots on the command/write path.
 ///
-/// `Disabled` is the default and reproduces the original behavior exactly: every
-/// dispatch replays the full event stream and no snapshot is ever read or
-/// written. The event log stays the immutable source of truth in both modes —
-/// a snapshot only short-circuits the rehydrate read, so enabling it can never
-/// change correctness, only the cost of loading a long-lived aggregate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The default, `EveryNEvents(5)`, writes a snapshot once at least five events
+/// have accumulated since the last snapshot. The event log stays the immutable source of truth in every
+/// mode — a snapshot only short-circuits the rehydrate read, so the policy never
+/// changes command results, only the cost of loading a long-lived aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotPolicy {
-    /// No snapshot reads or writes; full from-zero replay on every dispatch.
-    #[default]
+    /// No snapshot reads or writes; full replay on every dispatch.
     Disabled,
-    /// Snapshot an aggregate once it has accumulated at least this many events
-    /// since its last snapshot, and rehydrate from snapshot + event tail.
+    /// Snapshot once at least this many events accumulated since the snapshot
+    /// the command loaded from (values below 1 behave as 1), and rehydrate
+    /// from snapshot + event tail.
     EveryNEvents(i64),
 }
 
+impl Default for SnapshotPolicy {
+    fn default() -> Self {
+        SnapshotPolicy::EveryNEvents(5)
+    }
+}
+
 /// Command bus for dispatching commands to aggregates.
+///
+/// After the append commits, events reach up to two event buses:
+///
+/// 1. the optional [before-response bus](Self::with_before_response), always inline before
+///    `dispatch` returns (projections whose read models the response renders);
+/// 2. the main bus, inline too by default ([`Delivery::BeforeResponse`]), or in a background
+///    task once `dispatch` returned ([`Delivery::AfterResponse`], see [`Self::with_delivery`]).
+///
+/// ```ignore
+/// let mut projections = InProcessEventBus::new();
+/// projections.subscribe(Box::new(ProjectionEngineHandler::new(engine))).await?;
+/// let mut side_effects = InProcessEventBus::new();
+/// side_effects.subscribe(Box::new(WelcomeEmailHandler)).await?;
+///
+/// let bus = CommandBus::<UserAggregate>::new(store, Box::new(side_effects))
+///     .with_before_response(Box::new(projections))
+///     .with_delivery(Delivery::AfterResponse);
+/// bus.dispatch(command, context).await?; // users_view is current, the email is queued
+/// bus.wait_for_deliveries().await;        // tests / shutdown: the email handler ran
+/// ```
 pub struct CommandBus<A: Aggregate> {
-    event_store: Box<dyn EventStore>,
-    event_bus: Box<dyn EventBus>,
+    event_store: Arc<dyn EventStore>,
+    event_bus: Arc<dyn EventBus>,
+    before_response: Option<Arc<dyn EventBus>>,
+    delivery: Delivery,
+    delivery_runtime: Option<tokio::runtime::Handle>,
+    lane: Arc<Lane>,
     snapshot_policy: SnapshotPolicy,
     durable_publication: bool,
+    retry_policy: RetryPolicy,
+    /// Asked before each retry; `false` skips it (see [`Self::with_retry_guard`]).
+    retry_guard: Option<fn() -> bool>,
     _phantom: PhantomData<A>,
 }
 
 impl<A: Aggregate> CommandBus<A> {
     pub fn new(event_store: Box<dyn EventStore>, event_bus: Box<dyn EventBus>) -> Self {
         Self {
-            event_store,
-            event_bus,
-            // Off by default: a freshly constructed bus behaves exactly as it did
-            // before snapshots existed.
-            snapshot_policy: SnapshotPolicy::Disabled,
+            event_store: Arc::from(event_store),
+            event_bus: Arc::from(event_bus),
+            before_response: None,
+            delivery: Delivery::default(),
+            delivery_runtime: None,
+            lane: Arc::default(),
+            snapshot_policy: SnapshotPolicy::default(),
             durable_publication: false,
+            retry_policy: RetryPolicy::default(),
+            retry_guard: None,
             _phantom: PhantomData,
         }
     }
 
-    /// Enable (or change) the snapshot policy for this bus. Snapshots are a
-    /// rehydrate-path cache only; toggling this never alters command results.
+    /// Change how a command that failed with a transient database error (SQLite busy,
+    /// PostgreSQL serialization failure, deadlock or lock timeout) is dispatched again. The
+    /// default, [`RetryPolicy::default`], retries up to 5 times with jittered exponential
+    /// backoff within 15 seconds; [`RetryPolicy::disabled`] runs every command once.
+    /// `CommandBus::new` never reads the environment: wiring calls [`RetryPolicy::from_env`].
+    /// Pausing between attempts needs a Tokio runtime with the time driver enabled (for example
+    /// `enable_all()`); otherwise the first pause panics. Use [`RetryPolicy::disabled`] on a
+    /// runtime without timers.
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Ask `guard` before each retry; when it returns `false` the transient error is returned
+    /// without retrying. The event store is asked too ([`EventStore::retry_allowed`]); a
+    /// wrapper can use the guard to keep retries out of a transaction it owns, where running
+    /// the command again alone would be wrong.
+    pub fn with_retry_guard(mut self, guard: fn() -> bool) -> Self {
+        self.retry_guard = Some(guard);
+        self
+    }
+
+    /// The retry policy for transient database errors.
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.retry_policy
+    }
+
+    /// Change the snapshot policy (default: a snapshot every 5 events).
+    /// Snapshots are a rehydrate-path cache only; this never alters results.
     pub fn with_snapshot_policy(mut self, policy: SnapshotPolicy) -> Self {
         self.snapshot_policy = policy;
         self
     }
 
+    /// Choose when the main event bus runs ([`Delivery::BeforeResponse`] by default).
+    ///
+    /// With [`Delivery::AfterResponse`], `dispatch` returns once the append commits and the
+    /// before-response bus (if any) ran; a background tokio task then publishes to the main
+    /// bus and acknowledges, batches of this bus one at a time (one aggregate's events in commit
+    /// order; different aggregates' batches can run in another order). Read models fed
+    /// by the main bus are not current on return, and a failure there is only logged: with
+    /// durable publication the event stays pending for the relay (delivered again, at least
+    /// once); without it, the delivery is lost. Outside a tokio runtime it runs inline.
+    pub fn with_delivery(mut self, delivery: Delivery) -> Self {
+        self.delivery = delivery;
+        self
+    }
+
+    /// Run after-response deliveries on `runtime` instead of the runtime that calls
+    /// `dispatch`. Use the application's main runtime when requests run on worker runtimes
+    /// that stop before graceful shutdown waits for deliveries (Actix workers do).
+    pub fn with_delivery_runtime(mut self, runtime: tokio::runtime::Handle) -> Self {
+        self.delivery_runtime = Some(runtime);
+        self
+    }
+
+    /// Add an event bus whose handlers always run inline after the commit and before
+    /// `dispatch` returns, ahead of the main bus, whatever [`Delivery`] is chosen. Register
+    /// the projectors whose read models the response depends on here. Subscribe its handlers
+    /// first.
+    ///
+    /// A failure skips the main bus: without durable publication `dispatch` returns
+    /// [`CommandBusError::PublishFailed`] (the events stay committed); with it, the events
+    /// stay pending and the relay delivers both buses again.
+    pub fn with_before_response(mut self, bus: Box<dyn EventBus>) -> Self {
+        self.before_response = Some(Arc::from(bus));
+        self
+    }
+
+    /// When the main bus runs.
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
+    }
+
     /// Queue publication atomically with append. Once committed, a carrier
     /// failure leaves recoverable work and does not report the command as failed.
-    /// The runtime must schedule `publication::relay_pending_publications`.
+    /// The runtime must schedule [`Self::relay_pending_publications`] (or
+    /// `publication::relay_pending_publications`).
     pub fn with_durable_publication(mut self) -> Result<Self, EventStoreError> {
         if !self.event_store.supports_durable_publication() {
             return Err(EventStoreError::Unsupported);
@@ -232,7 +359,44 @@ impl<A: Aggregate> CommandBus<A> {
         Ok(self)
     }
 
-    /// Reconstruct an aggregate by replaying its entire stream from sequence 0.
+    /// Wait until every delivery this bus started so far has finished, acknowledgements
+    /// included. Returns at once with [`Delivery::BeforeResponse`]. See also
+    /// [`crate::delivery::wait_for_deliveries`] for every bus of the process.
+    ///
+    /// Acknowledgements may still be buffered by the store; [`Self::flush_publications`]
+    /// persists them. Don't call it from one of this bus's handlers.
+    pub async fn wait_for_deliveries(&self) {
+        self.lane.wait_idle().await;
+    }
+
+    /// Persist the store's buffered publication acknowledgements now (see
+    /// [`EventStore::flush_publications`]). Call it on graceful shutdown after
+    /// [`Self::wait_for_deliveries`].
+    pub async fn flush_publications(&self) -> Result<(), EventStoreError> {
+        self.event_store.flush_publications().await
+    }
+
+    /// Relay one bounded batch of this aggregate type's pending publications through the
+    /// before-response bus and then the main bus, acknowledging the delivered ones. Events
+    /// whose delivery is still running in this process are left for a later pass.
+    pub async fn relay_pending_publications(
+        &self,
+        limit: usize,
+    ) -> Result<usize, PublicationError> {
+        let chain = DeliveryChain {
+            before_response: self.before_response.clone(),
+            main: Arc::clone(&self.event_bus),
+        };
+        crate::publication::relay_pending_publications(
+            self.event_store.as_ref(),
+            &chain,
+            A::aggregate_type(),
+            limit,
+        )
+        .await
+    }
+
+    /// Reconstruct an aggregate by replaying its entire stream from sequence 1.
     /// Always correct; this is the only path when snapshots are disabled and the
     /// fallback whenever a snapshot is missing, undecodable, or unreadable.
     async fn full_replay(&self, aggregate_id: &str) -> CommandBusResult<(A, i64)> {
@@ -254,61 +418,61 @@ impl<A: Aggregate> CommandBus<A> {
     /// The aggregate's `handle()` returns events with placeholder audit; this
     /// method overwrites it with a single validated [`AuditMetadata`] per
     /// dispatch (all events from one command share the same audit stamp).
+    ///
+    /// When loading or appending fails with a transient database error
+    /// ([`CommandBusError::is_transient`]), the whole command runs again (reload, `handle`,
+    /// append) under the bus's [`RetryPolicy`], so `handle` may run more than once and should
+    /// be free of side effects; put side effects in event handlers. Events are delivered once:
+    /// a transient error only comes before the append commits. Concurrency conflicts and
+    /// delivery failures are never retried. Retrying needs a Tokio runtime with the time driver
+    /// enabled (for example `enable_all()`), or [`RetryPolicy::disabled`].
     pub async fn dispatch(
+        &self,
+        command: A::Command,
+        context: CommandContext,
+    ) -> CommandBusResult<Vec<Event>>
+    where
+        A::Command: Clone,
+    {
+        if !self.retry_policy.is_enabled() {
+            return self.dispatch_once(command, context).await;
+        }
+        let aggregate_id = command.aggregate_id().to_string();
+        let guard = self.retry_guard;
+        let store = &self.event_store;
+        self.retry_policy
+            .run(
+                A::aggregate_type(),
+                &aggregate_id,
+                || store.retry_allowed() && guard.is_none_or(|allowed| allowed()),
+                || self.dispatch_once(command.clone(), context.clone()),
+            )
+            .await
+    }
+
+    /// One attempt of [`Self::dispatch`], without retrying.
+    pub async fn dispatch_once(
         &self,
         command: A::Command,
         context: CommandContext,
     ) -> CommandBusResult<Vec<Event>> {
         let aggregate_id = command.aggregate_id().to_string();
 
-        // Steps 1-2: Load existing events and reconstruct aggregate state.
-        //
-        // With snapshots disabled this is a full from-zero replay — byte-for-byte
-        // the original behavior. When a policy is enabled we resume from the
-        // latest snapshot plus the event tail, but the event log is the source of
-        // truth: any missing, undecodable, or unreadable snapshot falls back to a
-        // full replay. Both paths yield identical final state and version.
-        //
-        // `loaded_snapshot_version` is the version of the snapshot we rehydrated
-        // from (0 when none was used); the create path measures growth against it.
-        let mut loaded_snapshot_version = 0i64;
-        let (aggregate, current_version) = match self.snapshot_policy {
-            SnapshotPolicy::Disabled => self.full_replay(&aggregate_id).await?,
+        // Steps 1-2: Load and reconstruct. `loaded_snapshot_version` is the
+        // snapshot version we resumed from (0 after a full replay); the
+        // snapshot threshold measures growth against it.
+        let (aggregate, current_version, loaded_snapshot_version) = match self.snapshot_policy {
+            SnapshotPolicy::Disabled => {
+                let (aggregate, version) = self.full_replay(&aggregate_id).await?;
+                (aggregate, version, 0)
+            }
             SnapshotPolicy::EveryNEvents(_) => {
-                match self
-                    .event_store
-                    .load_snapshot_for(A::aggregate_type(), &aggregate_id)
-                    .await
-                {
-                    Ok(Some(snap)) => match A::from_snapshot(snap.state.clone()) {
-                        Some(mut agg) => {
-                            let tail = self
-                                .event_store
-                                .load_stream_from(
-                                    A::aggregate_type(),
-                                    &aggregate_id,
-                                    snap.version + 1,
-                                )
-                                .await
-                                .map_err(|source| CommandBusError::LoadFailed {
-                                    aggregate_id: aggregate_id.clone(),
-                                    source,
-                                })?;
-                            let current_version =
-                                tail.last().map(|e| e.sequence).unwrap_or(snap.version);
-                            for event in &tail {
-                                agg.apply(event);
-                            }
-                            loaded_snapshot_version = snap.version;
-                            (agg, current_version)
-                        }
-                        // Snapshot present but its state no longer decodes (e.g. the
-                        // aggregate's shape drifted): replay the immutable log.
-                        None => self.full_replay(&aggregate_id).await?,
-                    },
-                    // No snapshot yet, or the store failed to read one — the log
-                    // replay is always a correct (if slower) substitute.
-                    Ok(None) | Err(_) => self.full_replay(&aggregate_id).await?,
+                match self.resume_from_snapshot(&aggregate_id).await? {
+                    Some(loaded) => loaded,
+                    None => {
+                        let (aggregate, version) = self.full_replay(&aggregate_id).await?;
+                        (aggregate, version, 0)
+                    }
                 }
             }
         };
@@ -341,101 +505,257 @@ impl<A: Aggregate> CommandBus<A> {
             })
             .collect();
 
-        // Step 5: Append (store re-validates audit defense-in-depth)
         let version_check = if current_version == 0 {
             VersionCheck::New
         } else {
             VersionCheck::Expected(current_version)
         };
+        let new_version = new_events
+            .last()
+            .map(|e| e.sequence)
+            .unwrap_or(current_version);
 
-        let append = if self.durable_publication {
-            self.event_store
-                .append_to_with_publication(
-                    A::aggregate_type(),
-                    &aggregate_id,
-                    version_check,
-                    new_events.clone(),
-                )
-                .await
-        } else {
-            self.event_store
-                .append_to(
-                    A::aggregate_type(),
-                    &aggregate_id,
-                    version_check,
-                    new_events.clone(),
-                )
-                .await
-        };
-        append.map_err(|source| CommandBusError::AppendFailed {
-            aggregate_id: aggregate_id.clone(),
-            source,
-        })?;
-
-        // Step 6: Publish
-        let publication = self.event_bus.publish(new_events.clone()).await;
-        if self.durable_publication {
-            match publication {
-                Ok(()) => {
-                    for event in &new_events {
-                        if let Err(error) = self
-                            .event_store
-                            .acknowledge_publication(event.event_id)
-                            .await
-                        {
-                            tracing::warn!(%error, event_id = %event.event_id, "publication ack marker retained for retry");
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, %aggregate_id, "committed events queued for publication retry")
-                }
-            }
-        } else {
-            publication.map_err(|source| CommandBusError::PublishFailed {
-                aggregate_id: aggregate_id.clone(),
-                source,
-            })?;
-        }
-
-        // Step 7: Snapshot (best-effort cache write). The command's events are
-        // already durably appended and published; the snapshot is a rebuildable
-        // read cache, so a failure here must never fail the dispatch.
-        if let SnapshotPolicy::EveryNEvents(n) = self.snapshot_policy {
-            let new_version = new_events
-                .last()
-                .map(|e| e.sequence)
-                .unwrap_or(current_version);
-            if new_version - loaded_snapshot_version >= n {
-                // Fold the just-appended events onto the rehydrated state to get
-                // the post-append aggregate, then let it serialize itself. An
-                // aggregate that opts out (`to_snapshot` -> None) simply gets no
-                // snapshot, and we skip silently.
+        // Step 5: Fold the new events onto the loaded state and snapshot it.
+        let snapshot = match self.snapshot_policy {
+            SnapshotPolicy::EveryNEvents(n)
+                if new_version - loaded_snapshot_version >= n.max(1) =>
+            {
                 let mut post = aggregate;
                 for event in &new_events {
                     post.apply(event);
                 }
-                if let Some(state) = post.to_snapshot() {
-                    let snapshot = Snapshot::new(
+                post.to_snapshot().map(|state| {
+                    Snapshot::new(
                         aggregate_id.clone(),
                         A::aggregate_type(),
                         new_version,
-                        state,
-                    );
-                    let _ = self.event_store.save_snapshot(&snapshot).await;
-                }
+                        SnapshotEnvelope::new(A::SNAPSHOT_REVISION, state).into_value(),
+                    )
+                })
             }
-        }
+            _ => None,
+        };
+
+        // Registered before the append, so a relay never takes these events for abandoned
+        // while this process delivers them; the ticket fixes their place in the lane before
+        // a later command of the same aggregate can commit.
+        // Only tracked when something can observe it: a relay (durable publication) or a
+        // background delivery. The default path takes no lock.
+        let job = (self.durable_publication || self.delivery == Delivery::AfterResponse)
+            .then(|| Job::begin(new_events.iter().map(|e| e.event_id).collect(), &self.lane));
+        let ticket = match self.delivery {
+            Delivery::AfterResponse => Some(self.lane.reserve()),
+            Delivery::BeforeResponse => None,
+        };
+
+        // Step 6: Append events (+ snapshot) once; the store re-validates audit.
+        self.event_store
+            .append_request(AppendRequest {
+                aggregate_type: A::aggregate_type(),
+                aggregate_id: &aggregate_id,
+                version_check,
+                events: new_events.clone(),
+                snapshot,
+                queue_publication: self.durable_publication,
+            })
+            .await
+            .map_err(|source| CommandBusError::AppendFailed {
+                aggregate_id: aggregate_id.clone(),
+                source,
+            })?;
+
+        // Step 7: Deliver.
+        self.deliver(&aggregate_id, new_events.clone(), job, ticket)
+            .await?;
 
         Ok(new_events)
+    }
+
+    /// Run the before-response bus, then the main bus inline (no ticket) or in the
+    /// background (with the batch's ticket).
+    async fn deliver(
+        &self,
+        aggregate_id: &str,
+        events: Vec<Event>,
+        job: Option<Job>,
+        ticket: Option<Ticket>,
+    ) -> CommandBusResult<()> {
+        if let Some(bus) = &self.before_response {
+            if let Err(source) = bus.publish(events.clone()).await {
+                return self.delivery_failed(aggregate_id, source);
+            }
+        }
+        let background = Background {
+            aggregate_id: aggregate_id.to_string(),
+            bus: Arc::clone(&self.event_bus),
+            store: Arc::clone(&self.event_store),
+            durable: self.durable_publication,
+            events,
+            _job: job,
+        };
+        let Some(ticket) = ticket else {
+            return match background.bus.publish(background.events.clone()).await {
+                Ok(()) => {
+                    background.acknowledge().await;
+                    Ok(())
+                }
+                Err(source) => self.delivery_failed(aggregate_id, source),
+            };
+        };
+        match self
+            .delivery_runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
+            Some(runtime) => {
+                runtime.spawn(background.run(ticket));
+            }
+            None => background.run(ticket).await,
+        }
+        Ok(())
+    }
+
+    /// A delivery failed after the commit: durable events stay pending for the relay;
+    /// otherwise the caller learns of it (the events stay committed).
+    fn delivery_failed(&self, aggregate_id: &str, source: EventBusError) -> CommandBusResult<()> {
+        if self.durable_publication {
+            tracing::warn!(error = %source, %aggregate_id, "committed events queued for publication retry");
+            Ok(())
+        } else {
+            Err(CommandBusError::PublishFailed {
+                aggregate_id: aggregate_id.to_string(),
+                source,
+            })
+        }
+    }
+
+    /// Resume from the latest snapshot plus the event tail after it. Returns
+    /// `None` (→ full replay) when no snapshot is usable: none stored, a store
+    /// read error, a revision other than `A::SNAPSHOT_REVISION`, or state that
+    /// no longer decodes.
+    async fn resume_from_snapshot(
+        &self,
+        aggregate_id: &str,
+    ) -> CommandBusResult<Option<(A, i64, i64)>> {
+        let snapshot = match self
+            .event_store
+            .load_snapshot_for(A::aggregate_type(), aggregate_id)
+            .await
+        {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::debug!(%error, %aggregate_id, "snapshot read failed; replaying");
+                return Ok(None);
+            }
+        };
+        let Some(mut aggregate) =
+            SnapshotEnvelope::state_for_revision(snapshot.state, A::SNAPSHOT_REVISION)
+                .and_then(A::from_snapshot)
+        else {
+            return Ok(None);
+        };
+        // Read from the snapshot's own version: that event must exist, so a
+        // snapshot ahead of the stream (events-only restore, truncation, a
+        // non-atomic store) is detected without an extra query and replayed
+        // instead of producing a permanent version conflict.
+        let mut tail = self
+            .event_store
+            .load_stream_from(A::aggregate_type(), aggregate_id, snapshot.version)
+            .await
+            .map_err(|source| CommandBusError::LoadFailed {
+                aggregate_id: aggregate_id.to_string(),
+                source,
+            })?;
+        if tail.first().map(|event| event.sequence) != Some(snapshot.version) {
+            tracing::debug!(%aggregate_id, snapshot_version = snapshot.version, "snapshot is ahead of the event stream; replaying");
+            return Ok(None);
+        }
+        tail.remove(0);
+        let current_version = tail.last().map(|e| e.sequence).unwrap_or(snapshot.version);
+        for event in &tail {
+            aggregate.apply(event);
+        }
+        Ok(Some((aggregate, current_version, snapshot.version)))
     }
 
     pub fn event_store(&self) -> &dyn EventStore {
         self.event_store.as_ref()
     }
 
+    /// The main event bus.
     pub fn event_bus(&self) -> &dyn EventBus {
         self.event_bus.as_ref()
+    }
+
+    /// The before-response bus, if one was added.
+    pub fn before_response_bus(&self) -> Option<&dyn EventBus> {
+        self.before_response.as_deref()
+    }
+}
+
+/// A batch's main-bus delivery and acknowledgement.
+struct Background {
+    aggregate_id: String,
+    bus: Arc<dyn EventBus>,
+    store: Arc<dyn EventStore>,
+    durable: bool,
+    events: Vec<Event>,
+    /// Held until the delivery and its acknowledgement end.
+    _job: Option<Job>,
+}
+
+impl Background {
+    /// Acknowledge only after a successful delivery; the job ends when this drops.
+    async fn acknowledge(self) {
+        if !self.durable {
+            return;
+        }
+        let event_ids: Vec<Uuid> = self.events.iter().map(|e| e.event_id).collect();
+        if let Err(error) = self.store.acknowledge_publications(&event_ids).await {
+            tracing::warn!(%error, aggregate_id = %self.aggregate_id, "publication ack retained for retry");
+        }
+    }
+
+    /// After-response: wait for the batch's turn, publish, release the turn, acknowledge.
+    async fn run(self, ticket: Ticket) {
+        ticket.wait().await;
+        let result = self.bus.publish(self.events.clone()).await;
+        drop(ticket);
+        match result {
+            Ok(()) => self.acknowledge().await,
+            Err(error) if self.durable => {
+                tracing::warn!(%error, aggregate_id = %self.aggregate_id, "after-response delivery failed; events stay pending for the relay");
+            }
+            Err(error) => {
+                tracing::error!(%error, aggregate_id = %self.aggregate_id, "after-response delivery failed; without durable publication it is not retried");
+            }
+        }
+    }
+}
+
+/// The relay's target: the before-response bus, then the main bus.
+struct DeliveryChain {
+    before_response: Option<Arc<dyn EventBus>>,
+    main: Arc<dyn EventBus>,
+}
+
+#[async_trait]
+impl EventBus for DeliveryChain {
+    async fn publish(&self, events: Vec<Event>) -> crate::event_bus::EventBusResult<()> {
+        if let Some(bus) = &self.before_response {
+            bus.publish(events.clone()).await?;
+        }
+        self.main.publish(events).await
+    }
+
+    async fn subscribe(
+        &mut self,
+        _handler: Box<dyn crate::event_bus::EventHandler>,
+    ) -> crate::event_bus::EventBusResult<()> {
+        Err(EventBusError::subscription_failed(
+            "subscribe handlers on the command bus's event buses",
+        ))
     }
 }
 
@@ -466,8 +786,6 @@ mod tests {
         }
     }
 
-    // Serialize/Deserialize so this aggregate opts into snapshotting, exercising
-    // the snapshot create + load paths through the bus.
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     struct CounterAggregate {
         id: Option<String>,
@@ -516,14 +834,6 @@ mod tests {
                 self.value += event.payload["increment"].as_i64().unwrap_or(0);
                 self.version = event.sequence;
             }
-        }
-
-        fn to_snapshot(&self) -> Option<serde_json::Value> {
-            serde_json::to_value(self).ok()
-        }
-
-        fn from_snapshot(state: serde_json::Value) -> Option<Self> {
-            serde_json::from_value(state).ok()
         }
     }
 
@@ -723,10 +1033,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_empty_events() {
-        #[derive(Default)]
+        #[derive(Default, Serialize, Deserialize)]
         struct NoOpAggregate {
             version: i64,
         }
+        #[derive(Clone)]
         struct NoOpCommand {
             id: String,
         }
@@ -1001,31 +1312,240 @@ mod tests {
         assert!(CommandBusError::other("X").to_string().contains("X"));
     }
 
-    // A default-constructed bus (Disabled) must never read or write snapshots, so
-    // existing behavior is preserved byte-for-byte.
+    fn counter(id: &str, increment: i64) -> CounterCommand {
+        CounterCommand {
+            id: id.into(),
+            increment,
+        }
+    }
+
+    // Snapshots on every command, so the snapshot-mechanics tests below see a
+    // fresh snapshot after each dispatch.
+    fn every_command_bus(store: &InMemoryEventStore) -> CommandBus<CounterAggregate> {
+        CommandBus::<CounterAggregate>::new(
+            Box::new(store.clone()),
+            Box::new(InProcessEventBus::new()),
+        )
+        .with_snapshot_policy(SnapshotPolicy::EveryNEvents(1))
+    }
+
+    // The default policy writes a snapshot once five events have accumulated,
+    // and not before.
     #[tokio::test]
-    async fn test_snapshot_disabled_by_default_writes_nothing() {
+    async fn test_default_policy_snapshots_every_five_events() {
+        assert_eq!(SnapshotPolicy::default(), SnapshotPolicy::EveryNEvents(5));
+        let store = InMemoryEventStore::new();
         let bus = CommandBus::<CounterAggregate>::new(
-            Box::new(InMemoryEventStore::new()),
+            Box::new(store.clone()),
             Box::new(InProcessEventBus::new()),
         );
-        for _ in 0..5 {
-            bus.dispatch(
-                CounterCommand {
-                    id: "c1".into(),
-                    increment: 1,
-                },
-                ctx(),
-            )
-            .await
-            .unwrap();
+        for inc in 1..=4 {
+            bus.dispatch(counter("c1", inc), ctx()).await.unwrap();
+            assert!(
+                store
+                    .load_snapshot_for("Counter", "c1")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no snapshot before five events"
+            );
         }
-        assert!(bus
-            .event_store()
-            .load_snapshot("c1")
+        bus.dispatch(counter("c1", 5), ctx()).await.unwrap();
+        let snap = store
+            .load_snapshot_for("Counter", "c1")
             .await
             .unwrap()
-            .is_none());
+            .expect("snapshot after five events");
+        assert_eq!(snap.version, 5);
+        assert_eq!(snap.state["revision"], json!(1));
+        assert_eq!(snap.state["state"]["version"], json!(5));
+        assert_eq!(snap.state["state"]["value"], json!(15));
+    }
+
+    async fn plant(store: &InMemoryEventStore, version: i64, state: serde_json::Value) {
+        store
+            .save_snapshot(&Snapshot::new("c1", "Counter", version, state))
+            .await
+            .unwrap();
+    }
+
+    // A snapshot from another revision is ignored; the full replay result is
+    // used and the command's append rewrites the snapshot at the new revision.
+    #[tokio::test]
+    async fn test_revision_mismatch_replays_and_rewrites() {
+        let store = InMemoryEventStore::new();
+        let bus = every_command_bus(&store);
+        bus.dispatch(counter("c1", 5), ctx()).await.unwrap();
+        plant(
+            &store,
+            1,
+            json!({"revision": 99, "state": {"id": "c1", "value": 1000, "version": 1}}),
+        )
+        .await;
+        let events = bus.dispatch(counter("c1", 1), ctx()).await.unwrap();
+        assert_eq!(events[0].sequence, 2);
+        let snap = store
+            .load_snapshot_for("Counter", "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.version, 2);
+        assert_eq!(snap.state["revision"], json!(1));
+        assert_eq!(snap.state["state"]["value"], json!(6));
+    }
+
+    // Undecodable state (or a pre-envelope raw state) also replays and rewrites.
+    #[tokio::test]
+    async fn test_undecodable_snapshot_replays_and_rewrites() {
+        for bad in [
+            json!({"revision": 1, "state": {"value": "not a number"}}),
+            json!({"id": "c1", "value": 1000, "version": 1}),
+            json!("garbage"),
+        ] {
+            let store = InMemoryEventStore::new();
+            let bus = every_command_bus(&store);
+            bus.dispatch(counter("c1", 5), ctx()).await.unwrap();
+            plant(&store, 1, bad).await;
+            bus.dispatch(counter("c1", 2), ctx()).await.unwrap();
+            let snap = store
+                .load_snapshot_for("Counter", "c1")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(snap.version, 2);
+            assert_eq!(snap.state["state"]["value"], json!(7));
+        }
+    }
+
+    // A stale snapshot is resumed and the event tail after it is applied, so the
+    // next command sees the correct state and version.
+    #[tokio::test]
+    async fn test_stale_snapshot_plus_tail_yields_current_state() {
+        let store = InMemoryEventStore::new();
+        let bus = every_command_bus(&store);
+        for inc in [1, 2] {
+            bus.dispatch(counter("c1", inc), ctx()).await.unwrap();
+        }
+        let stale = store
+            .load_snapshot_for("Counter", "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        // Events 3 and 4 are appended by a bus that does not snapshot.
+        let plain = every_command_bus(&store).with_snapshot_policy(SnapshotPolicy::Disabled);
+        for inc in [10, 20] {
+            plain.dispatch(counter("c1", inc), ctx()).await.unwrap();
+        }
+        assert_eq!(
+            store.load_snapshot_for("Counter", "c1").await.unwrap(),
+            Some(stale.clone())
+        );
+        assert_eq!(stale.version, 2);
+        let events = bus.dispatch(counter("c1", 100), ctx()).await.unwrap();
+        assert_eq!(events[0].sequence, 5);
+        let snap = store
+            .load_snapshot_for("Counter", "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.version, 5);
+        assert_eq!(snap.state["state"]["value"], json!(133));
+    }
+
+    // A snapshot ahead of the stream (e.g. events-only restore) must not wedge
+    // the aggregate in a version conflict: it is discarded and replayed.
+    #[tokio::test]
+    async fn test_snapshot_ahead_of_stream_replays() {
+        let store = InMemoryEventStore::new();
+        let bus = every_command_bus(&store);
+        bus.dispatch(counter("c1", 1), ctx()).await.unwrap();
+        bus.dispatch(counter("c1", 2), ctx()).await.unwrap();
+        plant(
+            &store,
+            5,
+            json!({"revision": 1, "state": {"id": "c1", "value": 1000, "version": 5}}),
+        )
+        .await;
+        for expected in [3, 4, 5, 6] {
+            let events = bus.dispatch(counter("c1", 10), ctx()).await.unwrap();
+            assert_eq!(events[0].sequence, expected);
+        }
+        let state = CounterAggregate::from_events(store.load("c1").await.unwrap());
+        assert_eq!(state.value, 43);
+        let snap = store
+            .load_snapshot_for("Counter", "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.version, 6);
+        assert_eq!(snap.state["state"]["value"], json!(43));
+    }
+
+    // `Disabled` never reads or writes snapshots.
+    #[tokio::test]
+    async fn test_snapshot_disabled_writes_and_reads_nothing() {
+        let store = InMemoryEventStore::new();
+        let bus = every_command_bus(&store).with_snapshot_policy(SnapshotPolicy::Disabled);
+        for _ in 0..3 {
+            bus.dispatch(counter("c1", 1), ctx()).await.unwrap();
+        }
+        assert!(store.load_snapshot("c1").await.unwrap().is_none());
+        // A planted (wrong) snapshot is ignored by a disabled bus.
+        plant(
+            &store,
+            3,
+            json!({"revision": 1, "state": {"id": "c1", "value": 1000, "version": 3}}),
+        )
+        .await;
+        bus.dispatch(counter("c1", 1), ctx()).await.unwrap();
+        let state = CounterAggregate::from_events(store.load("c1").await.unwrap());
+        assert_eq!(state.value, 4);
+        assert_eq!(
+            store.load_snapshot("c1").await.unwrap().unwrap().version,
+            3,
+            "disabled bus leaves the snapshot untouched"
+        );
+    }
+
+    // The default `append_request` keeps the append when the snapshot write fails.
+    #[tokio::test]
+    async fn test_default_append_request_ignores_snapshot_failure() {
+        struct NoSnapshots(InMemoryEventStore);
+        #[async_trait]
+        impl EventStore for NoSnapshots {
+            async fn append(
+                &self,
+                id: &str,
+                check: VersionCheck,
+                events: Vec<Event>,
+            ) -> EventStoreResult<()> {
+                self.0.append(id, check, events).await
+            }
+            async fn load(&self, id: &str) -> EventStoreResult<Vec<Event>> {
+                self.0.load(id).await
+            }
+            async fn load_from(&self, id: &str, from: i64) -> EventStoreResult<Vec<Event>> {
+                self.0.load_from(id, from).await
+            }
+            async fn stream_all(&self, from: i64) -> EventStoreResult<Vec<Event>> {
+                self.0.stream_all(from).await
+            }
+            async fn get_version(&self, id: &str) -> EventStoreResult<i64> {
+                self.0.get_version(id).await
+            }
+            async fn save_snapshot(&self, _: &Snapshot) -> EventStoreResult<()> {
+                Err(EventStoreError::database("injected snapshot failure"))
+            }
+        }
+        let inner = InMemoryEventStore::new();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(NoSnapshots(inner.clone())),
+            Box::new(InProcessEventBus::new()),
+        )
+        .with_snapshot_policy(SnapshotPolicy::EveryNEvents(1));
+        bus.dispatch(counter("c1", 1), ctx()).await.unwrap();
+        bus.dispatch(counter("c1", 1), ctx()).await.unwrap();
+        assert_eq!(inner.load("c1").await.unwrap().len(), 2);
     }
 
     // Crossing the per-aggregate event threshold creates a snapshot stamped at the
@@ -1177,5 +1697,746 @@ mod tests {
         let state = CounterAggregate::from_events(bus.event_store().load("c1").await.unwrap());
         assert_eq!(state.value, 8);
         assert_eq!(state.version, 2);
+    }
+
+    // ---- Delivery timing -------------------------------------------------------------
+
+    use crate::event_bus::{EventBus, EventBusError, EventBusResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    /// Records every event; optionally blocks on a gate first, or fails its first calls.
+    #[derive(Clone, Default)]
+    struct Probe {
+        seen: Arc<std::sync::Mutex<Vec<Event>>>,
+        gate: Option<Arc<Semaphore>>,
+        failures_left: Arc<AtomicUsize>,
+        slow_first: bool,
+    }
+
+    impl Probe {
+        fn gated() -> (Self, Arc<Semaphore>) {
+            let gate = Arc::new(Semaphore::new(0));
+            (
+                Self {
+                    gate: Some(gate.clone()),
+                    ..Self::default()
+                },
+                gate,
+            )
+        }
+
+        fn failing(times: usize) -> Self {
+            Self {
+                failures_left: Arc::new(AtomicUsize::new(times)),
+                ..Self::default()
+            }
+        }
+
+        fn ids(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.aggregate_id.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl EventBus for Probe {
+        async fn publish(&self, events: Vec<Event>) -> EventBusResult<()> {
+            if let Some(gate) = &self.gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            let mut left = self.failures_left.load(Ordering::SeqCst);
+            let fail = loop {
+                if left == 0 {
+                    break false;
+                }
+                match self.failures_left.compare_exchange(
+                    left,
+                    left - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => left = actual,
+                }
+            };
+            if fail {
+                return Err(EventBusError::other("injected delivery failure"));
+            }
+            if self.slow_first && self.seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.seen.lock().unwrap().extend(events);
+            Ok(())
+        }
+        async fn subscribe(&mut self, _: Box<dyn EventHandler>) -> EventBusResult<()> {
+            Ok(())
+        }
+    }
+
+    /// An in-memory store with durable publication: pending until acknowledged.
+    #[derive(Clone, Default)]
+    struct DurableStore {
+        inner: InMemoryEventStore,
+        pending: Arc<std::sync::Mutex<Vec<Event>>>,
+        ack_calls: Arc<std::sync::Mutex<Vec<Vec<Uuid>>>>,
+    }
+
+    #[async_trait]
+    impl EventStore for DurableStore {
+        fn supports_durable_publication(&self) -> bool {
+            true
+        }
+        async fn append_to_with_publication(
+            &self,
+            aggregate_type: &str,
+            aggregate_id: &str,
+            version_check: VersionCheck,
+            events: Vec<Event>,
+        ) -> EventStoreResult<()> {
+            self.inner
+                .append_to(aggregate_type, aggregate_id, version_check, events.clone())
+                .await?;
+            self.pending.lock().unwrap().extend(events);
+            Ok(())
+        }
+        async fn pending_publications(
+            &self,
+            _: &str,
+            limit: usize,
+        ) -> EventStoreResult<Vec<Event>> {
+            Ok(self
+                .pending
+                .lock()
+                .unwrap()
+                .iter()
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+        async fn acknowledge_publications(&self, ids: &[Uuid]) -> EventStoreResult<()> {
+            self.ack_calls.lock().unwrap().push(ids.to_vec());
+            self.pending
+                .lock()
+                .unwrap()
+                .retain(|event| !ids.contains(&event.event_id));
+            Ok(())
+        }
+        async fn append(&self, id: &str, v: VersionCheck, e: Vec<Event>) -> EventStoreResult<()> {
+            self.inner.append(id, v, e).await
+        }
+        async fn load(&self, id: &str) -> EventStoreResult<Vec<Event>> {
+            self.inner.load(id).await
+        }
+        async fn load_from(&self, id: &str, from: i64) -> EventStoreResult<Vec<Event>> {
+            self.inner.load_from(id, from).await
+        }
+        async fn stream_all(&self, from: i64) -> EventStoreResult<Vec<Event>> {
+            self.inner.stream_all(from).await
+        }
+        async fn get_version(&self, id: &str) -> EventStoreResult<i64> {
+            self.inner.get_version(id).await
+        }
+    }
+
+    fn increment(id: &str) -> CounterCommand {
+        counter(id, 1)
+    }
+
+    #[tokio::test]
+    async fn default_delivery_runs_the_bus_before_dispatch_returns() {
+        let probe = Probe::default();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(InMemoryEventStore::new()),
+            Box::new(probe.clone()),
+        );
+        assert_eq!(bus.delivery(), Delivery::BeforeResponse);
+        bus.dispatch(increment("a"), ctx()).await.unwrap();
+        assert_eq!(probe.ids(), vec!["a"]);
+    }
+
+    #[tokio::test]
+    async fn after_response_handlers_run_after_dispatch_returns() {
+        let (probe, gate) = Probe::gated();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(InMemoryEventStore::new()),
+            Box::new(probe.clone()),
+        )
+        .with_delivery(Delivery::AfterResponse);
+
+        // Returns although the handler cannot run yet.
+        tokio::time::timeout(Duration::from_secs(1), bus.dispatch(increment("a"), ctx()))
+            .await
+            .expect("dispatch must not wait for after-response handlers")
+            .unwrap();
+        assert!(probe.ids().is_empty());
+
+        gate.add_permits(1);
+        bus.wait_for_deliveries().await;
+        assert_eq!(probe.ids(), vec!["a"]);
+    }
+
+    #[tokio::test]
+    async fn before_response_bus_has_run_when_dispatch_returns() {
+        let (after, gate) = Probe::gated();
+        let before = Probe::default();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(InMemoryEventStore::new()),
+            Box::new(after.clone()),
+        )
+        .with_before_response(Box::new(before.clone()))
+        .with_delivery(Delivery::AfterResponse);
+
+        bus.dispatch(increment("a"), ctx()).await.unwrap();
+        assert_eq!(
+            before.ids(),
+            vec!["a"],
+            "projections ran before the response"
+        );
+        assert!(after.ids().is_empty());
+        gate.add_permits(1);
+        crate::delivery::wait_for_deliveries().await;
+        assert_eq!(after.ids(), vec!["a"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_response_delivery_preserves_commit_order() {
+        let probe = Probe {
+            slow_first: true,
+            ..Probe::default()
+        };
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(InMemoryEventStore::new()),
+            Box::new(probe.clone()),
+        )
+        .with_delivery(Delivery::AfterResponse);
+        let ids: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();
+        for id in &ids {
+            bus.dispatch(increment(id), ctx()).await.unwrap();
+        }
+        bus.dispatch(increment("c0"), ctx()).await.unwrap();
+        bus.wait_for_deliveries().await;
+        let mut expected = ids.clone();
+        expected.push("c0".into());
+        assert_eq!(probe.ids(), expected);
+    }
+
+    #[tokio::test]
+    async fn after_response_acknowledges_only_after_successful_delivery() {
+        let store = DurableStore::default();
+        let (probe, gate) = Probe::gated();
+        let bus =
+            CommandBus::<CounterAggregate>::new(Box::new(store.clone()), Box::new(probe.clone()))
+                .with_delivery(Delivery::AfterResponse)
+                .with_durable_publication()
+                .unwrap();
+
+        bus.dispatch(increment("a"), ctx()).await.unwrap();
+        assert!(store.ack_calls.lock().unwrap().is_empty());
+        assert_eq!(store.pending.lock().unwrap().len(), 1);
+
+        // A relay leaves the in-flight event to its delivery.
+        let relay = Probe::default();
+        let relayed = crate::publication::relay_pending_publications(&store, &relay, "Counter", 10)
+            .await
+            .unwrap();
+        assert_eq!(relayed, 0);
+        assert!(relay.ids().is_empty());
+
+        gate.add_permits(1);
+        bus.wait_for_deliveries().await;
+        assert_eq!(store.ack_calls.lock().unwrap().len(), 1);
+        assert!(store.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_after_response_delivery_stays_pending_for_the_relay() {
+        let store = DurableStore::default();
+        let probe = Probe::failing(1);
+        let before = Probe::default();
+        let bus =
+            CommandBus::<CounterAggregate>::new(Box::new(store.clone()), Box::new(probe.clone()))
+                .with_before_response(Box::new(before.clone()))
+                .with_delivery(Delivery::AfterResponse)
+                .with_durable_publication()
+                .unwrap();
+
+        let events = bus.dispatch(increment("a"), ctx()).await.unwrap();
+        bus.wait_for_deliveries().await;
+        assert!(probe.ids().is_empty());
+        assert!(store.ack_calls.lock().unwrap().is_empty());
+        assert_eq!(store.pending.lock().unwrap()[0], events[0]);
+
+        // The relay delivers both buses again, then acknowledges.
+        assert_eq!(bus.relay_pending_publications(10).await.unwrap(), 1);
+        assert_eq!(probe.ids(), vec!["a"]);
+        assert_eq!(before.ids(), vec!["a", "a"]);
+        assert!(store.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn before_response_failure_skips_the_main_bus() {
+        let after = Probe::default();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(InMemoryEventStore::new()),
+            Box::new(after.clone()),
+        )
+        .with_before_response(Box::new(Probe::failing(1)))
+        .with_delivery(Delivery::AfterResponse);
+        let result = bus.dispatch(increment("a"), ctx()).await;
+        assert!(matches!(result, Err(CommandBusError::PublishFailed { .. })));
+        bus.wait_for_deliveries().await;
+        assert!(after.ids().is_empty());
+        assert_eq!(bus.event_store().load("a").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_before_response_acknowledges_inline() {
+        let store = DurableStore::default();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(store.clone()),
+            Box::new(Probe::default()),
+        )
+        .with_durable_publication()
+        .unwrap();
+        bus.dispatch(increment("a"), ctx()).await.unwrap();
+        assert_eq!(store.ack_calls.lock().unwrap().len(), 1);
+        assert!(store.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_delivery_registers_no_delivery_job() {
+        #[derive(Clone, Default)]
+        struct InFlightProbe(Arc<std::sync::Mutex<Vec<bool>>>);
+        #[async_trait]
+        impl EventBus for InFlightProbe {
+            async fn publish(&self, events: Vec<Event>) -> EventBusResult<()> {
+                let mut seen = self.0.lock().unwrap();
+                seen.extend(
+                    events
+                        .iter()
+                        .map(|e| crate::delivery::is_in_flight(e.event_id)),
+                );
+                Ok(())
+            }
+            async fn subscribe(&mut self, _: Box<dyn EventHandler>) -> EventBusResult<()> {
+                Ok(())
+            }
+        }
+        let probe = InFlightProbe::default();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(InMemoryEventStore::new()),
+            Box::new(probe.clone()),
+        );
+        bus.dispatch(increment("a"), ctx()).await.unwrap();
+        assert_eq!(*probe.0.lock().unwrap(), vec![false]);
+
+        let tracked = InFlightProbe::default();
+        let bus = CommandBus::<CounterAggregate>::new(
+            Box::new(InMemoryEventStore::new()),
+            Box::new(tracked.clone()),
+        )
+        .with_delivery(Delivery::AfterResponse);
+        bus.dispatch(increment("a"), ctx()).await.unwrap();
+        bus.wait_for_deliveries().await;
+        assert_eq!(*tracked.0.lock().unwrap(), vec![true]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_response_delivery_outlives_the_dispatching_runtime() {
+        let (probe, gate) = Probe::gated();
+        let bus = Arc::new(
+            CommandBus::<CounterAggregate>::new(
+                Box::new(InMemoryEventStore::new()),
+                Box::new(probe.clone()),
+            )
+            .with_delivery(Delivery::AfterResponse)
+            .with_delivery_runtime(tokio::runtime::Handle::current()),
+        );
+        // A worker runtime (like an Actix worker) dispatches, then stops.
+        let worker_bus = bus.clone();
+        std::thread::spawn(move || {
+            let worker = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            worker.block_on(async { worker_bus.dispatch(increment("a"), ctx()).await.unwrap() });
+            drop(worker);
+        })
+        .join()
+        .unwrap();
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), bus.wait_for_deliveries())
+            .await
+            .unwrap();
+        assert_eq!(probe.ids(), vec!["a"]);
+    }
+
+    mod retry {
+        use super::*;
+        use crate::event_bus::EventBusResult;
+        use crate::retry::RetryPolicy;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{LazyLock, Mutex};
+        use std::time::Duration;
+
+        /// How often `TallyAggregate::handle` ran, per aggregate id.
+        static HANDLED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+        fn handled(id: &str) -> usize {
+            HANDLED.lock().unwrap().get(id).copied().unwrap_or(0)
+        }
+
+        /// `CounterAggregate` that counts its `handle` runs.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        struct TallyAggregate(CounterAggregate);
+
+        #[async_trait]
+        impl Aggregate for TallyAggregate {
+            type Command = CounterCommand;
+            type Event = ();
+            type Error = CounterError;
+
+            fn aggregate_type() -> &'static str {
+                "Counter"
+            }
+
+            fn version(&self) -> i64 {
+                self.0.version
+            }
+
+            async fn handle(&self, command: CounterCommand) -> Result<Vec<Event>, CounterError> {
+                *HANDLED
+                    .lock()
+                    .unwrap()
+                    .entry(command.id.clone())
+                    .or_default() += 1;
+                self.0.handle(command).await
+            }
+
+            fn apply(&mut self, event: &Event) {
+                self.0.apply(event);
+            }
+        }
+
+        /// An in-memory store whose first loads or appends fail.
+        #[derive(Clone)]
+        struct FlakyStore {
+            inner: InMemoryEventStore,
+            failing_loads: Arc<AtomicUsize>,
+            failing_appends: Arc<AtomicUsize>,
+            loads: Arc<AtomicUsize>,
+            appends: Arc<AtomicUsize>,
+            error: fn(&str) -> EventStoreError,
+            retry_allowed: bool,
+        }
+
+        fn transient(_: &str) -> EventStoreError {
+            EventStoreError::transient("database is locked")
+        }
+
+        fn conflict(aggregate_id: &str) -> EventStoreError {
+            EventStoreError::ConcurrencyConflict {
+                aggregate_id: aggregate_id.to_owned(),
+                expected: 0,
+                actual: 1,
+            }
+        }
+
+        impl FlakyStore {
+            fn new(failing_loads: usize, failing_appends: usize) -> Self {
+                Self {
+                    inner: InMemoryEventStore::new(),
+                    failing_loads: Arc::new(AtomicUsize::new(failing_loads)),
+                    failing_appends: Arc::new(AtomicUsize::new(failing_appends)),
+                    loads: Arc::default(),
+                    appends: Arc::default(),
+                    error: transient,
+                    retry_allowed: true,
+                }
+            }
+
+            fn take(counter: &AtomicUsize) -> bool {
+                let mut left = counter.load(Ordering::SeqCst);
+                while left > 0 {
+                    match counter.compare_exchange(
+                        left,
+                        left - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => left = actual,
+                    }
+                }
+                false
+            }
+
+            fn appends(&self) -> usize {
+                self.appends.load(Ordering::SeqCst)
+            }
+
+            fn loads(&self) -> usize {
+                self.loads.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait]
+        impl EventStore for FlakyStore {
+            fn retry_allowed(&self) -> bool {
+                self.retry_allowed
+            }
+            async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
+                self.appends.fetch_add(1, Ordering::SeqCst);
+                if Self::take(&self.failing_appends) {
+                    return Err((self.error)(request.aggregate_id));
+                }
+                self.inner.append_request(request).await
+            }
+            async fn append(
+                &self,
+                aggregate_id: &str,
+                version_check: VersionCheck,
+                events: Vec<Event>,
+            ) -> EventStoreResult<()> {
+                self.inner.append(aggregate_id, version_check, events).await
+            }
+            async fn load_stream(
+                &self,
+                aggregate_type: &str,
+                aggregate_id: &str,
+            ) -> EventStoreResult<Vec<Event>> {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                if Self::take(&self.failing_loads) {
+                    return Err(transient(aggregate_id));
+                }
+                self.inner.load_stream(aggregate_type, aggregate_id).await
+            }
+            async fn load_stream_from(
+                &self,
+                aggregate_type: &str,
+                aggregate_id: &str,
+                from: i64,
+            ) -> EventStoreResult<Vec<Event>> {
+                self.inner
+                    .load_stream_from(aggregate_type, aggregate_id, from)
+                    .await
+            }
+            async fn load_snapshot_for(
+                &self,
+                aggregate_type: &str,
+                aggregate_id: &str,
+            ) -> EventStoreResult<Option<Snapshot>> {
+                self.inner
+                    .load_snapshot_for(aggregate_type, aggregate_id)
+                    .await
+            }
+            async fn load(&self, aggregate_id: &str) -> EventStoreResult<Vec<Event>> {
+                self.inner.load(aggregate_id).await
+            }
+            async fn load_from(
+                &self,
+                aggregate_id: &str,
+                from: i64,
+            ) -> EventStoreResult<Vec<Event>> {
+                self.inner.load_from(aggregate_id, from).await
+            }
+            async fn stream_all(&self, from: i64) -> EventStoreResult<Vec<Event>> {
+                self.inner.stream_all(from).await
+            }
+            async fn get_version(&self, aggregate_id: &str) -> EventStoreResult<i64> {
+                self.inner.get_version(aggregate_id).await
+            }
+        }
+
+        /// Counts deliveries; fails every one when `fail` is set.
+        #[derive(Clone, Default)]
+        struct Deliveries {
+            count: Arc<AtomicUsize>,
+            fail: bool,
+        }
+
+        #[async_trait]
+        impl EventBus for Deliveries {
+            async fn publish(&self, _: Vec<Event>) -> EventBusResult<()> {
+                if self.fail {
+                    return Err(EventBusError::other("injected delivery failure"));
+                }
+                self.count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn subscribe(&mut self, _: Box<dyn EventHandler>) -> EventBusResult<()> {
+                Ok(())
+            }
+        }
+
+        fn bus(store: &FlakyStore, deliveries: &Deliveries) -> CommandBus<TallyAggregate> {
+            CommandBus::new(Box::new(store.clone()), Box::new(deliveries.clone()))
+        }
+
+        fn command(id: &str) -> CounterCommand {
+            CounterCommand {
+                id: id.into(),
+                increment: 1,
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn transient_append_failures_retry_the_whole_command() {
+            let store = FlakyStore::new(0, 2);
+            let deliveries = Deliveries::default();
+            let events = bus(&store, &deliveries)
+                .dispatch(command("retry-append"), ctx())
+                .await
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(store.appends(), 3);
+            assert_eq!(store.loads(), 3, "each attempt reloads");
+            assert_eq!(handled("retry-append"), 3, "each attempt handles again");
+            assert_eq!(deliveries.count.load(Ordering::SeqCst), 1, "delivered once");
+            assert_eq!(store.inner.load("retry-append").await.unwrap().len(), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn transient_load_failures_are_retried() {
+            let store = FlakyStore::new(2, 0);
+            let deliveries = Deliveries::default();
+            bus(&store, &deliveries)
+                .dispatch(command("retry-load"), ctx())
+                .await
+                .unwrap();
+            assert_eq!(store.loads(), 3);
+            assert_eq!(store.appends(), 1);
+            assert_eq!(handled("retry-load"), 1);
+            assert_eq!(deliveries.count.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retries_stop_after_the_limit() {
+            let store = FlakyStore::new(0, 100);
+            let error = bus(&store, &Deliveries::default())
+                .dispatch(command("exhausted"), ctx())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, CommandBusError::AppendFailed { ref source, .. } if source.is_transient()),
+                "{error:?}"
+            );
+            assert!(error.is_transient());
+            assert_eq!(
+                store.appends(),
+                RetryPolicy::default().max_retries as usize + 1
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn budget_stops_retrying_early() {
+            let store = FlakyStore::new(0, 100);
+            let policy = RetryPolicy {
+                max_retries: 20,
+                max_delay: Duration::from_millis(100),
+                budget: Duration::from_millis(150),
+                ..RetryPolicy::default()
+            };
+            let started = tokio::time::Instant::now();
+            let error = bus(&store, &Deliveries::default())
+                .with_retry_policy(policy)
+                .dispatch(command("budget"), ctx())
+                .await
+                .unwrap_err();
+            assert!(error.is_transient());
+            assert!(store.appends() < 21, "{}", store.appends());
+            assert!(started.elapsed() <= Duration::from_millis(150));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn concurrency_conflicts_are_never_retried() {
+            let mut store = FlakyStore::new(0, 1);
+            store.error = conflict;
+            let error = bus(&store, &Deliveries::default())
+                .dispatch(command("conflict"), ctx())
+                .await
+                .unwrap_err();
+            assert!(!error.is_transient());
+            assert!(matches!(
+                error,
+                CommandBusError::AppendFailed {
+                    source: EventStoreError::ConcurrencyConflict { .. },
+                    ..
+                }
+            ));
+            assert_eq!(store.appends(), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn publish_failures_are_never_retried() {
+            let store = FlakyStore::new(0, 0);
+            let deliveries = Deliveries {
+                fail: true,
+                ..Deliveries::default()
+            };
+            let error = bus(&store, &deliveries)
+                .dispatch(command("publish"), ctx())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CommandBusError::PublishFailed { .. }));
+            assert!(!error.is_transient());
+            assert_eq!(store.appends(), 1);
+            assert_eq!(handled("publish"), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn disabled_policy_and_guard_dispatch_once() {
+            let store = FlakyStore::new(0, 1);
+            let error = bus(&store, &Deliveries::default())
+                .with_retry_policy(RetryPolicy::disabled())
+                .dispatch(command("disabled"), ctx())
+                .await
+                .unwrap_err();
+            assert!(error.is_transient());
+            assert_eq!(store.appends(), 1);
+
+            let mut store = FlakyStore::new(0, 1);
+            store.retry_allowed = false;
+            let error = bus(&store, &Deliveries::default())
+                .dispatch(command("store-refuses"), ctx())
+                .await
+                .unwrap_err();
+            assert!(error.is_transient());
+            assert_eq!(store.appends(), 1);
+
+            let store = FlakyStore::new(0, 1);
+            let error = bus(&store, &Deliveries::default())
+                .with_retry_guard(|| false)
+                .dispatch(command("guarded"), ctx())
+                .await
+                .unwrap_err();
+            assert!(error.is_transient());
+            assert_eq!(store.appends(), 1);
+        }
+
+        #[test]
+        fn transient_classification() {
+            assert!(EventStoreError::transient("busy").is_transient());
+            assert!(!EventStoreError::database("busy").is_transient());
+            assert!(!conflict("a").is_transient());
+            assert_eq!(
+                EventStoreError::transient("busy").to_string(),
+                EventStoreError::database("busy").to_string(),
+                "displays like a database error"
+            );
+            let load = CommandBusError::LoadFailed {
+                aggregate_id: "a".into(),
+                source: EventStoreError::transient("busy"),
+            };
+            assert!(load.is_transient());
+            assert!(!CommandBusError::other("x").is_transient());
+        }
     }
 }

@@ -150,7 +150,7 @@
 //!     InvalidEmail,
 //! }
 //!
-//! #[derive(Default)]
+//! #[derive(Default, Serialize, Deserialize)]
 //! pub struct UserAggregate {
 //!     id: Option<String>,
 //!     name: Option<String>,
@@ -297,7 +297,7 @@
 //! #     InvalidEmail,
 //! # }
 //! #
-//! # #[derive(Default)]
+//! # #[derive(Default, Serialize, Deserialize)]
 //! # pub struct UserAggregate {
 //! #     id: Option<String>,
 //! #     name: Option<String>,
@@ -376,7 +376,7 @@
 //! #     InvalidEmail,
 //! # }
 //! #
-//! # #[derive(Default)]
+//! # #[derive(Default, Serialize, Deserialize)]
 //! # pub struct UserAggregate {
 //! #     id: Option<String>,
 //! #     version: i64,
@@ -588,6 +588,8 @@ use crate::event::Event;
 #[cfg(test)]
 use crate::event::NewEvent;
 use async_trait::async_trait;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::error::Error;
 
 /// Trait for commands that can be dispatched to aggregates.
@@ -682,6 +684,8 @@ pub trait Command: Send + Sync {
 /// - **Pure functions**: `handle()` has no side effects (no I/O, no mutations)
 /// - **Deterministic apply**: Same events always produce same state
 /// - **Default implementation**: Aggregate must implement `Default` for initial state
+/// - **Serializable state**: Aggregate derives `Serialize`/`Deserialize`; the
+///   command bus snapshots it every 5 events by default (see [`Aggregate::SNAPSHOT_REVISION`])
 ///
 /// # Type Parameters
 ///
@@ -693,7 +697,7 @@ pub trait Command: Send + Sync {
 ///
 /// See the module-level documentation for a complete example.
 #[async_trait]
-pub trait Aggregate: Send + Sync + Default {
+pub trait Aggregate: Send + Sync + Default + Serialize + DeserializeOwned {
     /// The command type this aggregate handles
     type Command: Command;
 
@@ -725,7 +729,7 @@ pub trait Aggregate: Send + Sync + Default {
     /// # #[error("dummy error")]
     /// # struct DummyError;
     /// #
-    /// # #[derive(Default)]
+    /// # #[derive(Default, serde::Serialize, serde::Deserialize)]
     /// # struct UserAggregate;
     /// #
     /// # #[async_trait::async_trait]
@@ -772,7 +776,7 @@ pub trait Aggregate: Send + Sync + Default {
     /// # #[error("dummy error")]
     /// # struct DummyError;
     /// #
-    /// # #[derive(Default)]
+    /// # #[derive(Default, serde::Serialize, serde::Deserialize)]
     /// # struct UserAggregate { version: i64 }
     /// #
     /// # #[async_trait::async_trait]
@@ -921,7 +925,7 @@ pub trait Aggregate: Send + Sync + Default {
     /// # #[error("dummy error")]
     /// # struct DummyError;
     /// #
-    /// # #[derive(Default)]
+    /// # #[derive(Default, serde::Serialize, serde::Deserialize)]
     /// # struct UserAggregate {
     /// #     id: Option<String>,
     /// #     version: i64,
@@ -978,27 +982,32 @@ pub trait Aggregate: Send + Sync + Default {
         aggregate
     }
 
+    /// Snapshot format revision for this aggregate's serialized state.
+    ///
+    /// The command bus stores snapshots as `{"revision": R, "state": ...}` and
+    /// only rehydrates from a snapshot whose revision equals this constant. Bump
+    /// it whenever `apply` or the aggregate's fields change meaning: existing
+    /// snapshots are then ignored (full replay) and rewritten by the next
+    /// command's append.
+    const SNAPSHOT_REVISION: u32 = 1;
+
     /// Serialize current state for snapshotting.
     ///
-    /// Default returns `None`: an aggregate opts out and is always reconstructed
-    /// by replaying its stream. Override to return `Some(state)` — typically via
-    /// `serde_json::to_value(self)` — once the aggregate is `Serialize`.
+    /// Default: `serde_json::to_value(self).ok()`. Returning `None` skips the
+    /// snapshot for this command; the aggregate is then rebuilt by replay.
     fn to_snapshot(&self) -> Option<serde_json::Value> {
-        None
+        serde_json::to_value(self).ok()
     }
 
     /// Reconstruct an aggregate from a previously snapshotted state.
     ///
-    /// Default returns `None` so a loader falls back to stream replay. Override
-    /// to deserialize the value produced by `to_snapshot`. `Option` (rather than
-    /// `Result`) keeps the contract simple: a `None` — whether opted out or a
-    /// failed decode — is always handled by replaying from sequence 0.
+    /// Default: `serde_json::from_value(state).ok()`. A `None` (failed decode)
+    /// is always handled by replaying the event stream from sequence 1.
     fn from_snapshot(state: serde_json::Value) -> Option<Self>
     where
         Self: Sized,
     {
-        let _ = state;
-        None
+        serde_json::from_value(state).ok()
     }
 }
 
@@ -1045,7 +1054,7 @@ mod tests {
         WouldGoNegative,
     }
 
-    #[derive(Default)]
+    #[derive(Default, Serialize, Deserialize)]
     struct CounterAggregate {
         id: Option<String>,
         value: i32,
@@ -1374,7 +1383,7 @@ mod tests {
         assert_eq!(aggregate.version(), 2);
     }
 
-    // An aggregate that opts into snapshots by serializing its own state.
+    // Snapshot hooks come from the serde-backed trait defaults.
     #[derive(Default, Serialize, Deserialize, PartialEq, Debug)]
     struct SnapshotCounter {
         value: i32,
@@ -1402,14 +1411,6 @@ mod tests {
         fn apply(&mut self, event: &Event) {
             self.version = event.sequence;
         }
-
-        fn to_snapshot(&self) -> Option<serde_json::Value> {
-            serde_json::to_value(self).ok()
-        }
-
-        fn from_snapshot(state: serde_json::Value) -> Option<Self> {
-            serde_json::from_value(state).ok()
-        }
     }
 
     #[test]
@@ -1420,16 +1421,15 @@ mod tests {
         };
         let state = original
             .to_snapshot()
-            .expect("opted-in aggregate snapshots");
+            .expect("default hook serializes state");
         let restored = SnapshotCounter::from_snapshot(state).expect("snapshot decodes");
         assert_eq!(original, restored);
     }
 
     #[test]
-    fn test_default_snapshot_methods_opt_out() {
-        // CounterAggregate does not override the snapshot hooks.
-        assert!(CounterAggregate::default().to_snapshot().is_none());
-        assert!(CounterAggregate::from_snapshot(serde_json::json!({})).is_none());
+    fn test_default_from_snapshot_rejects_undecodable_state() {
+        assert_eq!(SnapshotCounter::SNAPSHOT_REVISION, 1);
+        assert!(SnapshotCounter::from_snapshot(serde_json::json!({ "value": "x" })).is_none());
     }
 
     #[tokio::test]

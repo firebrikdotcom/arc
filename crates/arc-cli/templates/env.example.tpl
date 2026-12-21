@@ -5,6 +5,18 @@ APP_PORT=8080
 DATABASE_DRIVER=sqlite
 DATABASE_URL=database/database.sqlite
 EVENT_BUS=inprocess
+# When event handlers run: before_response (default; inline, before the command returns)
+# or after_response (in the background once the event commits). Projections always run
+# before the response, so pages read their own writes either way.
+# ARC_EVENT_DELIVERY=before_response
+# A command that failed because the database was busy (SQLite "database is
+# locked", PostgreSQL 40001/40P01/55P03) runs again with jittered backoff.
+# Retries (0..=20, 0 = off), longest pause (10..=10000 ms), and the budget (ms)
+# after which no retry starts; the last attempt can add up to the database's busy
+# or lock timeout.
+# ARC_BUSY_RETRY_ATTEMPTS=5
+# ARC_BUSY_RETRY_MAX_MS=500
+# ARC_BUSY_RETRY_BUDGET_MS=15000
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24

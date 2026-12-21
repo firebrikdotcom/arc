@@ -6,16 +6,18 @@ use arc_core::event_bus::InProcessEventBus;
 use arc_core::event_store::InMemoryEventStore;
 
 #[tokio::test]
-async fn user_command_bus_snapshots_every_50_events() {
+async fn user_command_bus_snapshots_every_five_events_by_default() {
+    assert_eq!(DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS, 5);
+    assert_eq!(
+        SnapshotPolicy::default(),
+        SnapshotPolicy::EveryNEvents(DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS)
+    );
     let bus = CommandBus::<UserAggregate>::new(
         Box::new(InMemoryEventStore::new()),
         Box::new(InProcessEventBus::new()),
-    )
-    .with_snapshot_policy(SnapshotPolicy::EveryNEvents(
-        DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS,
-    ));
+    );
 
-    let id = "user-snapshot-50";
+    let id = "user-snapshot-default";
     bus.dispatch(
         UserCommand::RegisterUser {
             id: id.to_string(),
@@ -28,7 +30,11 @@ async fn user_command_bus_snapshots_every_50_events() {
     .await
     .unwrap();
 
-    for index in 2..=DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS {
+    for index in 2..=5 {
+        assert!(
+            bus.event_store().load_snapshot(id).await.unwrap().is_none(),
+            "no snapshot before five events"
+        );
         bus.dispatch(
             UserCommand::UpdateProfile {
                 id: id.to_string(),
@@ -45,14 +51,11 @@ async fn user_command_bus_snapshots_every_50_events() {
         .load_snapshot(id)
         .await
         .unwrap()
-        .expect("snapshot at version 50");
-
+        .expect("snapshot after five events");
     assert_eq!(snapshot.aggregate_type, "User");
-    assert_eq!(snapshot.version, DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS);
-    assert_eq!(
-        snapshot.state["name"],
-        format!("Name {DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS}")
-    );
-    assert_eq!(snapshot.state["exists"], true);
-    assert_eq!(snapshot.state["deleted"], false);
+    assert_eq!(snapshot.version, 5);
+    assert_eq!(snapshot.state["revision"], 1);
+    assert_eq!(snapshot.state["state"]["name"], "Name 5");
+    assert_eq!(snapshot.state["state"]["exists"], true);
+    assert_eq!(snapshot.state["state"]["deleted"], false);
 }

@@ -19,10 +19,12 @@ use tracing::{info, warn};
 
 use arc_core::aggregate::Aggregate;
 use arc_core::command_bus::{CommandBus, SnapshotPolicy};
+use arc_core::delivery::Delivery;
 #[cfg(feature = "nats")]
 use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
 use arc_core::projection::{ForcedRebuild, ProjectionEngine, ProjectionEngineHandler, SyncReport};
+use arc_core::retry::RetryPolicy;
 use arc_core::session::SessionStore;
 #[cfg(feature = "nats")]
 use arc_es_nats::NatsEventBus;
@@ -40,7 +42,13 @@ pub(crate) struct BuiltAggregateRuntime {
     configure: Arc<AppDataFn>,
     publication_relay: Option<BackgroundTask>,
     projection_catch_up: Option<BackgroundTask>,
+    shutdown: Arc<ShutdownFn>,
 }
+
+type ShutdownFn = dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync;
+
+/// How long graceful shutdown waits for after-response deliveries.
+const DELIVERY_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A background loop that is aborted when its handle is dropped. The
 /// publication relay lives exactly as long as its aggregate runtime (pending
@@ -71,6 +79,7 @@ impl BuiltAggregateRuntime {
         read_model_store: Arc<dyn arc_core::read_model_store::ReadModelStore>,
         projection_engine: Arc<ProjectionEngine>,
     ) -> Self {
+        let shutdown_bus = command_bus.clone();
         let command_bus_data = web::Data::from(command_bus);
         let read_model_store_data = web::Data::from(read_model_store);
         let projection_engine_data = web::Data::from(projection_engine);
@@ -78,6 +87,27 @@ impl BuiltAggregateRuntime {
         Self {
             publication_relay: None,
             projection_catch_up: None,
+            // Let queued after-response deliveries finish, then persist buffered
+            // publication acknowledgements. Whatever is cut off stays pending (durable)
+            // or is lost (in-process, after-response).
+            shutdown: Arc::new(move || {
+                let bus = shutdown_bus.clone();
+                Box::pin(async move {
+                    if tokio::time::timeout(DELIVERY_SHUTDOWN_TIMEOUT, bus.wait_for_deliveries())
+                        .await
+                        .is_err()
+                    {
+                        warn!(
+                            aggregate_type = A::aggregate_type(),
+                            "after-response deliveries still running at shutdown"
+                        );
+                    }
+                    if let Err(error) = bus.flush_publications().await {
+                        warn!(aggregate_type = A::aggregate_type(), %error,
+                            "publication acknowledgements not flushed at shutdown; they will be redelivered");
+                    }
+                })
+            }),
             configure: Arc::new(move |cfg| {
                 cfg.app_data(command_bus_data.clone())
                     .app_data(read_model_store_data.clone())
@@ -88,6 +118,10 @@ impl BuiltAggregateRuntime {
 
     fn configure(&self, cfg: &mut ServiceConfig) {
         (self.configure)(cfg);
+    }
+
+    async fn shutdown(&self) {
+        (self.shutdown)().await;
     }
 
     /// Run the periodic catch-up pass for `engine` while this runtime is
@@ -353,16 +387,25 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     log_sync_report(A::aggregate_type(), &report);
 
     let event_bus_mode = event_bus_mode();
-    let mut event_bus = build_event_bus(&event_bus_mode).await?;
+    let delivery =
+        Delivery::from_env().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let retry_policy = RetryPolicy::from_env()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let event_bus = build_event_bus(&event_bus_mode).await?;
+    let mut projections = None;
     if event_bus_mode == EventBusMode::InProcess {
-        event_bus
-            .subscribe(Box::new(ProjectionEngineHandler::new(
-                projection_engine.clone(),
-            )))
-            .await
-            .map_err(|error| {
-                io::Error::other(format!("failed to subscribe projection engine: {error}"))
-            })?;
+        // Projections run before the response whatever ARC_EVENT_DELIVERY says, so pages
+        // rendered right after a write (users_view, the session user, admin lists) read
+        // their own writes.
+        let mut bus = InProcessEventBus::new();
+        bus.subscribe(Box::new(ProjectionEngineHandler::new(
+            projection_engine.clone(),
+        )))
+        .await
+        .map_err(|error| {
+            io::Error::other(format!("failed to subscribe projection engine: {error}"))
+        })?;
+        projections = Some(bus);
     } else {
         info!(
             aggregate_type = A::aggregate_type(),
@@ -370,9 +413,22 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
         );
     }
 
-    let command_bus = es_stack::apply_snapshot_policy(
+    let mut command_bus = es_stack::apply_snapshot_policy(
         CommandBus::<A>::new(stores.command_event_store, event_bus),
         snapshot_policy,
+    )
+    .with_delivery(delivery)
+    .with_retry_policy(retry_policy)
+    // After-response tasks live on the main runtime, which outlives the Actix workers, so
+    // shutdown can wait for them.
+    .with_delivery_runtime(tokio::runtime::Handle::current());
+    if let Some(projections) = projections {
+        command_bus = command_bus.with_before_response(Box::new(projections));
+    }
+    info!(
+        aggregate_type = A::aggregate_type(),
+        delivery = delivery.as_str(),
+        "Event delivery timing"
     );
     let command_bus = if event_bus_mode == EventBusMode::Nats {
         command_bus.with_durable_publication().map_err(|error| {
@@ -413,12 +469,7 @@ fn start_publication_relay<A: Aggregate + 'static>(
             interval.tick().await;
             let outcome = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                arc_core::publication::relay_pending_publications(
-                    command_bus.event_store(),
-                    command_bus.event_bus(),
-                    A::aggregate_type(),
-                    100,
-                ),
+                command_bus.relay_pending_publications(100),
             )
             .await;
             match outcome {
@@ -576,7 +627,8 @@ pub(crate) async fn run(
     let session_store = build_session_store(&database).await?;
     let session_store_data = web::Data::from(session_store);
 
-    let server = HttpServer::new(move || {
+    let shutdown_runtimes = aggregate_runtimes.clone();
+    let served = HttpServer::new(move || {
         let response_defaults = match &instance_id {
             Some(value) => DefaultHeaders::new().add(("X-Arc-Instance-Id", value.clone())),
             None => DefaultHeaders::new(),
@@ -642,7 +694,11 @@ pub(crate) async fn run(
     .run()
     .await;
     drop(projection_catch_ups);
-    server
+
+    for runtime in shutdown_runtimes.iter() {
+        runtime.shutdown().await;
+    }
+    served
 }
 
 /// The JWT session registry for the resolved backend.
@@ -751,11 +807,12 @@ mod tests {
 
     macro_rules! aggregate {
         ($aggregate:ident, $command:ident, $aggregate_type:literal, $event_type:literal) => {
-            #[derive(Default)]
+            #[derive(Default, serde::Serialize, serde::Deserialize)]
             struct $aggregate {
                 version: i64,
             }
 
+            #[derive(Clone)]
             struct $command {
                 id: String,
             }

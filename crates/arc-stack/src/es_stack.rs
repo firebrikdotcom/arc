@@ -11,10 +11,12 @@ use crate::config::{DatabaseConfig, DatabaseDriver};
 use crate::ProjectorReg;
 use arc_core::aggregate::Aggregate;
 use arc_core::command_bus::{CommandBus, SnapshotPolicy};
+use arc_core::delivery::Delivery;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
 use arc_core::event_store::EventStore;
 use arc_core::projection::{ProjectionEngine, ProjectionEngineHandler};
 use arc_core::read_model_store::ReadModelStore;
+use arc_core::retry::RetryPolicy;
 #[cfg(feature = "sqlite")]
 use arc_es_sqlite::{SqliteEventStore, SqliteReadModelStore};
 use std::sync::Arc;
@@ -191,12 +193,22 @@ pub async fn build_with_driver<A: Aggregate>(
     }
     let engine = Arc::new(engine);
 
-    let mut bus = InProcessEventBus::new();
-    bus.subscribe(Box::new(ProjectionEngineHandler::new(engine.clone())))
+    // Projections always run before dispatch returns, so callers read their own writes.
+    // The main bus (empty here; subscribe nothing else to the stack) follows
+    // `ARC_EVENT_DELIVERY`.
+    let mut projections = InProcessEventBus::new();
+    projections
+        .subscribe(Box::new(ProjectionEngineHandler::new(engine.clone())))
         .await?;
 
     let command_bus = apply_snapshot_policy(
-        CommandBus::<A>::new(stores.command_event_store, Box::new(bus)),
+        CommandBus::<A>::new(
+            stores.command_event_store,
+            Box::new(InProcessEventBus::new()),
+        )
+        .with_before_response(Box::new(projections))
+        .with_delivery(Delivery::from_env()?)
+        .with_retry_policy(RetryPolicy::from_env()?),
         snapshot_policy,
     );
 
@@ -207,7 +219,9 @@ pub async fn build_with_driver<A: Aggregate>(
     })
 }
 
-/// Apply a snapshot policy to a command bus if one is configured.
+/// Apply a snapshot policy to a command bus. `None` keeps the bus default,
+/// [`SnapshotPolicy::EveryNEvents(5)`]: a snapshot every 5 events. Pass
+/// `Some(SnapshotPolicy::Disabled)` to turn snapshots off.
 pub fn apply_snapshot_policy<A: Aggregate>(
     command_bus: CommandBus<A>,
     policy: Option<SnapshotPolicy>,

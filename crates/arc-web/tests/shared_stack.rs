@@ -23,10 +23,11 @@ mod env_guard;
 
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Item {
     version: i64,
 }
+#[derive(Clone)]
 struct Create(String);
 impl Command for Create {
     fn aggregate_id(&self) -> &str {
@@ -328,6 +329,7 @@ async fn supplied_stack_rejects_non_in_process_event_bus() {
     let _ = std::fs::remove_file(path);
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Other;
 #[async_trait]
 impl Aggregate for Other {

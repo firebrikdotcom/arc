@@ -59,12 +59,13 @@ The generated aggregate follows this command/event pattern:
 use arc_core::aggregate::{Aggregate, Command};
 use arc_core::event::{Event, NewEvent};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
 pub mod projector;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ProductCommand {
     Create { id: String, name: String },
 }
@@ -77,7 +78,9 @@ impl Command for ProductCommand {
     }
 }
 
-#[derive(Default)]
+// Serialize/Deserialize are required: the command bus snapshots the aggregate
+// every 5 events by default. Bump `SNAPSHOT_REVISION` when `apply` changes.
+#[derive(Default, Serialize, Deserialize)]
 pub struct ProductAggregate {
     id: Option<String>,
     name: Option<String>,

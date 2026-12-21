@@ -6,24 +6,98 @@ use arc_core::event_store::{
     validate_audit_batch, EventStore, EventStoreError, EventStoreResult, ProjectionRead,
     VersionCheck,
 };
-use arc_core::integrity::{EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError};
+use arc_core::integrity::{
+    open_sealed_snapshot, seal_snapshot, EventSignature, HmacSha256Chain, IntegrityChain,
+    IntegrityError,
+};
+use arc_core::publication::{
+    FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
+};
 use arc_core::snapshot::Snapshot;
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::AssertSqlSafe;
 use sqlx::Row;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use uuid::Uuid;
 
 // Re-export for convenience, matching arc-es-sqlite.
 pub use arc_core::{Deserialize, Serialize};
 
 pub mod read_model_store;
+mod schema_lock;
 pub mod session;
 mod sqlx;
 pub use read_model_store::PostgresReadModelStore;
+pub use schema_lock::{
+    SchemaLockPolicy, DEFAULT_SCHEMA_LOCK_POLL_INTERVAL, DEFAULT_SCHEMA_LOCK_WARN_INTERVAL,
+    SCHEMA_LOCK_TIMEOUT_ENV,
+};
 pub use session::PostgresSessionStore;
+
+/// Cursor-based durable publication (see `arc_core::publication`): one cursor row per
+/// aggregate type, delivered ids above it in `event_publication_acks`. Markers left in the
+/// retired `event_publications` table are converted on every start that finds some (an old
+/// node of a rolling upgrade can still write them), by the same rule as the SQLite migration
+/// `2026-12-06-000001_convert_publication_markers`: for each marked type the cursor becomes
+/// the lower of its existing cursor (if any) and its oldest marked event minus one, so no
+/// marked event is left below it; the unmarked events between that cursor and the old one (or
+/// every unmarked event above it, when the type had no cursor) are recorded as delivered, and
+/// events above an existing cursor keep their state. Every marker is then deleted, so later
+/// starts skip the conversion and its lock. Idempotent; a marked event that was in fact
+/// delivered is delivered once more. The whole script is one READ COMMITTED transaction (so
+/// the reads after its `LOCK TABLE` see every append the lock waited for, whatever
+/// `default_transaction_isolation` says), and a conversion is atomic.
+const PUBLICATION_SCHEMA: &str = r#"
+BEGIN ISOLATION LEVEL READ COMMITTED;
+CREATE TABLE IF NOT EXISTS event_publications (event_id TEXT PRIMARY KEY REFERENCES events(event_id));
+CREATE TABLE IF NOT EXISTS event_publication_cursors (
+    aggregate_type TEXT PRIMARY KEY,
+    last_event_id BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_publication_acks (id BIGINT PRIMARY KEY);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM event_publications) THEN
+        LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE;
+        CREATE TEMP TABLE arc_marked_types ON COMMIT DROP AS
+            SELECT m.aggregate_type, m.cursor, c.last_event_id AS old_cursor
+            FROM (
+                SELECT e.aggregate_type, MIN(e.id) - 1 AS cursor
+                FROM event_publications p JOIN events e ON e.event_id = p.event_id
+                GROUP BY e.aggregate_type
+            ) m
+            LEFT JOIN event_publication_cursors c ON c.aggregate_type = m.aggregate_type;
+        INSERT INTO event_publication_acks (id)
+            SELECT e.id FROM events e JOIN arc_marked_types t ON t.aggregate_type = e.aggregate_type
+            WHERE e.id > t.cursor
+              AND (t.old_cursor IS NULL OR e.id <= t.old_cursor)
+              AND NOT EXISTS (SELECT 1 FROM event_publications p WHERE p.event_id = e.event_id)
+            ON CONFLICT DO NOTHING;
+        INSERT INTO event_publication_cursors (aggregate_type, last_event_id)
+            SELECT aggregate_type, cursor FROM arc_marked_types
+            ON CONFLICT (aggregate_type) DO UPDATE
+                SET last_event_id = LEAST(event_publication_cursors.last_event_id, EXCLUDED.last_event_id);
+        DELETE FROM event_publications;
+    END IF;
+END $$;
+COMMIT;
+"#;
+
+/// The relay's `(aggregate_type, id)` index, built without blocking appends. It runs on its
+/// own, outside any transaction (`CONCURRENTLY` requires that).
+const PUBLICATION_INDEX: &str =
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_type_id ON events(aggregate_type, id)";
+
+/// Whether `idx_events_type_id` exists but is INVALID (an interrupted concurrent build).
+const PUBLICATION_INDEX_INVALID: &str = "SELECT NOT indisvalid FROM pg_index \
+     WHERE indexrelid = to_regclass('idx_events_type_id')";
+
+/// Whether `idx_events_type_id` exists and is valid: no row when it is absent.
+const PUBLICATION_INDEX_VALID: &str = "SELECT indisvalid FROM pg_index \
+     WHERE indexrelid = to_regclass('idx_events_type_id')";
 
 /// DDL for the append-only event log. Idempotent.
 const EVENTS_SCHEMA: &str = r#"
@@ -52,6 +126,7 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'events_aggregate_id_sequence_key'
+          AND conrelid = 'events'::regclass
     ) THEN
         ALTER TABLE events
             DROP CONSTRAINT events_aggregate_id_sequence_key;
@@ -59,6 +134,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'events_aggregate_type_aggregate_id_sequence_key'
+          AND conrelid = 'events'::regclass
     ) THEN
         ALTER TABLE events
             ADD CONSTRAINT events_aggregate_type_aggregate_id_sequence_key
@@ -138,53 +214,59 @@ GROUP BY n.nspname
 "#;
 
 /// Session advisory lock that serializes [`PostgresEventStore::initialize_schema`]
-/// across processes (several replicas running `migrate` at once). The same key
-/// as the relay-index build on the `feat/arc-laravel` branch, so both kinds of
-/// schema setup take turns once that branch lands.
+/// (schema DDL and the concurrent index builds) across processes starting at once,
+/// several replicas running `migrate` and arc-laravel's migration included.
+/// `CREATE INDEX CONCURRENTLY` waits for every transaction with an older snapshot, so
+/// another process's schema DDL, which needs a lock on `events` that the build holds,
+/// would deadlock with it; under this lock they take turns.
 const EVENTS_SCHEMA_LOCK: i64 = 0x4172_6349_6478_0001;
-
-/// How often a waiting initializer retries [`EVENTS_SCHEMA_LOCK`].
-const SCHEMA_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// How often a waiting initializer logs that it is still waiting.
-const SCHEMA_LOCK_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 fn db_error(error: impl std::fmt::Display) -> EventStoreError {
     EventStoreError::database(error.to_string())
 }
 
-/// Take [`EVENTS_SCHEMA_LOCK`] on `conn`, waiting as long as it takes.
-///
-/// Polls with `pg_try_advisory_lock` rather than blocking in `pg_advisory_lock`:
-/// a session blocked in that call keeps a snapshot open, and the holder's
-/// `CREATE INDEX CONCURRENTLY` waits for every older snapshot, so the two would
-/// deadlock. Between polls the waiter holds no snapshot.
-async fn acquire_schema_lock(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
-    let started = Instant::now();
-    let mut next_warning = SCHEMA_LOCK_WARN_INTERVAL;
-    loop {
-        let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
-            .bind(EVENTS_SCHEMA_LOCK)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db_error)?;
-        if locked {
-            return Ok(());
-        }
-        let waited = started.elapsed();
-        if waited >= next_warning {
-            next_warning += SCHEMA_LOCK_WARN_INTERVAL;
-            tracing::warn!(
-                waited_secs = waited.as_secs(),
-                "still waiting for another process to finish setting up the event store schema"
-            );
-        }
-        tokio::time::sleep(SCHEMA_LOCK_POLL_INTERVAL).await;
+/// SQLSTATEs of a transaction that lost a race and wrote nothing: `serialization_failure`,
+/// `deadlock_detected` and `lock_not_available` (a `lock_timeout` or `NOWAIT`).
+const TRANSIENT_SQLSTATES: [&str; 3] = ["40001", "40P01", "55P03"];
+
+/// The store error for a sqlx error: [`EventStoreError::Transient`] for a serialization
+/// failure (40001), deadlock (40P01) or lock timeout (55P03), so the command bus retries the
+/// command; otherwise [`EventStoreError::DatabaseError`].
+fn sqlx_error(error: sqlx::Error) -> EventStoreError {
+    let transient = error.as_database_error().is_some_and(|db| {
+        db.code()
+            .is_some_and(|code| TRANSIENT_SQLSTATES.contains(&code.as_ref()))
+    });
+    if transient {
+        EventStoreError::transient(error.to_string())
+    } else {
+        EventStoreError::database(error.to_string())
     }
 }
 
-/// Release [`EVENTS_SCHEMA_LOCK`] and close `conn`. When the unlock fails,
-/// dropping the connection closes its session, which releases the lock.
+/// Build `idx_events_type_id`, dropping an INVALID one first. The caller holds
+/// [`EVENTS_SCHEMA_LOCK`].
+async fn rebuild_publication_index(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+    let invalid = sqlx::query_scalar::<_, bool>(PUBLICATION_INDEX_INVALID)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_error)?;
+    if invalid == Some(true) {
+        tracing::warn!("rebuilding the invalid idx_events_type_id index");
+        sqlx::query("DROP INDEX CONCURRENTLY IF EXISTS idx_events_type_id")
+            .execute(&mut *conn)
+            .await
+            .map_err(db_error)?;
+    }
+    sqlx::query(PUBLICATION_INDEX)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_error)
+        .map(drop)
+}
+
+/// Release [`EVENTS_SCHEMA_LOCK`] and close `conn`. When the unlock fails, dropping the
+/// connection closes its session, which releases the lock.
 async fn release_schema_lock(mut conn: sqlx::PgConnection) {
     let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(EVENTS_SCHEMA_LOCK)
@@ -292,23 +374,160 @@ async fn initialize_locked(conn: &mut sqlx::PgConnection) -> EventStoreResult<()
     sqlx::raw_sql(EVENTS_SCHEMA)
         .execute(&mut *conn)
         .await
-        .map_err(db_error)?;
+        .map_err(sqlx_error)?;
     sqlx::raw_sql(EVENTS_PAYLOAD_JSON_MIGRATION)
         .execute(&mut *conn)
         .await
-        .map_err(db_error)?;
-    sqlx::raw_sql(
-        "CREATE TABLE IF NOT EXISTS event_publications \
-         (event_id TEXT PRIMARY KEY REFERENCES events(event_id))",
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(db_error)?;
+        .map_err(sqlx_error)?;
+    // One transaction (BEGIN ... COMMIT in the script), so a marker conversion is atomic.
+    sqlx::raw_sql(PUBLICATION_SCHEMA)
+        .execute(&mut *conn)
+        .await
+        .map_err(sqlx_error)?;
+    // Every table before the index builds, which can take minutes on a large `events` table:
+    // a process that starts meanwhile (an arc-laravel app, whose boot only warns while this
+    // lock is held) finds every table and lacks at most an index.
     sqlx::raw_sql(SNAPSHOTS_SCHEMA)
         .execute(&mut *conn)
         .await
+        .map_err(sqlx_error)?;
+    ensure_aggregate_index(conn).await?;
+    let valid = sqlx::query_scalar::<_, bool>(PUBLICATION_INDEX_VALID)
+        .fetch_optional(&mut *conn)
+        .await
         .map_err(db_error)?;
-    ensure_aggregate_index(conn).await
+    if valid != Some(true) {
+        rebuild_publication_index(conn).await?;
+    }
+    Ok(())
+}
+
+/// How long (50 ms) a flush waits for its `LOCK TABLE events` before giving up. A constant
+/// statement, so sqlx 0.9 accepts it without an `AssertSqlSafe` wrapper.
+const FLUSH_LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '50ms'";
+
+/// The first half of a cursor flush for one type (see [`PublicationLedger`]): persist its
+/// buffered acknowledgements above the cursor, in a short transaction that takes no table
+/// lock. Returns the type's cursor (`None` when it has none).
+async fn persist_acks(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    ledger: &PublicationLedger,
+    aggregate_type: &str,
+    outcome: &mut FlushOutcome,
+) -> EventStoreResult<Option<i64>> {
+    let Some(cursor) = read_cursor(tx, aggregate_type).await? else {
+        // No cursor: nothing of the type is pending, so nothing to acknowledge.
+        ledger.discard(aggregate_type);
+        return Ok(None);
+    };
+    let acked = ledger.take_above(aggregate_type, cursor);
+    if !acked.is_empty() {
+        // One batched statement per type.
+        sqlx::query(
+            "INSERT INTO event_publication_acks (id) SELECT unnest($1::BIGINT[]) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&acked)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+        outcome
+            .persisted
+            .extend(acked.iter().map(|id| (aggregate_type.to_owned(), *id)));
+    }
+    Ok(Some(cursor))
+}
+
+/// The type's cursor, read in `tx`.
+async fn read_cursor(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    aggregate_type: &str,
+) -> EventStoreResult<Option<i64>> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT last_event_id FROM event_publication_cursors WHERE aggregate_type = $1",
+    )
+    .bind(aggregate_type)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)
+}
+
+/// The second half of a cursor flush for one type, inside the transaction that holds the
+/// `events` table lock: move the cursor to the last event before the first one nobody
+/// acknowledged, and delete the acknowledgements at or below it. Returns the type's cursor
+/// afterwards (`None` when it has none).
+async fn advance_cursor(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    aggregate_type: &str,
+) -> EventStoreResult<Option<i64>> {
+    let Some(cursor) = read_cursor(tx, aggregate_type).await? else {
+        return Ok(None);
+    };
+    let first_unacked = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MIN(e.id) FROM events e WHERE e.aggregate_type = $1 AND e.id > $2 \
+         AND NOT EXISTS (SELECT 1 FROM event_publication_acks a WHERE a.id = e.id)",
+    )
+    .bind(aggregate_type)
+    .bind(cursor)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let advanced = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(id) FROM events WHERE aggregate_type = $1 AND id > $2 AND id < $3",
+    )
+    .bind(aggregate_type)
+    .bind(cursor)
+    .bind(first_unacked.unwrap_or(i64::MAX))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let cursor = match advanced {
+        Some(advanced) => {
+            sqlx::query(
+                "UPDATE event_publication_cursors SET last_event_id = $1 \
+                 WHERE aggregate_type = $2",
+            )
+            .bind(advanced)
+            .bind(aggregate_type)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+            advanced
+        }
+        None => cursor,
+    };
+    // Every acknowledgement of the type at or below the cursor, also one a concurrent flush
+    // persisted after this cursor had already passed it.
+    sqlx::query(
+        "DELETE FROM event_publication_acks a USING events e \
+         WHERE a.id = e.id AND e.aggregate_type = $1 AND a.id <= $2",
+    )
+    .bind(aggregate_type)
+    .bind(cursor)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(Some(cursor))
+}
+
+/// Whether `error` is PostgreSQL's `lock_not_available` (55P03): a `lock_timeout` expired.
+fn is_lock_unavailable(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|db| db.code().as_deref() == Some("55P03"))
+}
+
+/// Unique key on one stream's sequence, named by [`EVENTS_SCHEMA`]. A violation
+/// means a concurrent append won the race for that sequence.
+const EVENTS_STREAM_SEQUENCE_KEY: &str = "events_aggregate_type_aggregate_id_sequence_key";
+
+/// Whether `error` is a unique violation (SQLSTATE 23505) of
+/// [`EVENTS_STREAM_SEQUENCE_KEY`]. Other unique violations (for example a
+/// duplicate `event_id`) are not concurrency conflicts.
+fn is_stream_sequence_conflict(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some("23505") && db.constraint() == Some(EVENTS_STREAM_SEQUENCE_KEY)
+    })
 }
 
 /// Forward migration for databases created before event payloads retained JSON
@@ -432,7 +651,7 @@ impl EventRow {
     }
 
     fn from_pg_row(row: &sqlx::postgres::PgRow) -> EventStoreResult<EventRow> {
-        let map = |e: sqlx::Error| EventStoreError::database(e.to_string());
+        let map = sqlx_error;
         Ok(EventRow {
             event_id: row.try_get("event_id").map_err(map)?,
             aggregate_type: row.try_get("aggregate_type").map_err(map)?,
@@ -472,7 +691,10 @@ impl EventRow {
 ///
 /// - once per `append`, `append_to` or `append_to_with_publication` call,
 ///   regardless of how many events the batch holds;
-/// - once per `acknowledge_publication` call;
+/// - once for each of a publication flush's two transactions: the one that persists
+///   buffered acknowledgements (skipped when none are buffered) and the one that moves
+///   the cursors (acknowledgements are buffered in memory and persisted by a background
+///   flush or `flush_publication_cursor`);
 /// - once per `save_snapshot` call.
 ///
 /// It is **not** called for an empty append batch, for a batch rejected by
@@ -482,8 +704,9 @@ impl EventRow {
 ///
 /// # Transaction semantics
 ///
-/// `check` receives the connection of the write transaction and is the first
-/// statement after `BEGIN`, before Arc reads the stream version. Therefore:
+/// `check` receives the connection of the write transaction, which is READ
+/// COMMITTED, and runs right after `BEGIN` and `SET TRANSACTION ISOLATION LEVEL
+/// READ COMMITTED`, before Arc reads the stream version. Therefore:
 ///
 /// - locks the guard takes are held until Arc commits or rolls back the write;
 /// - anything the guard writes commits or rolls back together with the write;
@@ -494,9 +717,9 @@ impl EventRow {
 /// When `check` returns `Err`, Arc rolls the transaction back, persists
 /// nothing, and returns the guard's error to the caller unchanged.
 ///
-/// With a guard installed, `acknowledge_publication` and `save_snapshot` run
-/// in an explicit transaction (guard, statement, commit) instead of a single
-/// auto-commit statement. Without a guard they are unchanged.
+/// With a guard installed, `save_snapshot` runs in an explicit transaction
+/// (guard, statement, commit) instead of a single auto-commit statement.
+/// Without a guard it is unchanged.
 ///
 /// # Rules for implementations
 ///
@@ -525,11 +748,30 @@ pub trait WriteGuard: Send + Sync + 'static {
 }
 
 /// Postgres implementation of [`EventStore`].
+///
+/// ## Durable publication
+///
+/// Cursor-based (see [`arc_core::publication`]): the append transaction writes no
+/// publication rows, except that a type's first durable append in a process seeds its cursor
+/// (`ON CONFLICT .. LEAST`); acknowledgements are buffered in memory and persisted in batches
+/// by a background flush every [ack flush interval](Self::with_ack_flush_interval). The flush
+/// takes `LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE` (50 ms `lock_timeout`) for its few
+/// statements, so no append with a lower id can commit after the cursor passed it. Clones
+/// share the buffer.
 #[derive(Clone)]
 pub struct PostgresEventStore {
     pool: PgPool,
     integrity: Option<Arc<IntegrityConfig>>,
     write_guard: Option<Arc<dyn WriteGuard>>,
+    publication: Arc<PublicationLedger>,
+    /// Types whose acknowledgements were persisted but whose cursor move was skipped
+    /// because the `events` lock was not available; the next flush moves them.
+    unmoved: Arc<Mutex<BTreeSet<String>>>,
+    grace: Duration,
+    ack_flush: Duration,
+    /// How [`Self::initialize_schema`] waits for the schema lock; `None` reads
+    /// [`SCHEMA_LOCK_TIMEOUT_ENV`] when setup starts.
+    schema_lock: Option<SchemaLockPolicy>,
 }
 
 struct IntegrityConfig {
@@ -547,15 +789,29 @@ impl PostgresEventStore {
         self
     }
 
-    /// Begin a write transaction and run the write guard, if any, as its first
-    /// statement. A guard error rolls the transaction back and is returned
-    /// unchanged.
+    /// Begin a READ COMMITTED write transaction and run the write guard, if any, as its
+    /// first query. A guard error rolls the transaction back and is returned unchanged.
+    ///
+    /// READ COMMITTED whatever `default_transaction_isolation` says, set before the guard's
+    /// first query: under REPEATABLE READ or SERIALIZABLE an append's `ON CONFLICT DO NOTHING`
+    /// that meets a row committed after the transaction's snapshot fails with `40001` (and
+    /// logs an ERROR) instead of reporting the lost race as a concurrency conflict, and an
+    /// acknowledgement upsert can fail the same way. Every later statement sees what
+    /// committed before it ran.
     async fn begin_write(&self) -> EventStoreResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = self.pool.begin().await.map_err(sqlx_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
             .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+            .map_err(sqlx_error)?;
+        self.guard_write(tx).await
+    }
+
+    /// Run the write guard first in `tx`.
+    async fn guard_write(
+        &self,
+        mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    ) -> EventStoreResult<sqlx::Transaction<'static, sqlx::Postgres>> {
         if let Some(guard) = self.write_guard.as_ref() {
             if let Err(error) = guard.check(&mut tx).await {
                 let _ = tx.rollback().await;
@@ -581,6 +837,7 @@ impl PostgresEventStore {
         validate_audit_batch(aggregate_id, &new_events)?;
 
         let mut tx = self.begin_write().await?;
+        let mut inserted_ids: Vec<(Uuid, i64)> = Vec::new();
 
         let current_version: i64 = sqlx::query(
             "SELECT COALESCE(MAX(sequence), 0) AS v FROM events
@@ -590,9 +847,9 @@ impl PostgresEventStore {
         .bind(aggregate_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?
+        .map_err(sqlx_error)?
         .try_get("v")
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
         if let Some(expected) = version_check.version() {
             if current_version != expected {
@@ -646,13 +903,15 @@ impl PostgresEventStore {
             }
 
             let row = EventRow::from_event(event, signature_str, key_id_str);
-            sqlx::query(
+            let inserted = sqlx::query(
                 r#"INSERT INTO events
                     (event_id, aggregate_type, aggregate_id, sequence, event_type, payload,
                      "timestamp", actor_id, actor_session_id, source_ip, user_agent,
                      timestamp_utc_us, causation_id, correlation_id,
                      integrity_signature, integrity_key_id)
-                   VALUES ($1, $2, $3, $4, $5, $6::text::json, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"#,
+                   VALUES ($1, $2, $3, $4, $5, $6::text::json, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                   ON CONFLICT (aggregate_type, aggregate_id, sequence) DO NOTHING
+                   RETURNING id"#,
             )
             .bind(&row.event_id)
             .bind(&row.aggregate_type)
@@ -672,22 +931,261 @@ impl PostgresEventStore {
             .bind(&row.correlation_id)
             .bind(&row.integrity_signature)
             .bind(&row.integrity_key_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
-            if queue_publication {
-                sqlx::query("INSERT INTO event_publications (event_id) VALUES ($1)")
-                    .bind(event.event_id.to_string())
-                    .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
+            .await;
+            // A concurrent writer committed the same sequence after our version read: `ON
+            // CONFLICT DO NOTHING` returns no row, without the ERROR (and DETAIL and
+            // STATEMENT) a unique violation writes to the server log, which at high
+            // contention fills the log pipe and stalls every backend. The unique-violation
+            // branch is a fallback. Either way roll back the whole append, so none of its
+            // events persist, and re-read the committed head from the pool.
+            let won = match inserted {
+                Ok(Some(row)) => Some(row),
+                Ok(None) => None,
+                Err(error) if is_stream_sequence_conflict(&error) => None,
+                Err(error) => return Err(sqlx_error(error)),
+            };
+            let Some(row) = won else {
+                let _ = tx.rollback().await;
+                let actual = self
+                    .get_stream_version(aggregate_type, aggregate_id)
                     .await
-                    .map_err(|e| EventStoreError::database(e.to_string()))?;
+                    // Best effort: the conflicting row proves the head is at least one
+                    // past the version this writer read.
+                    .unwrap_or(current_version + 1);
+                return Err(EventStoreError::ConcurrencyConflict {
+                    aggregate_id: aggregate_id.to_string(),
+                    expected: version_check.version().unwrap_or(current_version),
+                    actual,
+                });
+            };
+            if queue_publication {
+                // The event is pending because it sits after its type's cursor; nothing is
+                // written for publication in this transaction.
+                let id: i64 = row.try_get("id").map_err(sqlx_error)?;
+                inserted_ids.push((event.event_id, id));
             }
         }
 
-        tx.commit()
+        // Once per process and type: make sure the cursor exists, in the append transaction,
+        // so a crash right after the commit cannot leave the event unpublished. `LEAST`
+        // keeps it below an uncommitted lower id of another process (that process's own
+        // seed moves it down too; the conflicting row lock orders the two).
+        let seed = queue_publication && self.publication.needs_seed(aggregate_type);
+        if let (true, Some((_, first))) = (seed, inserted_ids.first()) {
+            sqlx::query(
+                "INSERT INTO event_publication_cursors (aggregate_type, last_event_id) \
+                 VALUES ($1, $2) ON CONFLICT (aggregate_type) DO UPDATE \
+                 SET last_event_id = LEAST(event_publication_cursors.last_event_id, \
+                 EXCLUDED.last_event_id)",
+            )
+            .bind(aggregate_type)
+            .bind(first - 1)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+            .map_err(db_error)?;
+        }
+
+        tx.commit().await.map_err(sqlx_error)?;
+        if queue_publication {
+            self.publication.appended(aggregate_type, &inserted_ids);
+            if seed {
+                self.publication.seeded(aggregate_type);
+            }
+        }
         Ok(())
+    }
+
+    fn from_parts(pool: PgPool, integrity: Option<Arc<IntegrityConfig>>) -> Self {
+        PostgresEventStore {
+            pool,
+            integrity,
+            write_guard: None,
+            publication: Arc::default(),
+            unmoved: Arc::default(),
+            grace: DEFAULT_PUBLICATION_GRACE,
+            ack_flush: DEFAULT_ACK_FLUSH_INTERVAL,
+            schema_lock: None,
+        }
+    }
+
+    /// How [`Self::initialize_schema`] waits for another process's schema setup. Without
+    /// this, setup reads the limit from [`SCHEMA_LOCK_TIMEOUT_ENV`]
+    /// (`ARC_SCHEMA_LOCK_TIMEOUT_SECS`) when it starts: unset, empty or `0` waits with no
+    /// limit, warning every 30 s with the session that holds the lock.
+    pub fn with_schema_lock_policy(mut self, policy: SchemaLockPolicy) -> Self {
+        self.schema_lock = Some(policy);
+        self
+    }
+
+    /// How long a freshly appended event stays out of `pending_publications`
+    /// ([`DEFAULT_PUBLICATION_GRACE`] by default), so a relay does not redeliver an event
+    /// whose delivery is still running. Zero returns every pending event.
+    pub fn with_publication_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    /// How long acknowledgements may stay only in memory before a background flush persists
+    /// them in one transaction ([`DEFAULT_ACK_FLUSH_INTERVAL`] by default). Keep it below the
+    /// publication grace, or other processes' relays redeliver acknowledged events.
+    pub fn with_ack_flush_interval(mut self, interval: Duration) -> Self {
+        self.ack_flush = interval;
+        self
+    }
+
+    /// Persist buffered acknowledgements and advance their publication cursors now, in two
+    /// short write transactions, each with the write guard first. Commands never call it; a
+    /// background flush does. Call it before a process stops so nothing acknowledged is lost
+    /// (acknowledgements lost in a crash are only redelivered, never skipped).
+    ///
+    /// The first transaction writes the acknowledgements, without a table lock (it is skipped
+    /// when none are buffered). The second moves the cursors: READ COMMITTED, it locks
+    /// `events` before it reads, waiting at most 50 ms for the lock. When the lock is not
+    /// available (autovacuum, `CREATE INDEX CONCURRENTLY`, a long transaction that appended)
+    /// the move is skipped and the next flush retries it; the acknowledgements are already
+    /// committed, so delivered events are never pending again. `pending_publications` leaves
+    /// acknowledged events out either way, so the cursor only compacts.
+    pub async fn flush_publication_cursor(&self) -> EventStoreResult<()> {
+        self.flush_cursors(None).await.map(drop)
+    }
+
+    fn unmoved(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.unmoved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Flush (`only` one type, or every type with work) and return `only`'s cursor.
+    async fn flush_cursors(&self, only: Option<&str>) -> EventStoreResult<Option<i64>> {
+        let plans = self.publication.flush_types(only);
+        // Also the types whose earlier cursor move was skipped.
+        let skipped: BTreeSet<String> = {
+            let mut unmoved = self.unmoved();
+            match only {
+                Some(aggregate_type) => unmoved.take(aggregate_type).into_iter().collect(),
+                None => std::mem::take(&mut *unmoved),
+            }
+        };
+        if plans.is_empty() && skipped.is_empty() {
+            // Nothing to write: no lock, no transaction.
+            return match only {
+                Some(aggregate_type) => self.stored_cursor(aggregate_type).await,
+                None => Ok(None),
+            };
+        }
+        let mut only_cursor = None;
+        if !plans.is_empty() {
+            match self.persist_buffered_acks(&plans, only).await {
+                Ok(cursor) => only_cursor = cursor,
+                Err(error) => {
+                    self.unmoved().extend(skipped);
+                    return Err(error);
+                }
+            }
+        }
+        let mut types = skipped;
+        types.extend(plans);
+        match self.advance_cursors(&types, only).await {
+            Ok(Some(cursor)) => Ok(cursor),
+            Ok(None) => {
+                // The lock was not available: the acknowledgements are persisted, only the
+                // cursor move waits for the next flush.
+                self.unmoved().extend(types);
+                match (only, only_cursor) {
+                    (Some(aggregate_type), None) => self.stored_cursor(aggregate_type).await,
+                    (_, cursor) => Ok(cursor),
+                }
+            }
+            Err(error) => {
+                self.unmoved().extend(types);
+                Err(error)
+            }
+        }
+    }
+
+    /// Persist the buffered acknowledgements of `plans` in one short write transaction that
+    /// takes no table lock, then forget them in memory. Returns `only`'s cursor.
+    async fn persist_buffered_acks(
+        &self,
+        plans: &[String],
+        only: Option<&str>,
+    ) -> EventStoreResult<Option<i64>> {
+        let mut tx = self.begin_write().await?;
+        let mut outcome = FlushOutcome::default();
+        let mut only_cursor = None;
+        for aggregate_type in plans {
+            let cursor =
+                persist_acks(&mut tx, &self.publication, aggregate_type, &mut outcome).await?;
+            if only == Some(aggregate_type.as_str()) {
+                only_cursor = cursor;
+            }
+        }
+        tx.commit().await.map_err(db_error)?;
+        self.publication.flushed(&outcome);
+        Ok(only_cursor)
+    }
+
+    /// Move the cursors of `types` in a write transaction of their own that locks `events`
+    /// before it reads anything. Returns `only`'s cursor after the move, or `None` when the
+    /// lock was not available within the timeout.
+    ///
+    /// The transaction is READ COMMITTED whatever `default_transaction_isolation` says: the
+    /// lock waits for every in-flight append, and only a snapshot taken after it sees them.
+    /// Under REPEATABLE READ or SERIALIZABLE the snapshot would date from the first query (the
+    /// write guard's, say), an append committing while the lock waited would stay invisible,
+    /// and the cursor would move past it for good.
+    async fn advance_cursors(
+        &self,
+        types: &BTreeSet<String>,
+        only: Option<&str>,
+    ) -> EventStoreResult<Option<Option<i64>>> {
+        let mut tx = self.begin_write().await?;
+        // Appends wait for these few statements, so none with a lower id commits after the
+        // cursor passed it (BIGSERIAL ids commit out of order otherwise). The lock wait is
+        // bounded: queued behind autovacuum, VACUUM/ANALYZE or CREATE INDEX CONCURRENTLY, the
+        // move gives up (appends queued behind it go on) and the next flush retries it.
+        sqlx::query(FLUSH_LOCK_TIMEOUT)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        if let Err(error) = sqlx::query("LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+        {
+            let _ = tx.rollback().await;
+            if is_lock_unavailable(&error) {
+                tracing::warn!(
+                    %error,
+                    "publication cursor move skipped: `events` is locked; acknowledgements are persisted and the next flush moves the cursor"
+                );
+                return Ok(None);
+            }
+            return Err(db_error(error));
+        }
+        let mut only_cursor = None;
+        for aggregate_type in types {
+            let cursor = advance_cursor(&mut tx, aggregate_type).await?;
+            if only == Some(aggregate_type.as_str()) {
+                only_cursor = cursor;
+            }
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(Some(only_cursor))
+    }
+
+    /// The type's committed cursor, read without a lock. A missing row lets the next durable
+    /// append reseed it.
+    async fn stored_cursor(&self, aggregate_type: &str) -> EventStoreResult<Option<i64>> {
+        let cursor = sqlx::query_scalar::<_, i64>(
+            "SELECT last_event_id FROM event_publication_cursors WHERE aggregate_type = $1",
+        )
+        .bind(aggregate_type)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        if cursor.is_none() {
+            self.publication.unseed(aggregate_type);
+        }
+        Ok(cursor)
     }
 
     /// Build a store from a Postgres connection URL, creating a small pool.
@@ -697,11 +1195,7 @@ impl PostgresEventStore {
             .connect(database_url)
             .await
             .map_err(|e| EventStoreError::database(format!("Failed to create pool: {}", e)))?;
-        Ok(PostgresEventStore {
-            pool,
-            integrity: None,
-            write_guard: None,
-        })
+        Ok(PostgresEventStore::from_parts(pool, None))
     }
 
     /// Build a store from a Postgres connection URL with an integrity key.
@@ -715,14 +1209,13 @@ impl PostgresEventStore {
             .connect(database_url)
             .await
             .map_err(|e| EventStoreError::database(format!("Failed to create pool: {}", e)))?;
-        Ok(PostgresEventStore {
+        Ok(PostgresEventStore::from_parts(
             pool,
-            integrity: Some(Arc::new(IntegrityConfig {
+            Some(Arc::new(IntegrityConfig {
                 chain: Arc::new(HmacSha256Chain::new(key).map_err(EventStoreError::from)?),
                 key_id: key_id.into(),
             })),
-            write_guard: None,
-        })
+        ))
     }
 
     /// Build a store from an existing pool. Lets tests share one pool with the
@@ -730,11 +1223,7 @@ impl PostgresEventStore {
     /// 0.9 facade re-exports as `sqlx::PgPool`, so a pool built by an application
     /// on `sqlx` 0.9 can be passed straight in.
     pub fn with_pool(pool: PgPool) -> Self {
-        PostgresEventStore {
-            pool,
-            integrity: None,
-            write_guard: None,
-        }
+        PostgresEventStore::from_parts(pool, None)
     }
 
     /// Build a store from an existing pool and an integrity key.
@@ -743,14 +1232,13 @@ impl PostgresEventStore {
         key: impl Into<Vec<u8>>,
         key_id: impl Into<String>,
     ) -> EventStoreResult<Self> {
-        Ok(PostgresEventStore {
+        Ok(PostgresEventStore::from_parts(
             pool,
-            integrity: Some(Arc::new(IntegrityConfig {
+            Some(Arc::new(IntegrityConfig {
                 chain: Arc::new(HmacSha256Chain::new(key).map_err(EventStoreError::from)?),
                 key_id: key_id.into(),
             })),
-            write_guard: None,
-        })
+        ))
     }
 
     /// Borrow the underlying pool (e.g. to construct a read-model store that
@@ -761,22 +1249,36 @@ impl PostgresEventStore {
 
     /// Create the `events` and `snapshots` tables and their indexes if absent.
     /// Idempotent; safe to call on every startup, and from several processes at
-    /// once: they take turns under a session advisory lock.
+    /// once: they take turns under a session advisory lock ([`EVENTS_SCHEMA_LOCK`]), on a
+    /// connection that never returns to the pool, so a setup cut off by a startup timeout
+    /// releases the lock with its session.
     ///
     /// Against an up-to-date schema it reads the catalog and changes nothing,
     /// so it does not block appends. When `idx_events_aggregate` is missing,
     /// has the `(aggregate_id, sequence)` shape of databases created before 0.6, or
     /// is INVALID, it is rebuilt with `CREATE INDEX CONCURRENTLY`: appends
     /// continue, but the build waits for transactions already open on the
-    /// database to finish. A database from before 0.6 also has its old unique
-    /// constraint `events_aggregate_id_sequence_key` replaced, which takes an
+    /// database to finish. The relay's `idx_events_type_id` is built the same way
+    /// when it is missing or INVALID. A database from before 0.6 also has its old
+    /// unique constraint `events_aggregate_id_sequence_key` replaced, which takes an
     /// ACCESS EXCLUSIVE lock on `events` and blocks reads and writes while the
     /// new unique index builds; that happens once.
     ///
+    /// While another process holds that lock, setup waits under the
+    /// [schema lock policy](Self::with_schema_lock_policy): by default with no limit, logging
+    /// a warning every 30 s that names the holder (pid, `application_name`, state, how long,
+    /// its query). With a limit (`ARC_SCHEMA_LOCK_TIMEOUT_SECS`), a longer wait is an error
+    /// naming the holder.
+    ///
     /// # Errors
     ///
-    /// A database error from any of the DDL statements.
+    /// A database error, an invalid `ARC_SCHEMA_LOCK_TIMEOUT_SECS` (when no policy was set),
+    /// or a wait past the limit.
     pub async fn initialize_schema(&self) -> EventStoreResult<()> {
+        let policy = match self.schema_lock {
+            Some(policy) => policy,
+            None => SchemaLockPolicy::from_env()?,
+        };
         // A connection of its own, outside the pool: the advisory lock belongs to
         // its session, and `CONCURRENTLY` needs statements run outside a
         // transaction. If this future is dropped mid-way, the connection closes;
@@ -785,7 +1287,7 @@ impl PostgresEventStore {
         // has finished.
         let mut conn = self.pool.acquire().await.map_err(db_error)?.detach();
         let initialized = async {
-            acquire_schema_lock(&mut conn).await?;
+            schema_lock::acquire(&mut conn, EVENTS_SCHEMA_LOCK, policy).await?;
             initialize_locked(&mut conn).await
         }
         .await;
@@ -839,7 +1341,7 @@ impl PostgresEventStore {
         .bind(before_sequence)
         .fetch_optional(&mut **executor)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
         match row {
             Some(r) => {
@@ -1074,7 +1576,7 @@ impl PostgresEventStore {
         .bind(before_sequence)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
         match row {
             Some(r) => {
@@ -1141,27 +1643,49 @@ impl EventStore for PostgresEventStore {
         .await
     }
 
+    /// Events of the type after its cursor without an acknowledgement, in append order,
+    /// stopping at the first one inside the grace window. Flushes this process's buffered
+    /// acknowledgements of the type first.
     async fn pending_publications(
         &self,
         aggregate_type: &str,
         limit: usize,
     ) -> EventStoreResult<Vec<Event>> {
-        let identities = sqlx::query("SELECT e.aggregate_type, e.aggregate_id, e.sequence FROM event_publications p JOIN events e ON e.event_id = p.event_id WHERE e.aggregate_type = $1 ORDER BY e.id LIMIT $2")
-            .bind(aggregate_type).bind(limit.min(1000) as i64)
-            .fetch_all(&self.pool).await.map_err(|e| EventStoreError::database(e.to_string()))?;
-        let mut pending = Vec::with_capacity(identities.len());
-        for identity in identities {
-            let aggregate_type: String = identity
-                .try_get("aggregate_type")
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
-            let aggregate_id: String = identity
-                .try_get("aggregate_id")
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
-            let sequence: i64 = identity
-                .try_get("sequence")
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+        // A failed flush (its lock timed out) must not stop the relay: read the committed
+        // cursor instead. Acknowledgements still buffered only mean some events are
+        // delivered again (at least once).
+        let cursor = match self.flush_cursors(Some(aggregate_type)).await {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                tracing::warn!(%error, %aggregate_type, "publication flush failed; relaying from the stored cursor");
+                self.stored_cursor(aggregate_type).await?
+            }
+        };
+        let Some(cursor) = cursor else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query(
+            "SELECT e.aggregate_id, e.sequence, e.timestamp_utc_us FROM events e \
+             WHERE e.aggregate_type = $1 AND e.id > $2 AND NOT EXISTS \
+             (SELECT 1 FROM event_publication_acks a WHERE a.id = e.id) \
+             ORDER BY e.id LIMIT $3",
+        )
+        .bind(aggregate_type)
+        .bind(cursor)
+        .bind(limit.min(1000) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        let mut pending = Vec::with_capacity(rows.len());
+        for row in rows {
+            let aggregate_id: String = row.try_get("aggregate_id").map_err(db_error)?;
+            let sequence: i64 = row.try_get("sequence").map_err(db_error)?;
+            let stamped: i64 = row.try_get("timestamp_utc_us").map_err(db_error)?;
+            if arc_core::publication::in_grace_window(stamped, self.grace) {
+                break;
+            }
             let event = self
-                .load_event(&aggregate_type, &aggregate_id, sequence)
+                .load_event(aggregate_type, &aggregate_id, sequence)
                 .await?
                 .ok_or_else(|| {
                     EventStoreError::other("queued event is missing from authoritative store")
@@ -1172,24 +1696,43 @@ impl EventStore for PostgresEventStore {
     }
 
     async fn acknowledge_publication(&self, event_id: Uuid) -> EventStoreResult<()> {
-        let query = sqlx::query("DELETE FROM event_publications WHERE event_id = $1")
-            .bind(event_id.to_string());
-        if self.write_guard.is_none() {
-            query
-                .execute(&self.pool)
-                .await
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
-            return Ok(());
+        self.acknowledge_publications(&[event_id]).await
+    }
+
+    /// Buffers the acknowledgements in memory and schedules a batched background flush.
+    /// Writes nothing on the caller's path.
+    async fn acknowledge_publications(&self, event_ids: &[Uuid]) -> EventStoreResult<()> {
+        let unknown: Vec<String> = event_ids
+            .iter()
+            .filter(|id| !self.publication.acknowledge_stashed(**id))
+            .map(Uuid::to_string)
+            .collect();
+        if !unknown.is_empty() {
+            // Appended by another process (or before a restart): look up type and id.
+            let rows =
+                sqlx::query("SELECT aggregate_type, id FROM events WHERE event_id = ANY($1)")
+                    .bind(&unknown)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(db_error)?;
+            for row in rows {
+                self.publication.acknowledge(
+                    row.try_get("aggregate_type").map_err(db_error)?,
+                    row.try_get("id").map_err(db_error)?,
+                );
+            }
         }
-        let mut tx = self.begin_write().await?;
-        query
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+        let store = self.clone();
+        arc_core::publication::schedule_ack_flush(&self.publication, self.ack_flush, move || {
+            let store = store.clone();
+            async move { store.flush_publication_cursor().await }
+        })
+        .await;
         Ok(())
+    }
+
+    async fn flush_publications(&self) -> EventStoreResult<()> {
+        self.flush_publication_cursor().await
     }
 
     async fn load(&self, aggregate_id: &str) -> EventStoreResult<Vec<Event>> {
@@ -1212,15 +1755,11 @@ impl EventStore for PostgresEventStore {
     ) -> EventStoreResult<Option<Event>> {
         // The target event and the predecessor signature must come from one
         // database snapshot so integrity verification cannot mix revisions.
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+        let mut tx = self.pool.begin().await.map_err(sqlx_error)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *tx)
             .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+            .map_err(sqlx_error)?;
 
         let row = sqlx::query(
             "SELECT *, payload::text AS payload_text FROM events
@@ -1231,7 +1770,7 @@ impl EventStore for PostgresEventStore {
         .bind(sequence)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
         let event = match row {
             Some(row) => {
@@ -1256,9 +1795,7 @@ impl EventStore for PostgresEventStore {
             None => None,
         };
 
-        tx.commit()
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+        tx.commit().await.map_err(sqlx_error)?;
         Ok(event)
     }
 
@@ -1274,7 +1811,7 @@ impl EventStore for PostgresEventStore {
         .bind(from_sequence)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
         let event_rows: Vec<EventRow> = rows
             .iter()
@@ -1283,11 +1820,7 @@ impl EventStore for PostgresEventStore {
 
         match self.integrity.as_ref() {
             Some(integrity) => {
-                let mut tx = self
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|e| EventStoreError::database(e.to_string()))?;
+                let mut tx = self.pool.begin().await.map_err(sqlx_error)?;
                 let previous = self
                     .previous_signature_for_aggregate(&mut tx, None, aggregate_id, from_sequence)
                     .await?;
@@ -1317,7 +1850,7 @@ impl EventStore for PostgresEventStore {
         .bind(from_sequence)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
         let event_rows: Vec<EventRow> = rows
             .iter()
@@ -1326,11 +1859,7 @@ impl EventStore for PostgresEventStore {
 
         match self.integrity.as_ref() {
             Some(integrity) => {
-                let mut tx = self
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|e| EventStoreError::database(e.to_string()))?;
+                let mut tx = self.pool.begin().await.map_err(sqlx_error)?;
                 let previous = self
                     .previous_signature_for_aggregate(
                         &mut tx,
@@ -1356,7 +1885,7 @@ impl EventStore for PostgresEventStore {
         .bind(from_position)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
         let event_rows: Vec<EventRow> = rows
             .iter()
@@ -1435,9 +1964,9 @@ impl EventStore for PostgresEventStore {
         .bind(aggregate_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?
+        .map_err(sqlx_error)?
         .try_get("v")
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
         Ok(version)
     }
 
@@ -1454,13 +1983,41 @@ impl EventStore for PostgresEventStore {
         .bind(aggregate_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?
+        .map_err(sqlx_error)?
         .try_get("v")
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
         Ok(version)
     }
 
+    /// With an integrity key the stored state carries a MAC bound to the event
+    /// signature at `snapshot.version` (see `arc_core::integrity::seal_snapshot`).
     async fn save_snapshot(&self, snapshot: &Snapshot) -> EventStoreResult<()> {
+        let sealed;
+        let snapshot = match self.integrity.as_ref() {
+            Some(integrity) => {
+                let signature = self
+                    .event_signature_at(
+                        &snapshot.aggregate_type,
+                        &snapshot.aggregate_id,
+                        snapshot.version,
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        EventStoreError::from(IntegrityError::BrokenAt {
+                            aggregate_id: snapshot.aggregate_id.clone(),
+                            sequence: snapshot.version,
+                        })
+                    })?;
+                sealed = seal_snapshot(
+                    integrity.chain.as_ref(),
+                    &integrity.key_id,
+                    snapshot,
+                    &signature,
+                )?;
+                &sealed
+            }
+            None => snapshot,
+        };
         // One snapshot per aggregate: replace in place rather than accumulating
         // stale versions.
         let query = sqlx::query(
@@ -1469,7 +2026,8 @@ impl EventStore for PostgresEventStore {
                ON CONFLICT (aggregate_type, aggregate_id) DO UPDATE
                  SET version = EXCLUDED.version,
                      state = EXCLUDED.state,
-                     created_at = EXCLUDED.created_at"#,
+                     created_at = EXCLUDED.created_at
+                 WHERE snapshots.version <= EXCLUDED.version"#,
         )
         .bind(&snapshot.aggregate_id)
         .bind(&snapshot.aggregate_type)
@@ -1477,56 +2035,17 @@ impl EventStore for PostgresEventStore {
         .bind(&snapshot.state)
         .bind(snapshot.created_at as i64);
         if self.write_guard.is_none() {
-            query
-                .execute(&self.pool)
-                .await
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+            query.execute(&self.pool).await.map_err(sqlx_error)?;
             return Ok(());
         }
         let mut tx = self.begin_write().await?;
-        query
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+        query.execute(&mut *tx).await.map_err(sqlx_error)?;
+        tx.commit().await.map_err(sqlx_error)?;
         Ok(())
     }
 
     async fn load_snapshot(&self, aggregate_id: &str) -> EventStoreResult<Option<Snapshot>> {
-        let row = sqlx::query(
-            "SELECT aggregate_id, aggregate_type, version, state, created_at \
-             FROM snapshots WHERE aggregate_id = $1",
-        )
-        .bind(aggregate_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
-
-        match row {
-            Some(r) => {
-                let created_at: i64 = r
-                    .try_get("created_at")
-                    .map_err(|e| EventStoreError::database(e.to_string()))?;
-                Ok(Some(Snapshot {
-                    aggregate_id: r
-                        .try_get("aggregate_id")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    aggregate_type: r
-                        .try_get("aggregate_type")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    version: r
-                        .try_get("version")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    state: r
-                        .try_get("state")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    created_at: created_at as u64,
-                }))
-            }
-            None => Ok(None),
-        }
+        self.read_snapshot(None, aggregate_id).await
     }
 
     async fn load_snapshot_for(
@@ -1534,39 +2053,93 @@ impl EventStore for PostgresEventStore {
         aggregate_type: &str,
         aggregate_id: &str,
     ) -> EventStoreResult<Option<Snapshot>> {
+        self.read_snapshot(Some(aggregate_type), aggregate_id).await
+    }
+}
+
+impl PostgresEventStore {
+    /// Stored integrity signature of the event at exactly `sequence`.
+    async fn event_signature_at(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        sequence: i64,
+    ) -> EventStoreResult<Option<EventSignature>> {
+        let row = sqlx::query(
+            "SELECT integrity_signature, integrity_key_id FROM events
+             WHERE aggregate_type = $1 AND aggregate_id = $2 AND sequence = $3",
+        )
+        .bind(aggregate_type)
+        .bind(aggregate_id)
+        .bind(sequence)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sqlx_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let signature: Option<String> = row.try_get("integrity_signature").map_err(sqlx_error)?;
+        let key_id: Option<String> = row.try_get("integrity_key_id").map_err(sqlx_error)?;
+        match (signature, key_id) {
+            (Some(signature), Some(_)) => Ok(Some(EventSignature(signature))),
+            _ => Err(EventStoreError::from(IntegrityError::BrokenAt {
+                aggregate_id: aggregate_id.to_string(),
+                sequence,
+            })),
+        }
+    }
+
+    /// Load one snapshot row. With an integrity key, a snapshot whose MAC does
+    /// not verify against the event chain is treated as absent (→ replay).
+    async fn read_snapshot(
+        &self,
+        aggregate_type: Option<&str>,
+        aggregate_id: &str,
+    ) -> EventStoreResult<Option<Snapshot>> {
         let row = sqlx::query(
             "SELECT aggregate_id, aggregate_type, version, state, created_at
-             FROM snapshots WHERE aggregate_type = $1 AND aggregate_id = $2",
+             FROM snapshots
+             WHERE ($1::text IS NULL OR aggregate_type = $1) AND aggregate_id = $2
+             LIMIT 1",
         )
         .bind(aggregate_type)
         .bind(aggregate_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        .map_err(sqlx_error)?;
 
-        match row {
-            Some(row) => {
-                let created_at: i64 = row
-                    .try_get("created_at")
-                    .map_err(|e| EventStoreError::database(e.to_string()))?;
-                Ok(Some(Snapshot {
-                    aggregate_id: row
-                        .try_get("aggregate_id")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    aggregate_type: row
-                        .try_get("aggregate_type")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    version: row
-                        .try_get("version")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    state: row
-                        .try_get("state")
-                        .map_err(|e| EventStoreError::database(e.to_string()))?,
-                    created_at: created_at as u64,
-                }))
-            }
-            None => Ok(None),
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let map = sqlx_error;
+        let created_at: i64 = row.try_get("created_at").map_err(map)?;
+        let snapshot = Snapshot {
+            aggregate_id: row.try_get("aggregate_id").map_err(map)?,
+            aggregate_type: row.try_get("aggregate_type").map_err(map)?,
+            version: row.try_get("version").map_err(map)?,
+            state: row.try_get("state").map_err(map)?,
+            created_at: created_at as u64,
+        };
+        let Some(integrity) = self.integrity.as_ref() else {
+            return Ok(Some(snapshot));
+        };
+        let signature = match self
+            .event_signature_at(
+                &snapshot.aggregate_type,
+                &snapshot.aggregate_id,
+                snapshot.version,
+            )
+            .await
+        {
+            Ok(Some(signature)) => signature,
+            Ok(None) | Err(EventStoreError::Integrity { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let opened = open_sealed_snapshot(integrity.chain.as_ref(), snapshot, &signature);
+        if opened.is_none() {
+            tracing::warn!("snapshot failed integrity verification; replaying events");
         }
+        Ok(opened)
     }
 }
 
@@ -1586,14 +2159,20 @@ mod tests {
 
     async fn setup_test_store() -> Option<PostgresEventStore> {
         let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").ok()?;
-        let store = PostgresEventStore::new(&url).await.unwrap();
+        let store = PostgresEventStore::new(&url)
+            .await
+            .unwrap()
+            .with_publication_grace(std::time::Duration::ZERO);
         store.initialize_schema().await.unwrap();
 
         // Clean start for each test
-        sqlx::query("TRUNCATE event_publications, events RESTART IDENTITY")
-            .execute(store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "TRUNCATE event_publications, event_publication_cursors, event_publication_acks, \
+             events RESTART IDENTITY",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
         sqlx::query("TRUNCATE snapshots")
             .execute(store.pool())
             .await
@@ -1609,10 +2188,13 @@ mod tests {
             .unwrap();
         store.initialize_schema().await.unwrap();
 
-        sqlx::query("TRUNCATE event_publications, events RESTART IDENTITY")
-            .execute(store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "TRUNCATE event_publications, event_publication_cursors, event_publication_acks, \
+             events RESTART IDENTITY",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
         sqlx::query("TRUNCATE snapshots")
             .execute(store.pool())
             .await
@@ -1642,7 +2224,7 @@ mod tests {
         .with_audit(AuditMetadata::test_default())
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct NumericCommand {
         aggregate_id: String,
         payload: serde_json::Value,
@@ -1654,7 +2236,7 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
     struct NumericAggregate {
         version: i64,
     }
@@ -1775,12 +2357,15 @@ mod tests {
             .append_to_with_publication("Product", "recover", VersionCheck::New, vec![other])
             .await
             .unwrap();
+        // The append transactions seeded the cursors. The process stops right after the
+        // commit, before any flush or publication attempt (the crash window).
         store.pool().close().await;
         drop(store);
         let reopened =
             PostgresEventStore::new(&env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap())
                 .await
-                .unwrap();
+                .unwrap()
+                .with_publication_grace(std::time::Duration::ZERO);
         assert!(reopened
             .pending_publications("User", 0)
             .await
@@ -1820,6 +2405,82 @@ mod tests {
             1
         );
         assert_eq!(*bus.delivered.lock().unwrap(), vec![event.clone(), event]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_older_snapshot_never_replaces_newer() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        store
+            .save_snapshot(&Snapshot::new("ordered", "User", 9, json!({ "v": 9 })))
+            .await
+            .unwrap();
+        store
+            .save_snapshot(&Snapshot::new("ordered", "User", 4, json!({ "v": 4 })))
+            .await
+            .unwrap();
+        let loaded = store
+            .load_snapshot_for("User", "ordered")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.version, 9);
+        assert_eq!(loaded.state, json!({ "v": 9 }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_integrity_snapshot_is_sealed_and_tamper_is_ignored() {
+        let Some(store) = setup_integrity_test_store().await else {
+            return;
+        };
+        let event = stamped_event("User", "sealed", 1, "Created", json!({}));
+        store
+            .append_request(arc_core::event_store::AppendRequest {
+                aggregate_type: "User",
+                aggregate_id: "sealed",
+                version_check: VersionCheck::New,
+                events: vec![event],
+                snapshot: Some(Snapshot::new(
+                    "sealed",
+                    "User",
+                    1,
+                    json!({ "revision": 1, "state": { "b": 1.5, "a": [1, 2] } }),
+                )),
+                queue_publication: false,
+            })
+            .await
+            .unwrap();
+        let loaded = store
+            .load_snapshot_for("User", "sealed")
+            .await
+            .unwrap()
+            .expect("sealed snapshot verifies after a JSONB round trip");
+        assert_eq!(
+            loaded.state,
+            json!({ "revision": 1, "state": { "b": 1.5, "a": [1, 2] } })
+        );
+        sqlx::query(
+            "UPDATE snapshots SET state = jsonb_set(state, '{state,b}', '99') WHERE aggregate_id = 'sealed'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            store.load_snapshot_for("User", "sealed").await.unwrap(),
+            None
+        );
+        assert!(store
+            .save_snapshot(&Snapshot::new(
+                "sealed",
+                "User",
+                9,
+                json!({ "revision": 1, "state": {} })
+            ))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -2167,6 +2828,81 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn lock_timeout_is_transient_and_the_command_bus_retries_it() {
+        use sqlx::Connection;
+        use std::time::Duration;
+
+        let Some(_base) = setup_test_store().await else {
+            return;
+        };
+        let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap();
+        // Every store connection gives up on a lock after 50 ms (55P03).
+        let options = PgConnectOptions::from_str(&url)
+            .unwrap()
+            .options([("lock_timeout", "50ms")]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let store = PostgresEventStore::with_pool(pool);
+
+        // Another session holds a lock that blocks inserts (reads still run).
+        let mut holder = sqlx::PgConnection::connect(&url).await.unwrap();
+        for statement in ["BEGIN", "LOCK TABLE events IN SHARE MODE"] {
+            sqlx::query(statement).execute(&mut holder).await.unwrap();
+        }
+        let error = store
+            .append_to(
+                "Numeric",
+                "lock-timeout",
+                VersionCheck::New,
+                vec![stamped_event(
+                    "Numeric",
+                    "lock-timeout",
+                    1,
+                    "Created",
+                    json!({}),
+                )],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.is_transient(), "{error:?}");
+        assert!(error.to_string().contains("lock"), "{error}");
+
+        // The bus retries until the lock is released.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+            holder.close().await.unwrap();
+        });
+        let bus = CommandBus::<NumericAggregate>::new(
+            Box::new(store.clone()),
+            Box::new(InProcessEventBus::new()),
+        );
+        let events = bus
+            .dispatch(
+                NumericCommand {
+                    aggregate_id: "lock-timeout".into(),
+                    payload: json!({"n": 1}),
+                },
+                CommandContext::system(),
+            )
+            .await
+            .unwrap();
+        release.await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            store
+                .get_stream_version("Numeric", "lock-timeout")
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn test_live_jsonb_upgrade_preserves_signature_and_migration_is_repeatable() {
         let Some(store) = setup_integrity_test_store().await else {
             return;
@@ -2312,6 +3048,78 @@ mod tests {
                 .await,
             Err(EventStoreError::Integrity { .. })
         ));
+    }
+
+    // The unique-key upgrade looks up constraints on this search path's `events` only: with a
+    // current `events` in one schema and a pre-stream-scoping one in another, each ends with the
+    // stream key alone (by name, one schema's constraint used to hide or break the other's).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_unique_key_upgrade_scopes_events_by_search_path() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap();
+        let legacy = format!("arc_old_key_{}", std::process::id());
+        let current = format!("arc_new_key_{}", std::process::id());
+        let mut stores = Vec::new();
+        for schema in [&legacy, &current] {
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE"
+            )))
+            .execute(store.pool())
+            .await
+            .unwrap();
+            sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let options = PgConnectOptions::from_str(&url)
+                .unwrap()
+                .options([("search_path", schema.as_str())]);
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let schema_store = PostgresEventStore::with_pool(pool);
+            schema_store.initialize_schema().await.unwrap();
+            stores.push(schema_store);
+        }
+        for statement in [
+            "ALTER TABLE events DROP CONSTRAINT events_aggregate_type_aggregate_id_sequence_key",
+            "ALTER TABLE events ADD CONSTRAINT events_aggregate_id_sequence_key \
+             UNIQUE (aggregate_id, sequence)",
+        ] {
+            sqlx::query(statement)
+                .execute(stores[0].pool())
+                .await
+                .unwrap();
+        }
+
+        // The current schema first: it must not try to drop the legacy schema's key.
+        stores[1].initialize_schema().await.unwrap();
+        stores[0].initialize_schema().await.unwrap();
+        for (schema, schema_store) in [&legacy, &current].into_iter().zip(&stores) {
+            let keys: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint \
+                 WHERE conrelid = '{schema}.events'::regclass AND contype = 'u'"
+            )))
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                keys, "events_aggregate_type_aggregate_id_sequence_key,events_event_id_key",
+                "{schema}"
+            );
+            schema_store.pool().close().await;
+        }
+        for schema in [&legacy, &current] {
+            sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2718,7 +3526,7 @@ mod tests {
             let txid: i64 = sqlx::query_scalar("SELECT txid_current()")
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(sqlx_error)?;
             self.txids.lock().unwrap().push(txid);
             if self.insert_marker {
                 sqlx::query(AssertSqlSafe(format!(
@@ -2726,7 +3534,7 @@ mod tests {
                 )))
                 .execute(&mut *conn)
                 .await
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(sqlx_error)?;
             }
             Ok(())
         }
@@ -2746,7 +3554,7 @@ mod tests {
             )))
             .fetch_one(&mut *conn)
             .await
-            .map_err(|e| EventStoreError::database(e.to_string()))?;
+            .map_err(sqlx_error)?;
             self.locked.send(()).unwrap();
             self.release.lock().await.recv().await;
             Ok(())
@@ -2791,6 +3599,830 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_durable_appends_write_no_publication_rows_and_acks_are_batched() {
+        let Some(base) = setup_test_store().await else {
+            return;
+        };
+        let writes = Arc::new(AtomicUsize::new(0));
+        let store = base
+            .clone()
+            .with_write_guard(Arc::new(CountingGuard(writes.clone())))
+            .with_ack_flush_interval(std::time::Duration::from_secs(3600));
+        let first = stamped_event("User", "batch", 1, "Created", json!({}));
+        store
+            .append_to_with_publication("User", "batch", VersionCheck::New, vec![first.clone()])
+            .await
+            .unwrap();
+        // The append seeded the cursor in its own transaction.
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let cursor = || async {
+            sqlx::query_scalar::<_, i64>("SELECT last_event_id FROM event_publication_cursors")
+                .fetch_one(base.pool())
+                .await
+                .unwrap()
+        };
+        assert_eq!(cursor().await, 0);
+
+        let mut ids = vec![first.event_id];
+        for sequence in 2..=6 {
+            let event = stamped_event("User", "batch", sequence, "Changed", json!({}));
+            ids.push(event.event_id);
+            store
+                .append_to_with_publication(
+                    "User",
+                    "batch",
+                    VersionCheck::Expected(sequence - 1),
+                    vec![event],
+                )
+                .await
+                .unwrap();
+            store
+                .acknowledge_publication(*ids.last().unwrap())
+                .await
+                .unwrap();
+        }
+        store.acknowledge_publication(first.event_id).await.unwrap();
+        // One write transaction per append, nothing else; no publication rows yet.
+        assert_eq!(writes.load(Ordering::SeqCst), 6);
+        assert_eq!(count_rows(base.pool(), "event_publication_acks").await, 0);
+        assert_eq!(count_rows(base.pool(), "event_publications").await, 0);
+        assert_eq!(cursor().await, 0);
+
+        // One flush persists all six and moves the cursor past them: two write
+        // transactions (the acknowledgements, then the cursor move).
+        store.flush_publication_cursor().await.unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 8);
+        assert_eq!(cursor().await, 6);
+        assert_eq!(count_rows(base.pool(), "event_publication_acks").await, 0);
+        assert!(store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_crash_after_first_commit_still_relays_from_another_process() {
+        use arc_core::publication::relay_pending_publications;
+        let Some(a) = setup_test_store().await else {
+            return;
+        };
+        let event =
+            stamped_event("Order", "o1", 1, "Placed", json!({})).with_stored_timestamp_precision();
+        a.append_to_with_publication("Order", "o1", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+        // The process dies right after the commit: no flush, no publication.
+        a.pool().close().await;
+        drop(a);
+        let b = PostgresEventStore::new(&env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap()
+            .with_publication_grace(std::time::Duration::ZERO);
+        let bus = PublicationBus::default();
+        assert_eq!(
+            relay_pending_publications(&b, &bus, "Order", 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(*bus.delivered.lock().unwrap(), vec![event]);
+        b.pool().close().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_seeds_from_two_processes_keep_the_lowest_cursor() {
+        let Some(a) = setup_test_store().await else {
+            return;
+        };
+        let b = PostgresEventStore::new(&env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap()
+            .with_publication_grace(std::time::Duration::ZERO);
+        // B's first durable append (higher id) commits after A's; the cursor stays below A's.
+        a.append_to_with_publication(
+            "Order",
+            "o1",
+            VersionCheck::New,
+            vec![stamped_event("Order", "o1", 1, "Placed", json!({}))],
+        )
+        .await
+        .unwrap();
+        b.append_to_with_publication(
+            "Order",
+            "o2",
+            VersionCheck::New,
+            vec![stamped_event("Order", "o2", 1, "Placed", json!({}))],
+        )
+        .await
+        .unwrap();
+        let cursor: i64 = sqlx::query_scalar("SELECT last_event_id FROM event_publication_cursors")
+            .fetch_one(a.pool())
+            .await
+            .unwrap();
+        assert_eq!(cursor, 0);
+        assert_eq!(b.pending_publications("Order", 10).await.unwrap().len(), 2);
+        b.pool().close().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_flush_persists_acks_under_a_held_lock_and_moves_the_cursor_later() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let event = stamped_event("User", "lock", 1, "Created", json!({}));
+        store
+            .append_to_with_publication("User", "lock", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+        let store = store.with_ack_flush_interval(std::time::Duration::from_secs(3600));
+        store.acknowledge_publication(event.event_id).await.unwrap();
+        let cursor_before = store.stored_cursor("User").await.unwrap();
+
+        // What autovacuum or CREATE INDEX CONCURRENTLY holds: it conflicts with the flush's
+        // lock, not with appends.
+        let mut vacuum = store.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE events IN SHARE UPDATE EXCLUSIVE MODE")
+            .execute(&mut *vacuum)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        // The acknowledgement is persisted without the lock; only the cursor move is skipped.
+        store.flush_publication_cursor().await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!store.publication.has_unpersisted());
+        assert_eq!(count_rows(store.pool(), "event_publication_acks").await, 1);
+        assert_eq!(store.stored_cursor("User").await.unwrap(), cursor_before);
+        // Appends are not blocked meanwhile.
+        store
+            .append_to(
+                "User",
+                "other",
+                VersionCheck::New,
+                vec![stamped_event("User", "other", 1, "Created", json!({}))],
+            )
+            .await
+            .unwrap();
+        vacuum.rollback().await.unwrap();
+
+        // The next flush moves the skipped cursor and prunes the acknowledgement it passed.
+        store.flush_publication_cursor().await.unwrap();
+        assert!(store.stored_cursor("User").await.unwrap() > cursor_before);
+        assert_eq!(count_rows(store.pool(), "event_publication_acks").await, 0);
+        let pending = store.pending_publications("User", 10).await.unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "only the non-durable append after the cursor"
+        );
+        assert_eq!(pending[0].aggregate_id, "other");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_repeatable_read_default_does_not_move_the_cursor_past_an_uncommitted_append()
+    {
+        let Some(base) = setup_test_store().await else {
+            return;
+        };
+        // Every transaction of this store's connections defaults to REPEATABLE READ, as a
+        // database or role setting can make it.
+        let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap();
+        let pool = PgPoolOptions::new()
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+                        .execute(conn)
+                        .await
+                        .map(drop)
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        let store = PostgresEventStore::with_pool(pool)
+            .with_publication_grace(std::time::Duration::ZERO)
+            .with_ack_flush_interval(std::time::Duration::from_secs(3600));
+
+        let first = stamped_event("User", "first", 1, "Created", json!({}));
+        store
+            .append_to_with_publication("User", "first", VersionCheck::New, vec![first.clone()])
+            .await
+            .unwrap();
+        store.acknowledge_publication(first.event_id).await.unwrap();
+
+        // An append that has its id but has not committed yet.
+        let held_pool = separate_pool().await;
+        let mut held = held_pool.begin().await.unwrap();
+        let held_id: i64 = sqlx::query_scalar(
+            "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, \
+             payload, \"timestamp\", actor_id, actor_session_id, source_ip, user_agent, \
+             timestamp_utc_us, causation_id, correlation_id) \
+             SELECT $1, aggregate_type, 'held', 1, event_type, payload, \"timestamp\", \
+             actor_id, actor_session_id, source_ip, user_agent, timestamp_utc_us, causation_id, \
+             correlation_id FROM events WHERE event_id = $2 RETURNING id",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(first.event_id.to_string())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+
+        let later = stamped_event("User", "later", 1, "Created", json!({}));
+        store
+            .append_to_with_publication("User", "later", VersionCheck::New, vec![later.clone()])
+            .await
+            .unwrap();
+        store.acknowledge_publication(later.event_id).await.unwrap();
+
+        // The flush waits for the held append's lock; commit it while the flush waits.
+        let flusher = store.clone();
+        let flush = tokio::spawn(async move { flusher.flush_publication_cursor().await });
+        let watcher = separate_pool().await;
+        let started = std::time::Instant::now();
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                 AND query LIKE 'LOCK TABLE events%')",
+            )
+            .fetch_one(&watcher)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the flush never waited for the lock"
+            );
+        }
+        held.commit().await.unwrap();
+        flush.await.unwrap().unwrap();
+        // Also when that move timed out instead, the next one runs with the append visible.
+        store.flush_publication_cursor().await.unwrap();
+
+        let cursor = base.stored_cursor("User").await.unwrap().unwrap();
+        assert!(
+            cursor < held_id,
+            "cursor {cursor} passed the uncommitted event {held_id}"
+        );
+        assert_eq!(
+            cursor,
+            held_id - 1,
+            "the cursor moved over the acknowledged first event"
+        );
+        let pending = store.pending_publications("User", 10).await.unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|e| e.aggregate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["held"]
+        );
+        watcher.close().await;
+        held_pool.close().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_relay_does_not_republish_acknowledged_events_while_events_is_locked() {
+        use arc_core::publication::relay_pending_publications;
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        // Zero grace window (setup_test_store), and no background flush in the test's time.
+        let store = store.with_ack_flush_interval(std::time::Duration::from_secs(3600));
+        let event = stamped_event("User", "acked", 1, "Created", json!({}));
+        store
+            .append_to_with_publication("User", "acked", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+
+        let mut vacuum = store.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE events IN SHARE UPDATE EXCLUSIVE MODE")
+            .execute(&mut *vacuum)
+            .await
+            .unwrap();
+        store.acknowledge_publication(event.event_id).await.unwrap();
+        let bus = PublicationBus::default();
+        for _ in 0..2 {
+            assert_eq!(
+                relay_pending_publications(&store, &bus, "User", 10)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert!(bus.delivered.lock().unwrap().is_empty());
+        let acked: Vec<i64> = sqlx::query_scalar("SELECT id FROM event_publication_acks")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        let id: i64 = sqlx::query_scalar("SELECT id FROM events WHERE event_id = $1")
+            .bind(event.event_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(acked, vec![id]);
+        vacuum.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_relay_still_reads_pending_events_while_the_flush_lock_times_out() {
+        use arc_core::publication::relay_pending_publications;
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let store = store.with_ack_flush_interval(std::time::Duration::from_secs(3600));
+        let delivered = stamped_event("User", "held", 1, "Created", json!({}));
+        let waiting = stamped_event("User", "held", 2, "Changed", json!({}))
+            .with_stored_timestamp_precision();
+        store
+            .append_to_with_publication("User", "held", VersionCheck::New, vec![delivered.clone()])
+            .await
+            .unwrap();
+        store
+            .append_to_with_publication(
+                "User",
+                "held",
+                VersionCheck::Expected(1),
+                vec![waiting.clone()],
+            )
+            .await
+            .unwrap();
+        store
+            .acknowledge_publication(delivered.event_id)
+            .await
+            .unwrap();
+
+        let mut vacuum = store.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE events IN SHARE UPDATE EXCLUSIVE MODE")
+            .execute(&mut *vacuum)
+            .await
+            .unwrap();
+        // The cursor move inside pending_publications times out; the acknowledgement is
+        // persisted anyway, so the relay goes on from the stored cursor with only the
+        // unacknowledged event.
+        let bus = PublicationBus::default();
+        assert_eq!(
+            relay_pending_publications(&store, &bus, "User", 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            bus.delivered.lock().unwrap().as_slice(),
+            std::slice::from_ref(&waiting)
+        );
+        vacuum.rollback().await.unwrap();
+        store.flush_publication_cursor().await.unwrap();
+        assert!(store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_schema_rebuilds_an_invalid_publication_index() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        // What an interrupted CREATE INDEX CONCURRENTLY leaves behind.
+        sqlx::query(
+            "UPDATE pg_index SET indisvalid = false \
+             WHERE indexrelid = to_regclass('idx_events_type_id')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        // Two replicas starting at once take turns.
+        let other = store.clone();
+        let (a, b) = tokio::join!(store.initialize_schema(), other.initialize_schema());
+        a.unwrap();
+        b.unwrap();
+        let valid: bool = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('idx_events_type_id')",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(valid);
+    }
+
+    /// A pool of its own, so no connection of the store's pool can answer for it.
+    async fn separate_pool() -> PgPool {
+        let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap();
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap()
+    }
+
+    async fn publication_index_is_valid(pool: &PgPool) -> bool {
+        sqlx::query_scalar::<_, bool>(PUBLICATION_INDEX_VALID)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .unwrap_or(false)
+    }
+
+    /// Every table exists while the concurrent index build still runs, so a process starting
+    /// meanwhile lacks only `idx_events_type_id`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_every_table_exists_before_the_concurrent_index_build() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        sqlx::query("DROP INDEX IF EXISTS idx_events_type_id")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE snapshots")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // An open snapshot, taking no lock on `events`: CREATE INDEX CONCURRENTLY waits for
+        // it, and nothing before the build does.
+        let other = separate_pool().await;
+        let mut blocker = other.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+
+        let setup = tokio::spawn({
+            let store = store.clone();
+            async move { store.initialize_schema().await }
+        });
+        let watcher = separate_pool().await;
+        let started = std::time::Instant::now();
+        loop {
+            let building: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_progress_create_index \
+                 WHERE datname = current_database() AND command = 'CREATE INDEX CONCURRENTLY'",
+            )
+            .fetch_one(&watcher)
+            .await
+            .unwrap();
+            if building > 0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "the concurrent build did not start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let missing: Vec<String> = sqlx::query_scalar(
+            "SELECT t FROM unnest(ARRAY['events', 'snapshots', 'event_publications', \
+             'event_publication_cursors', 'event_publication_acks']) AS t \
+             WHERE to_regclass(t) IS NULL",
+        )
+        .fetch_all(&watcher)
+        .await
+        .unwrap();
+        blocker.rollback().await.unwrap();
+        other.close().await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), setup)
+            .await
+            .expect("setup finishes once the snapshot closes")
+            .unwrap()
+            .unwrap();
+        watcher.close().await;
+        assert!(missing.is_empty(), "missing during the build: {missing:?}");
+        assert!(publication_index_is_valid(store.pool()).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_a_cancelled_index_build_does_not_keep_the_advisory_lock() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        sqlx::query("DROP INDEX IF EXISTS idx_events_type_id")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // Blocks CREATE INDEX CONCURRENTLY, so the build is cut off holding the lock.
+        let mut blocker = store.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE events IN SHARE UPDATE EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            store.initialize_schema(),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the build waited for the blocker");
+        blocker.rollback().await.unwrap();
+
+        let other = separate_pool().await;
+        let started = std::time::Instant::now();
+        loop {
+            let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(EVENTS_SCHEMA_LOCK)
+                .fetch_one(&other)
+                .await
+                .unwrap();
+            if locked {
+                sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(EVENTS_SCHEMA_LOCK)
+                    .execute(&other)
+                    .await
+                    .unwrap();
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the cancelled build still holds the advisory lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        other.close().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            store.initialize_schema(),
+        )
+        .await
+        .expect("initialize_schema does not wait for a lock nobody holds")
+        .unwrap();
+        assert!(publication_index_is_valid(store.pool()).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_concurrent_initializers_rebuilding_the_index_do_not_deadlock() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        // One initializer rebuilds the index concurrently while the others run their DDL: the
+        // build waits for their transactions and their DDL for its lock unless they take turns.
+        for _ in 0..5 {
+            sqlx::query(
+                "UPDATE pg_index SET indisvalid = false \
+                 WHERE indexrelid = to_regclass('idx_events_type_id')",
+            )
+            .execute(store.pool())
+            .await
+            .unwrap();
+            let (a, b, c) = tokio::join!(
+                store.initialize_schema(),
+                store.initialize_schema(),
+                store.initialize_schema()
+            );
+            a.unwrap();
+            b.unwrap();
+            c.unwrap();
+            assert!(publication_index_is_valid(store.pool()).await);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_a_missing_cursor_row_is_reseeded_by_the_next_append() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        store
+            .append_to_with_publication(
+                "User",
+                "reset",
+                VersionCheck::New,
+                vec![stamped_event("User", "reset", 1, "Created", json!({}))],
+            )
+            .await
+            .unwrap();
+        // A database reset under the running process.
+        sqlx::query("DELETE FROM event_publication_cursors")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+        let next = stamped_event("User", "reset", 2, "Changed", json!({}))
+            .with_stored_timestamp_precision();
+        store
+            .append_to_with_publication(
+                "User",
+                "reset",
+                VersionCheck::Expected(1),
+                vec![next.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap(),
+            vec![next]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_failed_background_flush_is_retried() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let event = stamped_event("User", "retry", 1, "Created", json!({}));
+        store
+            .append_to_with_publication("User", "retry", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+        // A refused write (a fenced node, the database down) fails the background flush.
+        let guard = SwitchGuard::new(true);
+        let store = store
+            .with_write_guard(guard.clone())
+            .with_ack_flush_interval(std::time::Duration::from_millis(20));
+        store.acknowledge_publication(event.event_id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(store.publication.has_unpersisted(), "flushes fail");
+        assert!(guard.calls.load(Ordering::SeqCst) >= 2, "and are retried");
+        guard.refuse.store(false, Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while store.publication.has_unpersisted() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a later tick persists the acknowledgement");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_processes_sharing_a_database_keep_one_cursor() {
+        use arc_core::publication::relay_pending_publications;
+        let Some(a) = setup_test_store().await else {
+            return;
+        };
+        // A second process: its own pool and in-memory ledger.
+        let b = PostgresEventStore::new(&env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap()
+            .with_publication_grace(std::time::Duration::ZERO);
+        let first =
+            stamped_event("User", "a", 1, "Created", json!({})).with_stored_timestamp_precision();
+        let second =
+            stamped_event("User", "b", 1, "Created", json!({})).with_stored_timestamp_precision();
+        let third =
+            stamped_event("User", "a", 2, "Changed", json!({})).with_stored_timestamp_precision();
+        a.append_to_with_publication("User", "a", VersionCheck::New, vec![first.clone()])
+            .await
+            .unwrap();
+        b.append_to_with_publication("User", "b", VersionCheck::New, vec![second.clone()])
+            .await
+            .unwrap();
+        a.append_to_with_publication("User", "a", VersionCheck::Expected(1), vec![third.clone()])
+            .await
+            .unwrap();
+
+        // A delivers its own events; B's (B "crashed") stays pending.
+        a.acknowledge_publications(&[first.event_id, third.event_id])
+            .await
+            .unwrap();
+        a.flush_publication_cursor().await.unwrap();
+        assert_eq!(
+            a.pending_publications("User", 10).await.unwrap(),
+            vec![second.clone()]
+        );
+        let bus = PublicationBus::default();
+        assert_eq!(
+            relay_pending_publications(&a, &bus, "User", 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(*bus.delivered.lock().unwrap(), vec![second]);
+        a.flush_publication_cursor().await.unwrap();
+        assert!(b.pending_publications("User", 10).await.unwrap().is_empty());
+        let cursor: i64 = sqlx::query_scalar("SELECT last_event_id FROM event_publication_cursors")
+            .fetch_one(a.pool())
+            .await
+            .unwrap();
+        assert_eq!(cursor, 3);
+        b.pool().close().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_schema_converts_retired_markers() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let delivered = stamped_event("User", "m", 1, "Created", json!({}));
+        let pending =
+            stamped_event("User", "m", 2, "Changed", json!({})).with_stored_timestamp_precision();
+        store
+            .append_to("User", "m", VersionCheck::New, vec![delivered])
+            .await
+            .unwrap();
+        store
+            .append_to(
+                "User",
+                "m",
+                VersionCheck::Expected(1),
+                vec![pending.clone()],
+            )
+            .await
+            .unwrap();
+        // A database written by the marker-based store: one marker still pending.
+        sqlx::query("INSERT INTO event_publications (event_id) VALUES ($1)")
+            .bind(pending.event_id.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.initialize_schema().await.unwrap();
+        assert_eq!(count_rows(store.pool(), "event_publications").await, 0);
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap(),
+            vec![pending]
+        );
+        store.initialize_schema().await.unwrap();
+        assert_eq!(
+            count_rows(store.pool(), "event_publication_cursors").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_schema_conversion_lowers_a_cursor_above_a_marker() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        // Events ids 1 to 4; a cursor at 3 written by a new node; a marker on event 2 written
+        // by an old node of a rolling upgrade.
+        for n in 1..=4 {
+            let id = format!("u{n}");
+            store
+                .append_to(
+                    "User",
+                    &id,
+                    VersionCheck::New,
+                    vec![stamped_event("User", &id, 1, "Created", json!({}))],
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO event_publication_cursors VALUES ('User', 3)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO event_publications (event_id) SELECT event_id FROM events WHERE id = 2",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let state = async || {
+            let cursor: i64 = sqlx::query_scalar(
+                "SELECT last_event_id FROM event_publication_cursors \
+                 WHERE aggregate_type = 'User'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            let acks: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM event_publication_acks ORDER BY id")
+                    .fetch_all(store.pool())
+                    .await
+                    .unwrap();
+            let markers = count_rows(store.pool(), "event_publications").await;
+            (cursor, acks, markers)
+        };
+        store.initialize_schema().await.unwrap();
+        assert_eq!(state().await, (1, vec![3], 0));
+        let pending: Vec<String> = store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.aggregate_id)
+            .collect();
+        assert_eq!(pending, ["u2", "u4"]);
+
+        let before = state().await;
+        store.initialize_schema().await.unwrap();
+        assert_eq!(state().await, before);
     }
 
     #[tokio::test]
@@ -2866,7 +4498,8 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let store = base
             .clone()
-            .with_write_guard(Arc::new(CountingGuard(count.clone())));
+            .with_write_guard(Arc::new(CountingGuard(count.clone())))
+            .with_ack_flush_interval(std::time::Duration::from_secs(3600));
 
         store
             .append(
@@ -2891,24 +4524,34 @@ mod tests {
             )
             .await
             .unwrap();
+        // The type's first durable append in this process seeds its cursor inside the same
+        // transaction; no other publication write and no extra transaction.
         assert_eq!(count.load(Ordering::SeqCst), 2);
-        assert_eq!(count_rows(base.pool(), "event_publications").await, 1);
+        assert_eq!(count_rows(base.pool(), "event_publications").await, 0);
+        assert_eq!(
+            count_rows(base.pool(), "event_publication_cursors").await,
+            1
+        );
 
+        // Acknowledging is buffered; the flush writes, in two transactions (the
+        // acknowledgements, then the cursor move).
         store
             .acknowledge_publication(published.event_id)
             .await
             .unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        store.flush_publication_cursor().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 4);
 
         store
             .save_snapshot(&Snapshot::new("g1", "User", 3, json!({"n": 3})))
             .await
             .unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
 
         // Everything persisted.
         assert_eq!(count_rows(base.pool(), "events").await, 3);
-        assert_eq!(count_rows(base.pool(), "event_publications").await, 0);
+        assert_eq!(count_rows(base.pool(), "event_publication_acks").await, 0);
         assert_eq!(count_rows(base.pool(), "snapshots").await, 1);
 
         // Reads never invoke the guard.
@@ -2938,7 +4581,7 @@ mod tests {
                 .version,
             3
         );
-        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
@@ -2960,19 +4603,19 @@ mod tests {
 
         async fn assert_unchanged(base: &PostgresEventStore, seeded: &Event) {
             assert_eq!(count_rows(base.pool(), "events").await, 1);
-            assert_eq!(count_rows(base.pool(), "event_publications").await, 1);
-            let pending: String = sqlx::query_scalar("SELECT event_id FROM event_publications")
-                .fetch_one(base.pool())
-                .await
-                .unwrap();
-            assert_eq!(pending, seeded.event_id.to_string());
+            assert_eq!(count_rows(base.pool(), "event_publication_acks").await, 0);
+            let pending = base.pending_publications("User", 10).await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].event_id, seeded.event_id);
             let snapshot = base.load_snapshot_for("User", "r1").await.unwrap().unwrap();
             assert_eq!(snapshot.version, 1);
             assert_eq!(snapshot.state, json!({"v": 1}));
         }
 
         let guard = SwitchGuard::new(true);
-        let store = PostgresEventStore::with_pool(pool.clone()).with_write_guard(guard.clone());
+        let store = PostgresEventStore::with_pool(pool.clone())
+            .with_write_guard(guard.clone())
+            .with_ack_flush_interval(std::time::Duration::from_secs(3600));
 
         assert_guard_refused(
             store
@@ -3009,7 +4652,12 @@ mod tests {
         );
         assert_unchanged(&base, &seeded).await;
 
-        assert_guard_refused(store.acknowledge_publication(seeded.event_id).await);
+        // Acknowledging is buffered; its flush is the guarded write.
+        store
+            .acknowledge_publication(seeded.event_id)
+            .await
+            .unwrap();
+        assert_guard_refused(store.flush_publication_cursor().await);
         assert_unchanged(&base, &seeded).await;
 
         assert_guard_refused(
@@ -3283,7 +4931,7 @@ mod tests {
                 )))
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|e| EventStoreError::database(e.to_string()))?;
+                .map_err(sqlx_error)?;
                 self.0.check(conn).await
             }
         }
@@ -3292,7 +4940,13 @@ mod tests {
         let unguarded = PostgresEventStore::with_pool(pool.clone());
         let guarded = unguarded
             .clone()
-            .with_write_guard(Arc::new(LockThenSwitch(switch.clone())));
+            .with_write_guard(Arc::new(LockThenSwitch(switch.clone())))
+            .with_ack_flush_interval(Duration::from_secs(3600));
+        let delivered = stamped_event("User", "h0", 1, "Created", json!({}));
+        unguarded
+            .append_to_with_publication("User", "h0", VersionCheck::New, vec![delivered.clone()])
+            .await
+            .unwrap();
 
         assert_guard_refused(
             guarded
@@ -3303,7 +4957,11 @@ mod tests {
                 )
                 .await,
         );
-        assert_guard_refused(guarded.acknowledge_publication(Uuid::new_v4()).await);
+        guarded
+            .acknowledge_publication(delivered.event_id)
+            .await
+            .unwrap();
+        assert_guard_refused(guarded.flush_publication_cursor().await);
         assert_guard_refused(
             guarded
                 .save_snapshot(&Snapshot::new("h1", "User", 1, json!({})))
@@ -3352,6 +5010,418 @@ mod tests {
 
         drop_guard_scratch(&pool).await;
         pool.close().await;
+    }
+
+    fn is_conflict(error: &EventStoreError, expected: i64, actual: i64) -> bool {
+        matches!(
+            error,
+            EventStoreError::ConcurrencyConflict { expected: e, actual: a, .. }
+                if *e == expected && *a == actual
+        )
+    }
+
+    // Many writers race the same expected version: one wins, every loser gets a
+    // retryable ConcurrencyConflict, never Database. Timing decides whether a
+    // loser fails the version check or the stream sequence unique key, so this
+    // test does not guarantee the unique-key path;
+    // test_live_a_competitor_committing_after_the_head_read_is_a_concurrency_conflict covers it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[serial_test::serial]
+    async fn test_live_concurrent_appends_same_version_one_wins_rest_conflict() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        store
+            .append(
+                "race",
+                VersionCheck::New,
+                vec![stamped_event("User", "race", 1, "Created", json!({}))],
+            )
+            .await
+            .unwrap();
+
+        const WRITERS: usize = 32;
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS));
+        let tasks: Vec<_> = (0..WRITERS)
+            .map(|i| {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    store
+                        .append(
+                            "race",
+                            VersionCheck::Expected(1),
+                            vec![stamped_event(
+                                "User",
+                                "race",
+                                2,
+                                "Renamed",
+                                json!({ "i": i }),
+                            )],
+                        )
+                        .await
+                })
+            })
+            .collect();
+
+        let mut won = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(()) => won += 1,
+                Err(error) => assert!(is_conflict(&error, 1, 2), "unexpected error: {error:?}"),
+            }
+        }
+        assert_eq!(won, 1);
+        assert_eq!(store.get_stream_version("User", "race").await.unwrap(), 2);
+    }
+
+    // Deterministic form of the race: the competing row is inserted but not yet
+    // committed when the append reads the head, so the append passes the version
+    // check and then finds the key taken once the competitor commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn test_live_a_competitor_committing_after_the_head_read_is_a_concurrency_conflict() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let pool = store.pool().clone();
+        store
+            .append(
+                "late",
+                VersionCheck::New,
+                vec![stamped_event("User", "late", 1, "Created", json!({}))],
+            )
+            .await
+            .unwrap();
+
+        let mut competitor = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, payload, \"timestamp\")
+             VALUES ($1, 'User', 'late', 2, 'Renamed', '{}', 0)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .execute(&mut *competitor)
+        .await
+        .unwrap();
+
+        let writer = store.clone();
+        let append = tokio::spawn(async move {
+            writer
+                .append(
+                    "late",
+                    VersionCheck::Expected(1),
+                    vec![stamped_event("User", "late", 2, "Renamed", json!({}))],
+                )
+                .await
+        });
+        // Wait until the append is blocked on the competitor's uncommitted key
+        // (or has already finished, which the assertions below then report).
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting > 0 || append.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("append never blocked on the competitor's uncommitted key");
+        competitor.commit().await.unwrap();
+
+        let error = append.await.unwrap().unwrap_err();
+        assert!(is_conflict(&error, 1, 2), "unexpected error: {error:?}");
+        assert_eq!(store.load_stream("User", "late").await.unwrap().len(), 2);
+    }
+
+    // Under `default_transaction_isolation = repeatable read` a competitor that commits after
+    // the append read the head is still a concurrency conflict: the append transaction is READ
+    // COMMITTED, so its `ON CONFLICT DO NOTHING` reports the lost race instead of failing with
+    // 40001 (which would come back as a transient error).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn test_live_a_lost_race_under_repeatable_read_default_is_a_concurrency_conflict() {
+        let Some(plain) = setup_test_store().await else {
+            return;
+        };
+        let url = env::var("ARC_POSTGRES_TEST_DATABASE_URL").unwrap();
+        let options = PgConnectOptions::from_str(&url)
+            .unwrap()
+            .options([("default_transaction_isolation", "repeatable read")]);
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let isolation: String = sqlx::query_scalar("SHOW default_transaction_isolation")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(isolation, "repeatable read");
+        let store = PostgresEventStore::with_pool(pool);
+        store
+            .append(
+                "rr",
+                VersionCheck::New,
+                vec![stamped_event("User", "rr", 1, "Created", json!({}))],
+            )
+            .await
+            .unwrap();
+
+        let mut competitor = plain.pool().begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, payload, \"timestamp\")
+             VALUES ($1, 'User', 'rr', 2, 'Renamed', '{}', 0)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .execute(&mut *competitor)
+        .await
+        .unwrap();
+        let writer = store.clone();
+        let append = tokio::spawn(async move {
+            writer
+                .append(
+                    "rr",
+                    VersionCheck::Expected(1),
+                    vec![stamped_event("User", "rr", 2, "Renamed", json!({}))],
+                )
+                .await
+        });
+        // The append read head 1 and waits on the competitor's uncommitted sequence 2.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(plain.pool())
+                .await
+                .unwrap();
+                if waiting > 0 || append.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the append never waited for the competitor");
+        competitor.commit().await.unwrap();
+
+        let error = append.await.unwrap().unwrap_err();
+        assert!(
+            is_conflict(&error, 1, 2),
+            "a conflict, not a serialization failure: {error:?}"
+        );
+        assert!(!error.is_transient(), "{error:?}");
+    }
+
+    /// Heap line pointers in `events`: one per row ever inserted, committed or not. An insert
+    /// that fails on the unique index leaves one behind for its dead tuple; `ON CONFLICT DO
+    /// NOTHING` finds the conflict first and leaves none.
+    async fn events_heap_items(pool: &PgPool) -> Option<i64> {
+        let counted = async {
+            sqlx::query("CREATE EXTENSION IF NOT EXISTS pageinspect")
+                .execute(pool)
+                .await?;
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM generate_series(0, \
+                 (pg_relation_size('events') / current_setting('block_size')::int)::int - 1) AS b, \
+                 heap_page_items(get_raw_page('events', b))",
+            )
+            .fetch_one(pool)
+            .await
+        }
+        .await;
+        match counted {
+            Ok(items) => Some(items),
+            // pageinspect needs a superuser (insufficient_privilege otherwise).
+            Err(error)
+                if error
+                    .as_database_error()
+                    .and_then(|db| db.code())
+                    .is_some_and(|code| code == "42501") =>
+            {
+                tracing::warn!(%error, "pageinspect needs a superuser: skipping the dead-tuple check");
+                None
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    // A batch whose later event loses the race: the conflict comes back without a unique
+    // violation (whose ERROR lines, hundreds a second under contention, stall the server on
+    // its log), and none of the batch persists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn test_live_a_lost_race_raises_no_unique_violation_and_persists_nothing() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let pool = store.pool().clone();
+        store
+            .append(
+                "lost",
+                VersionCheck::New,
+                vec![stamped_event("User", "lost", 1, "Created", json!({}))],
+            )
+            .await
+            .unwrap();
+        let before = events_heap_items(&pool).await;
+
+        let mut competitor = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, payload, \"timestamp\")
+             VALUES ($1, 'User', 'lost', 3, 'Renamed', '{}', 0)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .execute(&mut *competitor)
+        .await
+        .unwrap();
+
+        let writer = store.clone();
+        let append = tokio::spawn(async move {
+            writer
+                .append(
+                    "lost",
+                    VersionCheck::Expected(1),
+                    vec![
+                        stamped_event("User", "lost", 2, "Renamed", json!({})),
+                        stamped_event("User", "lost", 3, "Renamed", json!({})),
+                    ],
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting > 0 || append.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the insert of 3 never waited for the competitor");
+        competitor.commit().await.unwrap();
+
+        let error = append.await.unwrap().unwrap_err();
+        assert!(is_conflict(&error, 1, 3), "unexpected error: {error:?}");
+        let sequences: Vec<i64> = sqlx::query_scalar(
+            "SELECT sequence FROM events WHERE aggregate_id = 'lost' ORDER BY sequence",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(sequences, vec![1, 3], "nothing of the batch persists");
+        // The competitor's row and the batch's rolled-back 2; no dead tuple for its 3.
+        if let Some(before) = before {
+            assert_eq!(events_heap_items(&pool).await, Some(before + 2));
+        }
+    }
+
+    // Other unique violations keep their Database mapping.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_duplicate_event_id_stays_database_error() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let first = stamped_event("User", "dup-a", 1, "Created", json!({}));
+        let mut duplicate = stamped_event("User", "dup-b", 1, "Created", json!({}));
+        duplicate.event_id = first.event_id;
+        store
+            .append("dup-a", VersionCheck::New, vec![first])
+            .await
+            .unwrap();
+        let error = store
+            .append("dup-b", VersionCheck::New, vec![duplicate])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EventStoreError::DatabaseError { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    // CommandBus callers retry ConcurrencyConflict; with the mapping fixed, every
+    // contended dispatch to one aggregate eventually succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[serial_test::serial]
+    async fn test_live_command_bus_retry_loop_succeeds_under_contention() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let bus = Arc::new(CommandBus::<NumericAggregate>::new(
+            Box::new(store.clone()),
+            Box::new(InProcessEventBus::new()),
+        ));
+
+        const WRITERS: usize = 8;
+        const COMMANDS_PER_WRITER: usize = 10;
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let bus = bus.clone();
+                let barrier = barrier.clone();
+                let conflicts = conflicts.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    for _ in 0..COMMANDS_PER_WRITER {
+                        loop {
+                            let result = bus
+                                .dispatch(
+                                    NumericCommand {
+                                        aggregate_id: "contended".into(),
+                                        payload: json!({}),
+                                    },
+                                    CommandContext::for_actor("retry-test"),
+                                )
+                                .await;
+                            match result {
+                                Ok(_) => break,
+                                Err(arc_core::command_bus::CommandBusError::AppendFailed {
+                                    source: EventStoreError::ConcurrencyConflict { .. },
+                                    ..
+                                }) => {
+                                    conflicts.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(error) => panic!("non-retryable dispatch error: {error:?}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        assert_eq!(
+            store
+                .get_stream_version("Numeric", "contended")
+                .await
+                .unwrap(),
+            (WRITERS * COMMANDS_PER_WRITER) as i64
+        );
+        // Contention is timing-dependent; record it rather than assert on it.
+        tracing::info!(
+            "command bus retry test: {} conflicts retried",
+            conflicts.load(Ordering::SeqCst)
+        );
     }
 
     /// A store whose `search_path` is a schema of its own, recreated for the test, so

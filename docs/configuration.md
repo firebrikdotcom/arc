@@ -62,6 +62,61 @@ session-revocation registry (`jwt_sessions`). `SESSION_DATABASE_URL` and the sep
 journal (`ACCESS_LOG_DRIVER=sqlite`, off by default) is still SQLite only; a PostgreSQL application
 logs a startup warning when it is enabled.
 
+## Retrying busy databases
+
+A command that failed because the database was busy (SQLite "database is
+locked", or a PostgreSQL serialization failure, deadlock or lock timeout) is run
+again automatically. These optional variables tune it; an invalid value stops
+startup. See [Command Bus](command-bus.md#retrying-transient-database-errors).
+
+```dotenv
+# Retries after the first attempt (0..=20); 0 turns retrying off.
+ARC_BUSY_RETRY_ATTEMPTS=5
+# Longest pause between attempts, in milliseconds (10..=10000).
+ARC_BUSY_RETRY_MAX_MS=500
+# No retry starts after this many milliseconds from the first attempt (1..=600000);
+# the last attempt can add up to the database's busy or lock timeout.
+ARC_BUSY_RETRY_BUDGET_MS=15000
+```
+
+Sizing under heavy write load or a slow disk (Laravel for Rust, SQLite):
+
+- The connection's `busy_timeout` (5000 ms by default; keep it at or above that) is how long
+  **one attempt** waits for another writer's lock. `ARC_BUSY_RETRY_BUDGET_MS` bounds the
+  **whole** operation, so the worst case is about the budget plus one busy wait (20 s with the
+  defaults). The budget only stops new retries; it cannot cut an attempt short.
+- When fsyncs stall for longer than that (a saturated disk), writers queue behind one stalled
+  commit: raise the budget (and the busy timeout) to match the longest stall you accept, or
+  shed load. More retries alone only add waiting writers.
+- A command or transaction may run more than once: `handle` and the closures given to
+  `arc_laravel::transaction` must keep side effects other than database writes out, or put them
+  in after-commit work and listeners.
+- Inside your own transaction use `arc_laravel::transaction`, which retries the whole
+  transaction; `LaravelCommandBus::dispatch` alone cannot (see
+  [Laravel for Rust](laravel.md#one-transaction-retried-arc_laraveltransaction)).
+
+## Schema setup lock wait (PostgreSQL)
+
+On PostgreSQL, processes that start at the same time set up the event store schema one at a
+time, under an advisory lock. The same lock and the same `ARC_SCHEMA_LOCK_TIMEOUT_SECS` cover
+`arc_es_postgres`'s `initialize_schema` and the `migrate` of an [arc-laravel](laravel.md)
+application (which reads it from the environment or the application's `.env`). A process that finds the lock taken waits, by default with no
+limit: building `idx_events_type_id` on a large `events` table can take minutes, and a holder that
+dies releases the lock with its session. Every 30 seconds it logs a warning naming the session
+that holds the lock: its pid, `application_name`, state and for how long, its open transaction
+and a truncated query.
+
+```dotenv
+# Longest wait for another process's schema setup, in whole seconds; past it, setup fails
+# with an error naming the holder. Unset, empty or 0 waits with no limit (the default).
+ARC_SCHEMA_LOCK_TIMEOUT_SECS=300
+```
+
+A value that is not a whole number of seconds stops setup before it takes the lock (an
+arc-laravel application refuses to boot). To unblock a
+stuck start, let the named session finish, or end it with `SELECT pg_terminate_backend(<pid>)`.
+See [Postgres Setup](postgres-setup.md#schema-initialization).
+
 ## Authentication configuration
 
 Authentication plugins add these optional settings:

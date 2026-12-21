@@ -6,8 +6,8 @@ pub const DEFAULT_DATABASE_URL: &str = arc_stack::config::DEFAULT_SQLITE_DATABAS
 /// Default database connection pool size
 pub const DEFAULT_POOL_LIMIT: u32 = 10;
 
-/// Default number of new aggregate events between best-effort user snapshots.
-pub const DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS: i64 = 50;
+/// Default number of new aggregate events between user snapshots.
+pub const DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS: i64 = 5;
 
 pub use arc_stack::config::{
     event_integrity_key, event_integrity_key_id, normalize_database_url, DatabaseConfig,
@@ -32,8 +32,9 @@ pub fn database_url() -> String {
     }
 }
 
-/// Number of new events between best-effort aggregate snapshots.
-/// Values <= 0 disable user snapshots without changing command correctness.
+/// Number of new events between aggregate snapshots (`USER_SNAPSHOT_INTERVAL_EVENTS`,
+/// default 5). Values <= 0 return `None`, which callers map to
+/// `SnapshotPolicy::Disabled`; snapshots never change command results.
 pub fn user_snapshot_interval_events() -> Option<i64> {
     let interval = env::var("USER_SNAPSHOT_INTERVAL_EVENTS")
         .ok()
@@ -79,12 +80,10 @@ mod tests {
 
     #[test]
     #[serial]
-    fn user_snapshot_interval_defaults_to_50() {
+    fn user_snapshot_interval_defaults_to_five_events() {
         env::remove_var("USER_SNAPSHOT_INTERVAL_EVENTS");
-        assert_eq!(
-            user_snapshot_interval_events(),
-            Some(DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS)
-        );
+        assert_eq!(DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS, 5);
+        assert_eq!(user_snapshot_interval_events(), Some(5));
     }
 
     #[test]

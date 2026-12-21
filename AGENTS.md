@@ -105,11 +105,12 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 - Read models are projection outputs, not authoritative write state.
 - `users_view` is maintained by `UserProjector`.
 - Event log remains the source of truth.
-- Snapshot infrastructure is active: `UserAggregate` serializes/restores snapshots and the app command-bus wiring uses `USER_SNAPSHOT_INTERVAL_EVENTS` (default 50), so user writes create best-effort snapshots at a configurable interval.
+- Snapshot infrastructure is active: `UserAggregate` serializes/restores snapshots and the app command-bus wiring uses `USER_SNAPSHOT_INTERVAL_EVENTS` (default 5), so user writes create best-effort snapshots at a configurable interval.
 
 ### Event Bus / Routing
 
-- `InProcessEventBus` is the default local synchronous path (`EVENT_BUS=inprocess`); it drives projections in the writer process and is read-after-write consistent.
+- `InProcessEventBus` is the default local path (`EVENT_BUS=inprocess`); it drives projections in the writer process. Projections are registered on the command bus's before-response bus, so they stay read-after-write consistent; the main bus runs before the response by default and after it with `ARC_EVENT_DELIVERY=after_response` (`CommandBus::with_delivery`).
+- Durable publication (`EVENT_BUS=nats`) uses a per-type cursor plus batched acknowledgements (`event_publication_cursors`, `event_publication_acks`); the append transaction writes publication rows only to seed a type's missing cursor (once per type per process). The cursor publishes every event of its type after it, including non-durable writes.
 - `arc-es-nats` publishes persisted events to JetStream when `EVENT_BUS=nats` is selected. The writer's responsibility ends at append + publish.
 - **Benthos (Redpanda Connect)** is the single durable consumer of `events.>` in distributed mode: it owns routing, filtering, dedupe, retries, dead-lettering, and handler delivery. There is no Rust consumer of `events.>`.
 - Benthos must never write directly to Arc databases. Projection writes must run through Arc-owned code paths (for example an internal HTTP projection endpoint/service that uses `Projector`/`ProjectionEngine`/`ReadModelStore`).

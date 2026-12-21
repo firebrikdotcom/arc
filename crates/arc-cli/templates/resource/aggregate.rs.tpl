@@ -115,14 +115,6 @@ impl Aggregate for {{Type}}Aggregate {
             _ => {}
         }
     }
-
-    fn to_snapshot(&self) -> Option<serde_json::Value> {
-        serde_json::to_value(self).ok()
-    }
-
-    fn from_snapshot(state: serde_json::Value) -> Option<Self> {
-        serde_json::from_value(state).ok()
-    }
 }
 
 fn validate_name(name: &str) -> Result<(), {{Type}}Error> {

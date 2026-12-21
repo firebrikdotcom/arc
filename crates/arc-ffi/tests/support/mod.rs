@@ -13,10 +13,11 @@ use std::sync::{
     Arc,
 };
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Example {
     pub version: i64,
 }
+#[derive(Clone)]
 pub struct Create(pub String);
 impl Command for Create {
     fn aggregate_id(&self) -> &str {
