@@ -114,6 +114,9 @@ Arc 0.10.x.
 ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Each
 projection keeps a checkpoint per aggregate in a new `projection_checkpoints`
 table, and `ProjectionEngine::sync_all()` reads only the events past them.
+`arc serve` runs `sync_all()` at every start with the in-process bus and with
+`EVENT_BUS=nats` alike, before it connects the bus; under NATS that applies
+projector version bumps and catches up events Benthos dead-lettered.
 
 - **SQLite web and Android apps** own their `migrations/`. Add
   `migrations/2026-12-20-000001_create_projection_checkpoints/up.sql`:
@@ -139,7 +142,14 @@ table, and `ProjectionEngine::sync_all()` reads only the events past them.
   creates the table at the next start.
 - **First start after the upgrade:** no checkpoints exist yet, so every
   projection is rebuilt once, in one transaction; readers keep seeing the old
-  rows until it commits. Later starts only catch up.
+  rows until it commits. Later starts only catch up. Each rebuild also writes
+  one marker row for the projection (`aggregate_type = ''`,
+  `aggregate_id = ''`, `last_sequence = 0`, `version` = the projector version);
+  startup decides from it whether the projection is built, so a projection
+  with no handled events yet is built once, not at every start. A database
+  that already has checkpoint rows but no marker rows (from a pre-release
+  build of this change, or rows a live event wrote after a failed first
+  rebuild) is rebuilt once more at its next start.
 - **Changing a projector:** bump `Projector::version()` (default `1`) when
   `apply` changes in a way that requires existing rows to be rebuilt. The next
   start rebuilds that projection once. A projection's `name()` is its

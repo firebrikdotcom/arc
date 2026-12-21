@@ -119,6 +119,20 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     }
     let projection_engine = Arc::new(projection_engine);
 
+    // Catch up from checkpoints; rebuild only projections never built or
+    // built by another projector version (ADR 0006). Both bus modes sync,
+    // before the bus is connected: under EVENT_BUS=nats this is what applies
+    // a projector version bump and catches up events Benthos dead-lettered.
+    // Benthos deliveries that arrive meanwhile are safe: every write is a
+    // checkpoint compare-and-set, and a reset refuses to run twice.
+    let report = projection_engine.sync_all().await.map_err(|error| {
+        io::Error::other(format!(
+            "projection sync failed at startup for aggregate {}: {error}",
+            A::aggregate_type()
+        ))
+    })?;
+    log_sync_report(A::aggregate_type(), &report);
+
     let event_bus_mode = event_bus_mode();
     let mut event_bus = build_event_bus(&event_bus_mode).await?;
     if event_bus_mode == EventBusMode::InProcess {
@@ -130,16 +144,6 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
             .map_err(|error| {
                 io::Error::other(format!("failed to subscribe projection engine: {error}"))
             })?;
-
-        // Catch up from checkpoints; rebuild only projections never built or
-        // built by another projector version (ADR 0006).
-        let report = projection_engine.sync_all().await.map_err(|error| {
-            io::Error::other(format!(
-                "projection sync failed at startup for aggregate {}: {error}",
-                A::aggregate_type()
-            ))
-        })?;
-        log_sync_report(A::aggregate_type(), &report);
     } else {
         info!(
             aggregate_type = A::aggregate_type(),

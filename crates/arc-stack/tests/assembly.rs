@@ -87,6 +87,11 @@ async fn sqlite_explicit_and_environment_builds_subscribe_once_without_automatic
     )
     .await
     .unwrap();
+    // Startup: the first sync builds the (empty) projection and writes its
+    // marker, so later syncs only catch up.
+    let report = stack.projection_engine.sync_all().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.rebuilt, ["count"]);
     stack
         .command_bus
         .dispatch(Create, CommandContext::for_actor("test"))

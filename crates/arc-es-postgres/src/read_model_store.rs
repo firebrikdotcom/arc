@@ -33,8 +33,9 @@
 
 use crate::sqlx;
 use arc_core::read_model_store::{
-    Checkpoint, CheckpointKey, CollectionOrder, CollectionPage, CollectionQuery, ReadModelBatch,
-    ReadModelError, ReadModelResult, ReadModelStore, Row, RowOp, Upsert,
+    reset_conflict, Checkpoint, CheckpointKey, CollectionOrder, CollectionPage, CollectionQuery,
+    ProjectionCheckpoints, ReadModelBatch, ReadModelError, ReadModelResult, ReadModelStore, Row,
+    RowOp, Upsert,
 };
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -153,7 +154,7 @@ async fn version_range(
 ) -> ReadModelResult<Option<(i64, i64)>> {
     let row = sqlx::query(
         "SELECT MIN(version) AS min_version, MAX(version) AS max_version \
-         FROM projection_checkpoints WHERE projection = $1",
+         FROM projection_checkpoints WHERE projection = $1 AND aggregate_type <> ''",
     )
     .bind(projection)
     .fetch_one(executor)
@@ -166,6 +167,29 @@ async fn version_range(
         .try_get("max_version")
         .map_err(|e| ReadModelError::query_failed(e.to_string()))?;
     Ok(min.zip(max))
+}
+
+/// The marker version of a projection, `None` when it was never reset.
+async fn marker_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    projection: &str,
+) -> ReadModelResult<Option<i64>> {
+    let marker = CheckpointKey::projection_marker(projection);
+    let row = sqlx::query(
+        "SELECT version FROM projection_checkpoints \
+         WHERE projection = $1 AND aggregate_type = $2 AND aggregate_id = $3",
+    )
+    .bind(&marker.projection)
+    .bind(&marker.aggregate_type)
+    .bind(&marker.aggregate_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))?;
+    row.map(|row| {
+        row.try_get("version")
+            .map_err(|e| ReadModelError::query_failed(e.to_string()))
+    })
+    .transpose()
 }
 
 /// Validate a table or column name against an allow-list of characters before
@@ -395,20 +419,31 @@ impl ReadModelStore for PostgresReadModelStore {
             .execute(&mut *tx)
             .await
             .map_err(write)?;
-            if !reset
-                .condition
-                .holds(version_range(&mut *tx, &reset.projection).await?)
-            {
-                return Err(ReadModelError::conflict(format!(
-                    "projection '{}' is already built at its current version or a newer one",
-                    reset.projection
-                )));
+            let state = ProjectionCheckpoints {
+                built: marker_version(&mut *tx, &reset.projection).await?,
+                versions: version_range(&mut *tx, &reset.projection).await?,
+            };
+            if !reset.condition.holds(reset.version, state) {
+                return Err(reset_conflict(&reset.projection));
             }
             sqlx::query("DELETE FROM projection_checkpoints WHERE projection = $1")
                 .bind(&reset.projection)
                 .execute(&mut *tx)
                 .await
                 .map_err(write)?;
+            let marker = CheckpointKey::projection_marker(&reset.projection);
+            sqlx::query(
+                "INSERT INTO projection_checkpoints \
+                 (projection, version, aggregate_type, aggregate_id, last_sequence) \
+                 VALUES ($1, $2, $3, $4, 0)",
+            )
+            .bind(&marker.projection)
+            .bind(reset.version)
+            .bind(&marker.aggregate_type)
+            .bind(&marker.aggregate_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(write)?;
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {}", reset.table)))
                 .execute(&mut *tx)
                 .await

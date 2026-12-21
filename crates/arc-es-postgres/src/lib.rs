@@ -675,12 +675,16 @@ impl PostgresEventStore {
     }
 
     /// Like [`Self::verify_stream_integrity_rows`], for a read that may skip
-    /// sequences within an aggregate (events of other types filtered out):
-    /// each event is checked against its immediate predecessor.
+    /// sequences within an aggregate (events of other types filtered out).
+    /// Every event is checked against its immediate predecessor, and so is
+    /// every stored event the read skipped between the aggregate's floor (its
+    /// checkpoint for `projection`, else 0) and the last event returned: a
+    /// handled event retyped to an unhandled type fails the read.
     async fn verify_filtered_stream_integrity_rows(
         &self,
         integrity: &IntegrityConfig,
         rows: &[EventRow],
+        projection: Option<&str>,
     ) -> EventStoreResult<Vec<Event>> {
         use std::collections::HashMap;
 
@@ -691,8 +695,19 @@ impl PostgresEventStore {
         for row in rows {
             let event = row.to_event()?;
             let stream = (event.aggregate_type.clone(), event.aggregate_id.clone());
-            let previous = match last_by_aggregate.get(&stream) {
-                Some((sequence, sig)) if *sequence == event.sequence - 1 => sig.clone(),
+            let (after, signature) = match last_by_aggregate.get(&stream) {
+                Some((sequence, signature)) => (*sequence, Some(signature.clone())),
+                None => match projection {
+                    Some(projection) => (self.checkpoint_floor(projection, &stream).await?, None),
+                    None => (0, None),
+                },
+            };
+            let previous = match signature {
+                Some(signature) if after + 1 == event.sequence => signature,
+                _ if after + 1 < event.sequence => {
+                    self.verify_skipped_rows(integrity, &stream, after + 1, event.sequence - 1)
+                        .await?
+                }
                 _ => {
                     self.previous_signature_no_tx(
                         Some(&event.aggregate_type),
@@ -719,6 +734,72 @@ impl PostgresEventStore {
         }
 
         Ok(events)
+    }
+
+    /// `last_sequence` of the projection's checkpoint for one aggregate, 0
+    /// when it has none.
+    async fn checkpoint_floor(
+        &self,
+        projection: &str,
+        (aggregate_type, aggregate_id): &(String, String),
+    ) -> EventStoreResult<i64> {
+        let row = sqlx::query(
+            "SELECT last_sequence FROM projection_checkpoints \
+             WHERE projection = $1 AND aggregate_type = $2 AND aggregate_id = $3",
+        )
+        .bind(projection)
+        .bind(aggregate_type)
+        .bind(aggregate_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        row.map_or(Ok(0), |row| {
+            row.try_get("last_sequence")
+                .map_err(|e| EventStoreError::database(e.to_string()))
+        })
+    }
+
+    /// Chain-verify the stored events of one aggregate with sequences
+    /// `from..=to` (events a type-filtered read skipped) and return the last
+    /// one's signature, the predecessor of the event at `to + 1`.
+    async fn verify_skipped_rows(
+        &self,
+        integrity: &IntegrityConfig,
+        (aggregate_type, aggregate_id): &(String, String),
+        from: i64,
+        to: i64,
+    ) -> EventStoreResult<EventSignature> {
+        let rows = sqlx::query(
+            "SELECT e.*, e.payload::text AS payload_text FROM events e
+             WHERE e.aggregate_type = $1 AND e.aggregate_id = $2
+               AND e.sequence BETWEEN $3 AND $4
+             ORDER BY e.sequence ASC",
+        )
+        .bind(aggregate_type)
+        .bind(aggregate_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| EventStoreError::database(e.to_string()))?;
+        let mut previous = self
+            .previous_signature_no_tx(Some(aggregate_type), aggregate_id, from)
+            .await?;
+        for row in &rows {
+            let row = EventRow::from_pg_row(row)?;
+            let event = row.to_event()?;
+            let claimed = self
+                .required_signature(&row, aggregate_id, event.sequence)
+                .await?;
+            if integrity.chain.sign_event(&previous, &event)? != claimed {
+                return Err(EventStoreError::from(IntegrityError::BrokenAt {
+                    aggregate_id: event.aggregate_id,
+                    sequence: event.sequence,
+                }));
+            }
+            previous = claimed;
+        }
+        Ok(previous)
     }
 
     async fn previous_signature_no_tx(
@@ -1051,6 +1132,10 @@ impl EventStore for PostgresEventStore {
         if event_types.is_empty() {
             return Ok(Vec::new());
         }
+        let projection = match read {
+            ProjectionRead::All => None,
+            ProjectionRead::AfterCheckpoints { projection } => Some(projection),
+        };
         let query = match read {
             ProjectionRead::All => sqlx::query(
                 "SELECT e.*, e.payload::text AS payload_text FROM events e
@@ -1062,7 +1147,7 @@ impl EventStore for PostgresEventStore {
                 "SELECT e.*, e.payload::text AS payload_text FROM events e
                  LEFT JOIN projection_checkpoints c
                         ON c.projection = $2 AND c.aggregate_type = e.aggregate_type
-                       AND c.aggregate_id = e.aggregate_id
+                       AND c.aggregate_id = e.aggregate_id AND c.aggregate_type <> ''
                  WHERE e.event_type = ANY($1)
                    AND (c.last_sequence IS NULL OR e.sequence > c.last_sequence)
                  ORDER BY e.id ASC",
@@ -1082,7 +1167,7 @@ impl EventStore for PostgresEventStore {
 
         match self.integrity.as_ref() {
             Some(integrity) => {
-                self.verify_filtered_stream_integrity_rows(integrity, &event_rows)
+                self.verify_filtered_stream_integrity_rows(integrity, &event_rows, projection)
                     .await
             }
             None => event_rows

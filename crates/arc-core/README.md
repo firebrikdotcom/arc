@@ -15,7 +15,7 @@ storage adapters. It has no web framework or database dependency.
 - `ReadModelStore`: backend-neutral read-model persistence trait.
 - `Projector` and `ProjectionEngine`: rebuildable projections with per-aggregate checkpoints.
   `ProjectionEngine::sync_all()` is the startup entry point: it rebuilds a projection only when
-  it has no checkpoints or its `Projector::version()` changed, then catches up from each
+  it was never built (no marker row) or its `Projector::version()` changed, then catches up from each
   aggregate's checkpoint. `process()` skips redeliveries and fills sequence gaps. Each
   read-model change commits with its checkpoint through the staged `ReadModelTransaction` and
   `ReadModelStore::commit_batch`, so readers never see an empty or half-built table. A custom

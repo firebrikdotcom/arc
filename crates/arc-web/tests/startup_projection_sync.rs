@@ -257,3 +257,70 @@ async fn serve_keeps_running_when_one_aggregate_cannot_be_projected() {
     server.abort();
     let _ = std::fs::remove_file(path);
 }
+
+fn nats_env(url: &str) -> env_guard::EnvGuard {
+    env_guard::EnvGuard::new(&[
+        ("DATABASE_URL", Some(url)),
+        ("DATABASE_DRIVER", None),
+        ("EVENT_BUS", Some("nats")),
+        // Nothing listens here: the bus cannot connect, so `serve` stops
+        // right after the startup sync.
+        ("NATS_URL", Some("nats://127.0.0.1:1")),
+        (
+            "SECRET_KEY",
+            Some("0123456789012345678901234567890123456789012345678901234567890123"),
+        ),
+    ])
+}
+
+async fn serve_until_it_stops(builder: arc_web::ArcAppBuilder) -> std::io::Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        builder.serve("127.0.0.1".into(), 0),
+    )
+    .await
+    .expect("serve must stop: no NATS server is reachable")
+}
+
+#[actix_web::test]
+async fn serve_syncs_projections_at_startup_with_the_nats_bus() {
+    let _lock = ENV_LOCK.lock().await;
+    let path = database(true);
+    let url = path.to_str().unwrap();
+    let _env = nats_env(url);
+    append(url, "one", 1).await;
+
+    let error = serve_until_it_stops(app(None))
+        .await
+        .expect_err("no NATS server is reachable");
+    assert!(
+        !error.to_string().contains("projection"),
+        "the bus failed, not the sync: {error}"
+    );
+    assert!(
+        row(url, "one").await.is_some(),
+        "EVENT_BUS=nats builds and catches up read models at startup"
+    );
+
+    // An event Benthos never delivered (dead-lettered) is caught up at the next start.
+    append(url, "dead-lettered", 1).await;
+    let _ = serve_until_it_stops(app(None)).await;
+    assert!(row(url, "dead-lettered").await.is_some());
+    let _ = std::fs::remove_file(path);
+}
+
+#[actix_web::test]
+async fn serve_with_the_nats_bus_exits_with_the_missing_migration_named() {
+    let _lock = ENV_LOCK.lock().await;
+    let path = database(false);
+    let url = path.to_str().unwrap();
+    let _env = nats_env(url);
+    append(url, "one", 1).await;
+    let error = serve_until_it_stops(app(None))
+        .await
+        .expect_err("serve must exit with an error")
+        .to_string();
+    assert!(error.contains("projection_checkpoints"), "{error}");
+    assert!(error.to_lowercase().contains("migration"), "{error}");
+    let _ = std::fs::remove_file(path);
+}

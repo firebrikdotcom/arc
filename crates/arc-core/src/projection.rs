@@ -65,8 +65,8 @@ use crate::event::NewEvent;
 use crate::event_bus::EventHandler;
 use crate::event_store::{EventStore, ProjectionRead};
 use crate::read_model_store::{
-    Checkpoint, CheckpointKey, CheckpointWrite, ProjectionReset, ReadModelStore,
-    ReadModelTransaction, ResetCondition,
+    Checkpoint, CheckpointKey, CheckpointWrite, ProjectionCheckpoints, ProjectionReset,
+    ReadModelStore, ReadModelTransaction, ResetCondition,
 };
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -717,16 +717,19 @@ impl ProjectionEngine {
     /// - Duplicate projection names return `Err` before any read or write.
     /// - A non-checkpointed projection is cleared and replayed, as before; a
     ///   failure is recorded in [`SyncReport::failures`].
-    /// - A checkpointed projection with no checkpoints, or with any
-    ///   checkpoint at an older version than its projector (and none newer),
-    ///   is rebuilt in one transaction; readers keep seeing the previous rows
-    ///   until it commits. Then each aggregate catches up from its checkpoint
-    ///   and commits on its own, so one failing aggregate does not hold back
-    ///   the others.
-    /// - A checkpointed projection with any checkpoint at a newer version than
-    ///   its projector (an older binary during a rolling deploy) is left
-    ///   untouched: no reset, no catch-up, and a projection-level
-    ///   [`ProjectionError::VersionAhead`] failure in the report.
+    /// - Whether a checkpointed projection is built comes from its marker row
+    ///   ([`CheckpointKey::projection_marker`]), which only a rebuild writes:
+    ///   a missing marker or one older than the projector's version (or an
+    ///   aggregate row older than the marker) rebuilds it in one transaction;
+    ///   readers keep seeing the previous rows until it commits. Aggregate
+    ///   rows alone never count as built. Then each aggregate catches up from
+    ///   its checkpoint and commits on its own, so one failing aggregate does
+    ///   not hold back the others.
+    /// - A checkpointed projection whose marker or any checkpoint is at a
+    ///   newer version than its projector (an older binary during a rolling
+    ///   deploy) is left untouched: no reset, no catch-up, and a
+    ///   projection-level [`ProjectionError::VersionAhead`] failure in the
+    ///   report.
     /// - Reading checkpoints or events failing (including a missing
     ///   `projection_checkpoints` table) returns `Err`. Projector errors and
     ///   repeated conflicts are recorded as failures; nothing partial is ever
@@ -785,17 +788,17 @@ impl ProjectionEngine {
     ) -> ProjectionResult<()> {
         let name = projection.name();
         let version = projection.version();
-        let versions = target
+        let state = target
             .store
-            .checkpoint_versions(name)
+            .projection_checkpoints(name)
             .await
             .map_err(|e| ProjectionError::read_model_error(name, e.to_string()))?;
-        if Self::report_version_ahead(name, version, versions, report) {
+        if Self::report_version_ahead(name, version, state, report) {
             return Ok(());
         }
-        if versions != Some((version, version)) {
+        if ResetCondition::UnlessBuilt.holds(version, state) {
             match self
-                .rebuild_checkpointed(projection, target, ResetCondition::UnlessUniformAt(version))
+                .rebuild_checkpointed(projection, target, ResetCondition::UnlessBuilt)
                 .await
             {
                 Ok(RebuildOutcome::Rebuilt) => report.rebuilt.push(name.to_string()),
@@ -803,12 +806,12 @@ impl ProjectionEngine {
                     // The reset condition stopped holding between the read
                     // above and the commit: another engine rebuilt it at this
                     // version, or a newer projector wrote checkpoints.
-                    let versions = target
+                    let state = target
                         .store
-                        .checkpoint_versions(name)
+                        .projection_checkpoints(name)
                         .await
                         .map_err(|e| ProjectionError::read_model_error(name, e.to_string()))?;
-                    if Self::report_version_ahead(name, version, versions, report) {
+                    if Self::report_version_ahead(name, version, state, report) {
                         return Ok(());
                     }
                     tracing::info!(
@@ -855,17 +858,18 @@ impl ProjectionEngine {
         Ok(())
     }
 
-    /// When any checkpoint row of `name` is newer than `version`, log it and
-    /// record a projection-level [`ProjectionError::VersionAhead`] failure;
-    /// the caller then leaves the projection untouched (no reset, no
-    /// catch-up). An up-to-date instance owns it.
+    /// When the projection's marker or any of its checkpoint rows is newer
+    /// than `version`, log it and record a projection-level
+    /// [`ProjectionError::VersionAhead`] failure; the caller then leaves the
+    /// projection untouched (no reset, no catch-up). An up-to-date instance
+    /// owns it.
     fn report_version_ahead(
         name: &str,
         version: i64,
-        versions: Option<(i64, i64)>,
+        state: ProjectionCheckpoints,
         report: &mut SyncReport,
     ) -> bool {
-        let Some((_, stored)) = versions.filter(|(_, max)| *max > version) else {
+        let Some(stored) = state.newest().filter(|newest| *newest > version) else {
             return false;
         };
         let error = ProjectionError::VersionAhead {
@@ -915,10 +919,33 @@ impl ProjectionEngine {
                 });
             }
             let last = checkpoint.map_or(0, |cp| cp.last_sequence);
-            let pending: Vec<&Event> = stream
+            let mut pending: Vec<Event> = stream
                 .iter()
                 .filter(|event| event.sequence > last && handles.contains(&event.event_type))
+                .cloned()
                 .collect();
+            if pending
+                .first()
+                .is_some_and(|first| first.sequence > last + 1)
+            {
+                // The stream was read past a checkpoint that is now lower (a
+                // concurrent reset rewrote it): load the events in between,
+                // as the live path's gap rule does, so none is skipped.
+                let mut missing = self
+                    .event_store
+                    .load_stream_from(&key.aggregate_type, &key.aggregate_id, last + 1)
+                    .await
+                    .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
+                let first_read = pending[0].sequence;
+                missing.retain(|stored| {
+                    stored.sequence > last
+                        && stored.sequence < first_read
+                        && handles.contains(&stored.event_type)
+                });
+                missing.sort_by_key(|stored| stored.sequence);
+                missing.append(&mut pending);
+                pending = missing;
+            }
             let Some(last_applied) = pending.last().map(|event| event.sequence) else {
                 return Ok(0);
             };
@@ -972,6 +999,7 @@ impl ProjectionEngine {
             ProjectionReset {
                 projection: name.to_string(),
                 table: target.table.to_string(),
+                version,
                 condition,
             },
         )

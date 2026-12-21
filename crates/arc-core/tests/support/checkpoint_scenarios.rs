@@ -906,7 +906,8 @@ pub async fn sync_reports_a_newer_checkpoint_version_as_a_failure<B: Backend>(b:
             reset: Some(ProjectionReset {
                 projection: c.name.clone(),
                 table: c.table.clone(),
-                condition: ResetCondition::UnlessUniformAt(1),
+                version: 1,
+                condition: ResetCondition::UnlessBuilt,
             }),
             ..Default::default()
         })
@@ -1061,6 +1062,284 @@ pub async fn a_tampered_event_past_a_checkpoint_fails_sync<B: Backend>(b: B) {
         .is_ok());
 }
 
+// Review F4: a live write after a failed first rebuild creates a checkpoint
+// row at the current version, but the projection was never built: the next
+// sync must still rebuild it.
+pub async fn a_live_write_after_a_failed_first_rebuild_still_rebuilds<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let events = c.b.events().await;
+    let rm = c.b.read_models().await;
+    c.seed(&events).await;
+    let probe = c.probe(1);
+    probe.fail_at("c", 3);
+    let engine = c.engine(&events, vec![(probe.clone(), rm.clone())]);
+    let report = engine.sync_all().await.unwrap();
+    assert!(report.rebuilt.is_empty(), "{report:?}");
+    assert_eq!(report.failures.len(), 1, "{report:?}");
+    assert!(
+        c.rows(&rm).await.is_empty(),
+        "the failed rebuild committed nothing"
+    );
+
+    probe.stop_failing();
+    c.append(&events, "a", &[(4, 'r')]).await;
+    engine
+        .process(&c.load(&events, "a", 4).await)
+        .await
+        .unwrap();
+    assert_eq!(c.cp(&rm, "a").await, Some((1, 4)));
+    assert_eq!(rm.checkpoint_versions(&c.name).await.unwrap(), Some((1, 1)));
+    assert_eq!(
+        rm.checkpoint(&CheckpointKey::projection_marker(&c.name))
+            .await
+            .unwrap(),
+        None,
+        "the live path never writes the marker"
+    );
+
+    probe.forget();
+    let report = engine.sync_all().await.unwrap();
+    assert_eq!(
+        report.rebuilt,
+        std::slice::from_ref(&c.name),
+        "rows from the live path are not a build"
+    );
+    assert_eq!(c.cp(&rm, "a").await, Some((1, 4)));
+    assert_eq!(c.cp(&rm, "c").await, Some((1, 3)));
+    assert_eq!(c.rows(&rm).await.len(), 3);
+    assert!(engine.sync_all().await.unwrap().rebuilt.is_empty());
+}
+
+// Review F5 and criteria 3 and 13: a projection with no handled events yet is
+// built once, and later syncs only catch up.
+pub async fn an_empty_projection_is_built_once<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let events = c.b.events().await;
+    let rm = c.b.read_models().await;
+    let probe = c.probe(1);
+    let engine = c.engine(&events, vec![(probe.clone(), rm.clone())]);
+    let first = engine.sync_all().await.unwrap();
+    assert_eq!(first.rebuilt, std::slice::from_ref(&c.name));
+    assert_eq!(
+        rm.checkpoint(&CheckpointKey::projection_marker(&c.name))
+            .await
+            .unwrap(),
+        Some(Checkpoint {
+            version: 1,
+            last_sequence: 0
+        }),
+        "the rebuild wrote the marker"
+    );
+    assert_eq!(rm.checkpoint_versions(&c.name).await.unwrap(), None);
+    let second = engine.sync_all().await.unwrap();
+    assert!(second.rebuilt.is_empty(), "{second:?}");
+    assert!(second.failures.is_empty(), "{second:?}");
+
+    // Two engines start at once on an empty log that was never built.
+    let c = Ctx::new(c.b).await;
+    let (ev1, ev2) = (c.b.events().await, c.b.events().await);
+    let (rm1, rm2) = (c.b.read_models().await, c.b.read_models().await);
+    let e1 = c.engine(&ev1, vec![(c.probe(1), rm1.clone())]);
+    let e2 = c.engine(&ev2, vec![(c.probe(1), rm2.clone())]);
+    let (left, right) = tokio::join!(e1.sync_all(), e2.sync_all());
+    let (left, right) = (left.unwrap(), right.unwrap());
+    let rebuilt = [&left, &right]
+        .iter()
+        .filter(|r| !r.rebuilt.is_empty())
+        .count();
+    assert!(rebuilt <= 1, "{left:?} {right:?}");
+    assert!(left.failures.is_empty() && right.failures.is_empty());
+    assert!(e1.sync_all().await.unwrap().rebuilt.is_empty());
+}
+
+/// An event store that, on the first catch-up read, returns only events past
+/// each aggregate's checkpoint (as the SQL stores do) and then lowers those
+/// checkpoints with `lower`, like a concurrent reset committing between the
+/// read and the catch-up transaction.
+pub struct LoweringEvents<E> {
+    inner: E,
+    read_models: Rm,
+    lower: Mutex<Option<ReadModelBatch>>,
+}
+
+#[async_trait]
+impl<E: EventStore> EventStore for LoweringEvents<E> {
+    async fn append(
+        &self,
+        aggregate_id: &str,
+        version_check: VersionCheck,
+        events: Vec<Event>,
+    ) -> arc_core::event_store::EventStoreResult<()> {
+        self.inner.append(aggregate_id, version_check, events).await
+    }
+    async fn load(
+        &self,
+        aggregate_id: &str,
+    ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+        self.inner.load(aggregate_id).await
+    }
+    async fn load_stream(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+    ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+        self.inner.load_stream(aggregate_type, aggregate_id).await
+    }
+    async fn load_event(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        sequence: i64,
+    ) -> arc_core::event_store::EventStoreResult<Option<Event>> {
+        self.inner
+            .load_event(aggregate_type, aggregate_id, sequence)
+            .await
+    }
+    async fn load_from(
+        &self,
+        aggregate_id: &str,
+        from_sequence: i64,
+    ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+        self.inner.load_from(aggregate_id, from_sequence).await
+    }
+    async fn load_stream_from(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        from_sequence: i64,
+    ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+        self.inner
+            .load_stream_from(aggregate_type, aggregate_id, from_sequence)
+            .await
+    }
+    async fn stream_all(&self, from: i64) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+        self.inner.stream_all(from).await
+    }
+    async fn stream_for_projection(
+        &self,
+        event_types: &[String],
+        read: ProjectionRead<'_>,
+    ) -> arc_core::event_store::EventStoreResult<Vec<Event>> {
+        let mut events = self.inner.stream_for_projection(event_types, read).await?;
+        let ProjectionRead::AfterCheckpoints { projection } = read else {
+            return Ok(events);
+        };
+        let Some(lower) = self.lower.lock().unwrap().take() else {
+            return Ok(events);
+        };
+        let mut kept = Vec::new();
+        for event in events.drain(..) {
+            let key = CheckpointKey::new(projection, &event.aggregate_type, &event.aggregate_id);
+            let last = self
+                .read_models
+                .checkpoint(&key)
+                .await
+                .unwrap()
+                .map_or(0, |cp| cp.last_sequence);
+            if event.sequence > last {
+                kept.push(event);
+            }
+        }
+        self.read_models.commit_batch(lower).await.unwrap();
+        Ok(kept)
+    }
+    async fn get_version(
+        &self,
+        aggregate_id: &str,
+    ) -> arc_core::event_store::EventStoreResult<i64> {
+        self.inner.get_version(aggregate_id).await
+    }
+}
+
+// Review F3: catch-up read past checkpoint 2, then a concurrent reset lowered
+// it to 1. The event in between must still be applied, not skipped forever.
+pub async fn catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered<B: Backend>(b: B) {
+    let c = Ctx::new(b).await;
+    let (events, rm, _) = c.synced(1).await;
+    c.append(&events, "a", &[(4, 'r'), (5, 'r')]).await;
+    let checkpoint = |id: &str, last_sequence| CheckpointWrite {
+        key: c.key(id),
+        expected: None,
+        next: Checkpoint {
+            version: 1,
+            last_sequence,
+        },
+    };
+    let row = |id: &str, version| {
+        arc_core::read_model_store::RowOp::Upsert(Upsert::new(
+            &c.table,
+            id,
+            json!({"id": id, "version": version, "gen": 1}),
+        ))
+    };
+    // A rebuild that had read only `a`'s first event.
+    let lower = ReadModelBatch {
+        reset: Some(ProjectionReset {
+            projection: c.name.clone(),
+            table: c.table.clone(),
+            version: 1,
+            condition: ResetCondition::Always,
+        }),
+        checkpoints: vec![checkpoint("a", 1), checkpoint("b", 1), checkpoint("c", 3)],
+        ops: vec![row("a", 1), row("b", 1), row("c", 3)],
+    };
+    let lowering = LoweringEvents {
+        inner: events.clone(),
+        read_models: rm.clone(),
+        lower: Mutex::new(Some(lower)),
+    };
+    let probe = c.probe(1);
+    let mut engine = ProjectionEngine::new(Box::new(lowering));
+    engine.register_projector(Box::new(probe.clone()), rm.clone(), c.table.clone());
+    let report = engine.sync_all().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert!(report.rebuilt.is_empty(), "{report:?}");
+    assert_eq!(
+        probe.applied(),
+        names(&[("a", 2), ("a", 4), ("a", 5)]),
+        "event 2 sits between the lowered checkpoint and the read; it is loaded and applied first"
+    );
+    assert_eq!(report.caught_up_events, 3);
+    assert_eq!(c.cp(&rm, "a").await, Some((1, 5)));
+}
+
+// Review F6 and criterion 21: a handled event past the checkpoint retyped to
+// an unhandled type is skipped by the type-filtered read; its signature must
+// still be checked, so sync fails instead of passing over it.
+pub async fn a_handled_event_retyped_past_a_checkpoint_fails_sync<B: Backend>(b: B) {
+    if !B::INTEGRITY {
+        return;
+    }
+    let _full_scan = FULL_SCAN.lock().await;
+    let c = Ctx::new(b).await;
+    let (events, rm, probe) = c.synced(1).await;
+    c.append(&events, "a", &[(4, 'r'), (5, 'r')]).await;
+    let set_type = |event_type: &str| {
+        format!(
+            "UPDATE events SET event_type = '{event_type}' WHERE aggregate_type = '{}' \
+             AND aggregate_id = 'a' AND sequence = 4",
+            c.agg
+        )
+    };
+    c.b.exec(&set_type(&c.ignored)).await;
+    let before = c.rows(&rm).await;
+    probe.forget();
+    let engine = c.engine(&events, vec![(probe.clone(), rm.clone())]);
+    let result = engine.sync_all().await;
+    // Restore the event first, so the shared database verifies again.
+    c.b.exec(&set_type(&c.renamed)).await;
+    assert!(
+        result.is_err(),
+        "a retyped event must not be passed over: {result:?}"
+    );
+    assert_eq!(probe.apply_count(), 0);
+    assert_eq!(c.rows(&rm).await, before);
+    assert_eq!(c.cp(&rm, "a").await, Some((1, 2)));
+    let report = engine.sync_all().await.unwrap();
+    assert_eq!(report.caught_up_events, 2);
+    assert_eq!(c.cp(&rm, "a").await, Some((1, 5)));
+}
+
 // Criterion 22.
 pub async fn read_model_transaction_overlays_and_drops_cleanly<B: Backend>(b: B) {
     use arc_core::read_model_store::ReadModelTransaction;
@@ -1177,6 +1456,10 @@ macro_rules! all_checkpoint_tests {
             rebuild_all_and_rebuild_projection_always_rebuild,
             a_tampered_event_past_a_checkpoint_fails_sync,
             read_model_transaction_overlays_and_drops_cleanly,
+            a_live_write_after_a_failed_first_rebuild_still_rebuilds,
+            an_empty_projection_is_built_once,
+            catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered,
+            a_handled_event_retyped_past_a_checkpoint_fails_sync,
         );
     };
 }

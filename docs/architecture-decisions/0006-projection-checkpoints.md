@@ -107,6 +107,19 @@ the aggregate's rows.
 - A projection's name is its checkpoint identity. Renaming a projection
   rebuilds it under the new name; rows of the old name stay until deleted by
   hand (documented, not automated).
+- **Projection marker** (added after review): one reserved row per
+  projection, `(projection, aggregate_type = '', aggregate_id = '')`, with
+  `last_sequence = 0` and `version` = the projector version of the last
+  rebuild. Only a reset writes it, in the same transaction as the rebuild; the
+  live path and catch-up never create or move it. It records "this projection
+  was built at version V", which per-aggregate rows cannot: a projection with
+  no handled events yet has no aggregate rows, and one live event after a
+  failed first rebuild creates an aggregate row at `V` although nothing was
+  built. Arc aggregates always have a non-empty type, and
+  `ReadModelBatch::validate` rejects any aggregate checkpoint with an empty
+  `aggregate_type`, so the marker never collides with a real aggregate. It is
+  excluded from `checkpoint_versions` and from the catch-up join
+  (`c.aggregate_type <> ''`). One table still holds everything.
 
 ### 2. Schema
 
@@ -179,15 +192,23 @@ pub struct CheckpointWrite {
 pub enum ResetCondition {
     /// Forced rebuild (`rebuild_all`, `rebuild_projection`).
     Always,
-    /// Startup rebuild: proceed when the projection has no checkpoint rows,
-    /// or some row is older than this version and none is newer.
-    UnlessUniformAt(i64),
+    /// Startup rebuild at the reset's version V: proceed when the marker is
+    /// missing or older than V, or is V while some aggregate row is older;
+    /// never when the marker or any row is newer than V.
+    UnlessBuilt,
+}
+
+/// The state a condition is evaluated against.
+pub struct ProjectionCheckpoints {
+    pub built: Option<i64>,              // marker version
+    pub versions: Option<(i64, i64)>,    // (MIN, MAX) over aggregate rows
 }
 
 #[derive(Debug, Clone)]
 pub struct ProjectionReset {
     pub projection: String,
     pub table: String,
+    pub version: i64,                    // the marker is written at this version
     pub condition: ResetCondition,
 }
 
@@ -220,14 +241,21 @@ fn supports_checkpoints(&self) -> bool { false }
 async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>>;
     // default: Err(Unsupported)
 
-/// (MIN(version), MAX(version)) over the projection's rows; None when it has no rows.
+/// (MIN(version), MAX(version)) over the projection's aggregate rows (the
+/// marker excluded); None when it has none.
 async fn checkpoint_versions(&self, projection: &str) -> ReadModelResult<Option<(i64, i64)>>;
     // default: Err(Unsupported)
 
+/// The marker version and `checkpoint_versions`, what a reset condition reads.
+async fn projection_checkpoints(&self, projection: &str) -> ReadModelResult<ProjectionCheckpoints>;
+    // default: checkpoint(marker key) + checkpoint_versions
+
 /// Apply a batch in one database transaction, in this order:
-/// 1. `reset`: evaluate `condition` (Conflict if it does not hold), then
-///    `DELETE FROM projection_checkpoints WHERE projection = ?` and
-///    `DELETE FROM {table}`;
+/// 1. `reset`: evaluate `condition` against the marker and the aggregate rows
+///    (Conflict if it does not hold), then
+///    `DELETE FROM projection_checkpoints WHERE projection = ?`,
+///    `DELETE FROM {table}`, and insert the marker
+///    `(projection, reset.version, '', '', 0)`;
 /// 2. `checkpoints`, sorted by key: `expected: None` ->
 ///    `INSERT ... ON CONFLICT (projection, aggregate_type, aggregate_id) DO NOTHING`;
 ///    `expected: Some(e)` -> `UPDATE ... SET version = next.version,
@@ -429,23 +457,26 @@ table `T`, and `es` the engine's event store.
    or write.
 1. For each non-checkpointed projection: today's `rebuild` (clear, replay).
    A failure goes into `failures`.
-2. For each checkpointed `P`: `versions = store.checkpoint_versions(P)`. An
-   `Err` here (including the missing-table error) makes `sync_all` return
-   `Err`.
-3. If any row is newer (`versions = Some((_, max))` with `max > V`), log a
-   warning, record a projection-level `VersionAhead` failure and change
-   nothing for `P`: no reset, no catch-up, no checkpoint write (skip step 4).
-   An older binary during a rolling deploy must not overwrite a newer
-   projector's rows. Otherwise, if `versions != Some((V, V))` (none, all
-   older, or older mixed with `V`), rebuild: `events =
-   es.stream_for_projection(H, All)` (`Err` makes `sync_all` return `Err`);
-   `tx = begin_with_reset(store, { P, T, UnlessUniformAt(V) })`; apply each
-   event in order with `apply_in`; record the highest sequence per aggregate;
-   one `advance_checkpoint { expected: None, next: { V, max } }` per
-   aggregate; `commit`. `Conflict` means the condition stopped holding
-   before the commit: re-read `checkpoint_versions(P)`; if a row is now newer
-   than `V`, handle it as above, otherwise another engine rebuilt it first:
-   log at info and continue to step 4. Any other error: add a projection-level
+2. For each checkpointed `P`: `state = store.projection_checkpoints(P)` (the
+   marker version `built` and the aggregate rows' `versions`). An `Err` here
+   (including the missing-table error) makes `sync_all` return `Err`.
+3. If the marker or any row is newer than `V`, log a warning, record a
+   projection-level `VersionAhead` failure and change nothing for `P`: no
+   reset, no catch-up, no checkpoint write (skip step 4). An older binary
+   during a rolling deploy must not overwrite a newer projector's rows.
+   Otherwise the marker decides: missing or older than `V` → rebuild; equal
+   to `V` → already built, catch up only, unless some aggregate row is older
+   than `V` (an older projector wrote it after the rebuild, during a rolling
+   deploy), which also rebuilds. Aggregate rows alone never mean "built". To
+   rebuild: `events = es.stream_for_projection(H, All)` (`Err` makes
+   `sync_all` return `Err`); `tx = begin_with_reset(store, { P, T, V,
+   UnlessBuilt })`; apply each event in order with `apply_in`; record the
+   highest sequence per aggregate; one `advance_checkpoint { expected: None,
+   next: { V, max } }` per aggregate; `commit` (which writes the marker at
+   `V`, also when there are no events). `Conflict` means the condition
+   stopped holding before the commit: re-read `projection_checkpoints(P)`; if
+   it is now newer than `V`, handle it as above, otherwise another engine
+   rebuilt it first: log at info and continue to step 4. Any other error: add a projection-level
    failure and skip step 4 for `P`. On success push `P` to `rebuilt`.
 4. Catch-up: `events = es.stream_for_projection(H, AfterCheckpoints { P })`
    (`Err` makes `sync_all` return `Err`). Group by aggregate, keeping the
@@ -453,7 +484,10 @@ table `T`, and `es` the engine's event store.
    up to 3 attempts: `tx = begin`, `cp = tx.checkpoint(key)`; if
    `cp.version > V`, record a `VersionAhead` failure and move on; apply with
    `apply_in` the events whose `sequence > cp.last_sequence` (all when no
-   row); `advance_checkpoint { expected: cp, next: { cp.version or V, last
+   row). If the first of them is past `cp.last_sequence + 1` (the read saw a
+   higher checkpoint that a concurrent reset has since lowered), first
+   `load_stream_from(type, id, cp.last_sequence + 1)` and apply the handled
+   events before it, as the live gap rule does; `advance_checkpoint { expected: cp, next: { cp.version or V, last
    applied sequence } }`; `commit`. `Conflict`: retry from `begin`. After 3
    conflicts or any other error: record an aggregate-level failure and go on.
    Each aggregate commits on its own, so one bad event does not hold back the
@@ -481,13 +515,13 @@ checkpoints), today's `rebuild` for the others. Errors are returned as today.
      third conflict: return `HandleFailed`, as today.
 
 The live path never changes an existing row's `version`: only a reset does.
-A projection whose rebuild failed, or (under NATS) was never rebuilt for a new
-version, keeps getting events applied, keeps its old version, and is rebuilt
-at the next `sync_all`. New rows are written at `V`; a mix of older and
-current versions also triggers a rebuild. No path lets an older projector
-overwrite a newer row: `process` and catch-up return `VersionAhead`, sync
-leaves the projection untouched, and the `UnlessUniformAt(V)` reset condition
-is refused by every backend's `commit_batch` when any row is newer than `V`.
+A projection whose rebuild failed, or was never rebuilt for a new version,
+keeps getting events applied, keeps its old version (or, for new aggregate
+rows, `V`), and is rebuilt at the next `sync_all`, because its marker is
+missing or older. No path lets an older projector overwrite a newer row:
+`process` and catch-up return `VersionAhead`, sync leaves the projection
+untouched, and the `UnlessBuilt` reset condition is refused by every
+backend's `commit_batch` when the marker or any row is newer than `V`.
 Only a forced rebuild (`ResetCondition::Always`) replaces newer rows; that is
 the deliberate path after an intended rollback.
 
@@ -516,8 +550,10 @@ aggregate.
   applied exactly once per event.
 - **Two instances starting at once**: both may decide to rebuild. Postgres
   serializes resets with the advisory lock, SQLite with `BEGIN IMMEDIATE`; the
-  second one's `UnlessUniformAt(V)` then fails with `Conflict`, it discards
-  its staged replay and only catches up.
+  second one's `UnlessBuilt` condition then finds the marker the first one
+  wrote and fails with `Conflict`; it discards its staged replay and only
+  catches up. This holds for an empty log too: the marker is written without
+  any aggregate row.
 - **A live commit racing a rebuild**: the rebuild deletes and re-creates the
   checkpoint rows. If the rebuild commits first, the live compare-and-set
   either fails (retry, usually a duplicate) or, when the rebuild stopped
@@ -533,20 +569,30 @@ aggregate.
   projections; a projection name registered in two engines shares one set of
   checkpoints. That is correct only when both are the same projection (same
   table, version and logic); see open question 2.
-- **Startup order** stays as today: the in-process bus is subscribed, then
-  `sync_all` runs, before the HTTP server starts.
+- **Startup order**: `sync_all` runs first, in both bus modes, then the bus
+  is built (and, in-process, the engine subscribed), before the HTTP server
+  starts. No command runs before the server starts, so the in-process engine
+  misses nothing by subscribing after the sync.
+- **Benthos deliveries during a NATS-mode sync** are safe: each delivery's
+  `process` is a checkpoint compare-and-set against the same rows, a reset
+  cannot run twice (`UnlessBuilt`), and a delivery committed before a reset
+  whose read missed it is caught up by the catch-up pass that follows the
+  reset (or, for a later event, by the gap rule).
 
 ### 8. `serve.rs` and adapters
 
-`build_aggregate_runtime` (in-process mode) calls `sync_all()` in place of
-`rebuild_all()`:
+`build_aggregate_runtime` calls `sync_all()` in place of `rebuild_all()`, in
+both bus modes, before it builds the event bus:
 
 - `Ok(report)`: one info line with `rebuilt` and `caught_up_events`, and one
   error line per `SyncFailure` (projection, aggregate, error). Startup goes on.
 - `Err(error)`: return `io::Error` and startup fails.
 
-NATS mode stays as it is: no startup read (open question 1). The supplied-stack
-path stays caller-owned; the docs tell callers to use `sync_all()`.
+Under `EVENT_BUS=nats` the same sync applies projector version bumps and
+catches up events Benthos dead-lettered; it runs before the NATS connection,
+so a missing table fails startup with the migration message in both modes
+(owner decision, closing open question 1). The supplied-stack path stays
+caller-owned; the docs tell callers to use `sync_all()`.
 
 ### 9. Startup failure behavior
 
@@ -718,14 +764,23 @@ backend. "Apply count" means a counting test projector.
 18. A non-checkpointed custom `Projection` (like the `ApplyCounter` in
     `arc-es-postgres`) is cleared and replayed by `sync_all` and handled by
     `process` exactly as before; no checkpoint rows are written for it.
-19. `arc serve` with the in-process bus calls `sync_all` (log line with the
-    report) and never `rebuild_all`; with `EVENT_BUS=nats` it reads no events
-    at startup.
+19. `arc serve` calls `sync_all` (log line with the report) and never
+    `rebuild_all`, with the in-process bus and with `EVENT_BUS=nats`; under
+    NATS the sync runs before the bus connects, so a missing table exits with
+    the migration message and an event Benthos never delivered is caught up
+    at the next start.
 20. `rebuild_all` and `rebuild_projection` always rebuild, atomically, and
     write checkpoints at the current version.
 21. With `EVENT_INTEGRITY_KEY` set, catch-up of a partial stream verifies
     signatures; a tampered event past a checkpoint makes `sync_all` return
-    `Err` (SQLite and Postgres).
+    `Err` (SQLite and Postgres), including a handled event retyped to a type
+    the projection does not read.
+24. Built state comes from the marker: a failed first rebuild followed by one
+    live event still rebuilds at the next sync; a projection with no handled
+    events is rebuilt once, not at every sync, and two engines syncing it at
+    once report at most one rebuild.
+25. Catch-up whose checkpoint was lowered by a concurrent reset after its
+    read applies the events in between instead of skipping them.
 22. `ReadModelTransaction`: `get`, `find_by` and `list` reflect staged
     upserts, deletes, tombstones and truncates; `collection` returns
     `Unsupported`; dropping it writes nothing; `begin` on a store without
@@ -746,26 +801,28 @@ and run on InMemory (`crates/arc-core/tests/projection_checkpoints.rs`), SQLite
 | # | Test |
 |---|------|
 | 1 | SQLite: `the_migration_and_both_arc_base_templates_create_the_table_and_the_down_migration_drops_it`, `the_schema_fixture_defines_the_checkpoint_primary_key_and_a_missing_table_is_named`; Postgres: `initialize_schema_creates_the_checkpoint_table_and_is_idempotent_and_race_free` |
-| 2, 3 | `restart_keeps_and_does_not_replay_checkpointed_read_models` |
+| 2, 3 | `restart_keeps_and_does_not_replay_checkpointed_read_models`, `an_empty_projection_is_built_once` |
 | 4 | `catch_up_applies_only_events_past_each_checkpoint` |
 | 5 | `version_bump_rebuilds_exactly_once`, `mixed_checkpoint_versions_rebuild_once` |
 | 6 | `rebuild_is_atomic_for_concurrent_readers`, `failed_rebuild_keeps_old_rows_and_checkpoints` |
 | 7 | `live_path_is_atomic_when_a_projector_fails` |
 | 8, 9 | `process_skips_duplicates_and_fills_gaps` |
-| 10 | `benthos_delivery_advances_checkpoints_and_rejects_bad_events`; HTTP: `deliveries_advance_checkpoints_and_redeliveries_are_204_without_reapplying` |
+| 10 | `benthos_delivery_advances_checkpoints_and_rejects_bad_events`; HTTP: `deliveries_advance_checkpoints_and_redeliveries_are_204_without_reapplying`, `a_sequence_gap_delivered_to_the_endpoint_is_filled` |
 | 11 | `unhandled_events_create_and_move_no_checkpoint`, and aggregate `d` in the restart scenario |
 | 12 | `two_engines_process_the_same_event_once` |
-| 13 | `two_engines_sync_a_pending_rebuild_once` |
-| 14 | `a_checkpoint_from_a_newer_projector_is_refused` (process, Benthos 500), `sync_reports_a_newer_checkpoint_version_as_a_failure` (sync: one projection-level failure, no rebuild, no catch-up, rows and checkpoints unchanged; the backend refuses an `UnlessUniformAt` reset over a newer row), unit `a_startup_reset_never_holds_over_a_newer_version` |
+| 13 | `two_engines_sync_a_pending_rebuild_once`, `an_empty_projection_is_built_once` |
+| 14 | `a_checkpoint_from_a_newer_projector_is_refused` (process, Benthos 500), `sync_reports_a_newer_checkpoint_version_as_a_failure` (sync: one projection-level failure, no rebuild, no catch-up, rows and checkpoints unchanged; the backend refuses an `UnlessBuilt` reset over a newer row), unit `a_startup_reset_never_holds_over_a_newer_version` |
 | 15 | `live_path_keeps_the_older_version_and_the_next_sync_rebuilds` |
 | 16 | `failing_aggregate_mid_batch_leaves_it_unchanged_and_others_catch_up`, `duplicate_projection_names_fail_before_any_write`, `serve_keeps_running_when_one_aggregate_cannot_be_projected`, `serve_exits_with_the_missing_migration_named_when_the_checkpoint_table_is_absent` |
 | 17 | `a_new_in_memory_store_instance_rebuilds_everything` |
 | 18 | `non_checkpointed_projections_are_cleared_and_replayed` |
-| 19 | `serve_catches_up_from_checkpoints_and_never_rebuilds_existing_read_models`; the `EVENT_BUS=nats` half is not covered (needs a `nats-server` binary) |
+| 19 | `serve_catches_up_from_checkpoints_and_never_rebuilds_existing_read_models`; NATS: `serve_syncs_projections_at_startup_with_the_nats_bus`, `serve_with_the_nats_bus_exits_with_the_missing_migration_named` (an unreachable `NATS_URL`, so no `nats-server` is needed: the sync runs before the bus connects) |
 | 20 | `rebuild_all_and_rebuild_projection_always_rebuild`, `failed_rebuild_keeps_old_rows_and_checkpoints` |
-| 21 | `a_tampered_event_past_a_checkpoint_fails_sync` (SQLite and Postgres) |
+| 21 | `a_tampered_event_past_a_checkpoint_fails_sync`, `a_handled_event_retyped_past_a_checkpoint_fails_sync` (SQLite and Postgres) |
 | 22 | `read_model_transaction_overlays_and_drops_cleanly`, `a_transaction_needs_a_store_with_checkpoint_support` |
 | 23 | `make check`, `make lint`, `cargo test --workspace --all-features` |
+| 24 | `a_live_write_after_a_failed_first_rebuild_still_rebuilds`, `an_empty_projection_is_built_once`; units `a_startup_reset_never_holds_over_a_newer_version`, `only_a_reset_may_write_the_projection_marker`, `a_reset_writes_the_marker_and_aggregate_reads_ignore_it` |
+| 25 | `catch_up_fills_events_below_the_read_when_a_checkpoint_was_lowered` (an event-store double lowers the checkpoint between the read and the catch-up commit) |
 
 ## Implementation notes
 
@@ -776,9 +833,15 @@ Where the implementation had to be more precise than the text above:
   filtered by event type skips sequences, so that chain would compare against
   the wrong predecessor. `stream_for_projection` on SQLite and Postgres uses a
   variant that takes the returned predecessor only when its sequence is
-  exactly one less, and otherwise loads the stored predecessor's signature
-  (`previous_signature_for_aggregate`). Tampering past a checkpoint still
-  fails the read, so `sync_all` returns `Err` (criterion 21).
+  exactly one less. Otherwise it loads and chain-verifies every stored event
+  the read skipped, from the aggregate's floor (its checkpoint's
+  `last_sequence` for `AfterCheckpoints`, 0 for `All`) up to the event, so a
+  skipped event's own signature is recomputed too. Tampering past a
+  checkpoint fails the read, so `sync_all` returns `Err` (criterion 21),
+  including a handled event retyped to an unhandled type. A retyped event
+  after the aggregate's last handled one is not read until the next handled
+  event of that aggregate arrives, and then fails the same way (or the live
+  gap rule's `load_stream_from` fails on it).
 - **Postgres schema lock.** `PostgresReadModelStore::initialize_schema` runs
   the `users_view` DDL and `PROJECTION_CHECKPOINTS_SCHEMA` in the same
   transaction behind one `pg_advisory_xact_lock`. Locking only the checkpoint
@@ -806,17 +869,16 @@ Where the implementation had to be more precise than the text above:
   it, because the projector's write is staged and reaches the database at the
   commit, after `apply` returns. The arc-ffi "explicit replay" test keeps
   `rebuild_all` (it asserts a forced replay); the startup-modelling tests in
-  arc-stack, arc-web and arc-ffi call `sync_all`.
+  arc-stack, arc-web and arc-ffi call `sync_all`. With the marker, the
+  arc-stack assembly test syncs once at its first start (before it dispatches)
+  instead of only after a live write: rows a live write created without a
+  prior build are not a build, so a sync after them alone rebuilds once.
 
 ## Open questions (owner)
 
-1. **Should NATS mode also run `sync_all` at startup?** Today it reads nothing
-   at start and this ADR keeps that. Without it, a projector version bump
-   under NATS never rebuilds, and events that were dead-lettered stay
-   unprojected until a later event of the same aggregate. With the
-   compare-and-set rules, running it beside Benthos is safe.
-   *Recommendation:* yes, as a separate follow-up change, so this one stays
-   within the approved scope.
+1. ~~**Should NATS mode also run `sync_all` at startup?**~~ Closed: the
+   owner decided yes, in this change. `arc serve` syncs in both bus modes
+   (sections 7 and 8, criterion 19).
 2. **Projection names across aggregate registrations.** Two registrations
    with projectors of the same name share checkpoints. *Recommendation:*
    reject it at `serve` startup unless the name, view and version all match,

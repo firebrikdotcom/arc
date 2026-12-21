@@ -35,8 +35,9 @@
 //! lets `diesel migration run` control schema evolution.
 
 use arc_core::read_model_store::{
-    Checkpoint, CheckpointKey, CollectionOrder, CollectionPage, CollectionQuery, ReadModelBatch,
-    ReadModelError, ReadModelResult, ReadModelStore, Row, RowOp, Upsert,
+    reset_conflict, Checkpoint, CheckpointKey, CollectionOrder, CollectionPage, CollectionQuery,
+    ProjectionCheckpoints, ReadModelBatch, ReadModelError, ReadModelResult, ReadModelStore, Row,
+    RowOp, Upsert,
 };
 use async_trait::async_trait;
 use diesel::prelude::*;
@@ -163,11 +164,33 @@ fn load_version_range(
 ) -> ReadModelResult<VersionRange> {
     diesel::sql_query(
         "SELECT COUNT(*) AS rows, MIN(version) AS min_version, MAX(version) AS max_version \
-         FROM projection_checkpoints WHERE projection = ?",
+         FROM projection_checkpoints WHERE projection = ? AND aggregate_type <> ''",
     )
     .bind::<Text, _>(projection)
     .get_result::<VersionRange>(conn)
     .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))
+}
+
+/// The marker version and aggregate version range of a projection.
+fn load_projection_checkpoints(
+    conn: &mut SqliteConnection,
+    projection: &str,
+) -> ReadModelResult<ProjectionCheckpoints> {
+    let versions = load_version_range(conn, projection)?.versions();
+    let marker = CheckpointKey::projection_marker(projection);
+    let built: Vec<CheckpointRow> = diesel::sql_query(
+        "SELECT version, last_sequence FROM projection_checkpoints \
+         WHERE projection = ? AND aggregate_type = ? AND aggregate_id = ?",
+    )
+    .bind::<Text, _>(&marker.projection)
+    .bind::<Text, _>(&marker.aggregate_type)
+    .bind::<Text, _>(&marker.aggregate_id)
+    .load(conn)
+    .map_err(|e| checkpoint_error(e, ReadModelError::query_failed))?;
+    Ok(ProjectionCheckpoints {
+        built: built.first().map(|row| row.version),
+        versions,
+    })
 }
 
 /// A row operation with its identifier checked and its row serialized, ready
@@ -246,17 +269,26 @@ fn run_op(conn: &mut SqliteConnection, op: &PreparedOp) -> ReadModelResult<()> {
 /// transaction.
 fn apply_checkpoints(conn: &mut SqliteConnection, batch: &ReadModelBatch) -> ReadModelResult<()> {
     if let Some(reset) = &batch.reset {
-        let range = load_version_range(conn, &reset.projection)?;
-        if !reset.condition.holds(range.versions()) {
-            return Err(ReadModelError::conflict(format!(
-                "projection '{}' is already built at its current version or a newer one",
-                reset.projection
-            )));
+        let state = load_projection_checkpoints(conn, &reset.projection)?;
+        if !reset.condition.holds(reset.version, state) {
+            return Err(reset_conflict(&reset.projection));
         }
         diesel::sql_query("DELETE FROM projection_checkpoints WHERE projection = ?")
             .bind::<Text, _>(&reset.projection)
             .execute(conn)
             .map_err(|e| checkpoint_error(e, ReadModelError::write_failed))?;
+        let marker = CheckpointKey::projection_marker(&reset.projection);
+        diesel::sql_query(
+            "INSERT INTO projection_checkpoints \
+             (projection, version, aggregate_type, aggregate_id, last_sequence) \
+             VALUES (?, ?, ?, ?, 0)",
+        )
+        .bind::<Text, _>(&marker.projection)
+        .bind::<BigInt, _>(reset.version)
+        .bind::<Text, _>(&marker.aggregate_type)
+        .bind::<Text, _>(&marker.aggregate_id)
+        .execute(conn)
+        .map_err(|e| checkpoint_error(e, ReadModelError::write_failed))?;
         diesel::sql_query(format!("DELETE FROM {}", reset.table))
             .execute(conn)
             .map_err(|e| ReadModelError::write_failed(e.to_string()))?;
@@ -586,6 +618,24 @@ impl ReadModelStore for SqliteReadModelStore {
         .map_err(|e| ReadModelError::other(format!("Task join error: {e}")))?
     }
 
+    async fn projection_checkpoints(
+        &self,
+        projection: &str,
+    ) -> ReadModelResult<ProjectionCheckpoints> {
+        let pool = self.pool.clone();
+        let gate = self.gate.clone();
+        let projection = projection.to_string();
+        tokio::task::spawn_blocking(move || -> ReadModelResult<ProjectionCheckpoints> {
+            let mut conn = pool.get().map_err(|e| {
+                ReadModelError::query_failed(format!("Failed to get connection: {e}"))
+            })?;
+            let _reading = gate.read(&mut conn);
+            load_projection_checkpoints(&mut conn, &projection)
+        })
+        .await
+        .map_err(|e| ReadModelError::other(format!("Task join error: {e}")))?
+    }
+
     /// One `spawn_blocking` closure: the write slot, then one `BEGIN
     /// IMMEDIATE` transaction for the reset, the checkpoints and the row
     /// operations; the permit is released on the same thread.
@@ -744,11 +794,34 @@ mod tests {
             "Alice"
         );
 
+        // Aggregate rows but no marker (a live write after a failed first
+        // rebuild): a startup reset proceeds and writes the marker.
         let reset = ProjectionReset {
             projection: "P".into(),
             table: "users_view".into(),
-            condition: ResetCondition::UnlessUniformAt(1),
+            version: 1,
+            condition: ResetCondition::UnlessBuilt,
         };
+        store
+            .commit_batch(ReadModelBatch {
+                reset: Some(reset.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(store.list("users_view").await.unwrap().is_empty());
+        assert_eq!(store.checkpoint(&key).await.unwrap(), None);
+        let marker = CheckpointKey::projection_marker("P");
+        assert_eq!(
+            store.checkpoint(&marker).await.unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 0
+            })
+        );
+        assert_eq!(store.checkpoint_versions("P").await.unwrap(), None);
+
+        // Built at its version: a second startup reset is refused.
         let error = store
             .commit_batch(ReadModelBatch {
                 reset: Some(reset.clone()),
@@ -760,6 +833,7 @@ mod tests {
         store
             .commit_batch(ReadModelBatch {
                 reset: Some(ProjectionReset {
+                    version: 2,
                     condition: ResetCondition::Always,
                     ..reset
                 }),
@@ -767,8 +841,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(store.list("users_view").await.unwrap().is_empty());
-        assert_eq!(store.checkpoint(&key).await.unwrap(), None);
+        assert_eq!(
+            store.projection_checkpoints("P").await.unwrap().built,
+            Some(2)
+        );
 
         let mut conn = store.pool.get().unwrap();
         diesel::sql_query("DROP TABLE projection_checkpoints")

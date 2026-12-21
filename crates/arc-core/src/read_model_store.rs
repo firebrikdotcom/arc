@@ -131,7 +131,35 @@ impl CheckpointKey {
             aggregate_id: aggregate_id.into(),
         }
     }
+
+    /// The reserved projection-level marker row of `projection`: an empty
+    /// `aggregate_type` and an empty `aggregate_id`
+    /// ([`PROJECTION_MARKER_AGGREGATE`]). Only a reset writes it, at the
+    /// projector version it rebuilt with and `last_sequence = 0`; it records
+    /// that the projection was built, even when no aggregate has a handled
+    /// event yet. It is never a per-aggregate checkpoint.
+    pub fn projection_marker(projection: impl Into<String>) -> Self {
+        Self::new(
+            projection,
+            PROJECTION_MARKER_AGGREGATE,
+            PROJECTION_MARKER_AGGREGATE,
+        )
+    }
+
+    /// True for the reserved marker key. Any key with an empty
+    /// `aggregate_type` is reserved: no aggregate checkpoint may use one.
+    pub fn is_projection_marker(&self) -> bool {
+        self.aggregate_type == PROJECTION_MARKER_AGGREGATE
+    }
 }
+
+/// `aggregate_type` and `aggregate_id` of the projection-level marker row in
+/// `projection_checkpoints`. Arc aggregates always have a non-empty type, and
+/// [`ReadModelBatch::validate`] rejects aggregate checkpoints with an empty
+/// one, so the marker never collides with a real aggregate. Backends exclude
+/// rows with an empty `aggregate_type` from
+/// [`ReadModelStore::checkpoint_versions`] and from the catch-up read.
+pub const PROJECTION_MARKER_AGGREGATE: &str = "";
 
 /// Every handled event of the aggregate with `sequence <= last_sequence` has
 /// been applied, by a projector at `version`.
@@ -149,38 +177,75 @@ pub struct CheckpointWrite {
     pub next: Checkpoint,
 }
 
+/// What a reset condition is evaluated against: the projection's marker
+/// version and the `(MIN(version), MAX(version))` over its aggregate
+/// checkpoint rows (the marker excluded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProjectionCheckpoints {
+    /// Version of the reserved marker row; `None` when the projection was
+    /// never reset (rebuilt).
+    pub built: Option<i64>,
+    /// Version range over the aggregate rows; `None` when there are none.
+    pub versions: Option<(i64, i64)>,
+}
+
+impl ProjectionCheckpoints {
+    /// The newest version any row of the projection carries, marker included.
+    pub fn newest(&self) -> Option<i64> {
+        match (self.built, self.versions.map(|(_, max)| max)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// True when some row was written by a projector newer than `version`.
+    pub fn is_ahead_of(&self, version: i64) -> bool {
+        self.newest().is_some_and(|newest| newest > version)
+    }
+}
+
 /// When a [`ProjectionReset`] may proceed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetCondition {
     /// Forced rebuild (`rebuild_all`, `rebuild_projection`).
     Always,
-    /// Startup rebuild at this version: proceed when the projection has no
-    /// checkpoint rows, or when some row is older and none is newer. Every
-    /// row at exactly this version means it is already built; any row at a
-    /// newer version means a newer projector owns it, and an older one must
-    /// not overwrite it.
-    UnlessUniformAt(i64),
+    /// Startup rebuild at the reset's version `V`. Decided from the marker:
+    /// no marker or a marker older than `V` proceeds; a marker at `V`
+    /// proceeds only when some aggregate row is older than `V` (rows an older
+    /// projector wrote after the rebuild, during a rolling deploy). Any row
+    /// or marker newer than `V` refuses it: a newer projector owns the
+    /// projection, and an older one must not overwrite it.
+    UnlessBuilt,
 }
 
 impl ResetCondition {
-    /// Whether the reset may proceed given the projection's
-    /// `(MIN(version), MAX(version))` over its checkpoint rows.
-    pub fn holds(&self, versions: Option<(i64, i64)>) -> bool {
-        match (self, versions) {
-            (ResetCondition::Always, _) | (ResetCondition::UnlessUniformAt(_), None) => true,
-            (ResetCondition::UnlessUniformAt(version), Some((min, max))) => {
-                max <= *version && min < *version
+    /// Whether a reset at `version` may proceed over `state`.
+    pub fn holds(&self, version: i64, state: ProjectionCheckpoints) -> bool {
+        match self {
+            ResetCondition::Always => true,
+            ResetCondition::UnlessBuilt => {
+                if state.is_ahead_of(version) {
+                    return false;
+                }
+                match state.built {
+                    Some(built) if built >= version => {
+                        state.versions.is_some_and(|(min, _)| min < version)
+                    }
+                    _ => true,
+                }
             }
         }
     }
 }
 
 /// Delete a projection's checkpoints and every row of its table, first in a
-/// batch.
+/// batch, and write its marker row at `version`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionReset {
     pub projection: String,
     pub table: String,
+    /// The projector version the rebuild runs with; the marker records it.
+    pub version: i64,
     pub condition: ResetCondition,
 }
 
@@ -208,8 +273,16 @@ impl ReadModelBatch {
 
     /// Checks every backend applies before it writes: each checkpoint write
     /// must move `last_sequence` forward (and start at 1 or above).
+    /// Aggregate checkpoint keys must have a non-empty `aggregate_type`: the
+    /// empty one is the projection marker, which only a reset writes.
     pub fn validate(&self) -> ReadModelResult<()> {
         for write in &self.checkpoints {
+            if write.key.is_projection_marker() {
+                return Err(ReadModelError::write_failed(format!(
+                    "checkpoint for projection '{}' has an empty aggregate_type, which is reserved for the projection marker",
+                    write.key.projection
+                )));
+            }
             let floor = write.expected.map_or(0, |cp| cp.last_sequence);
             if write.next.last_sequence <= floor {
                 return Err(ReadModelError::write_failed(format!(
@@ -395,18 +468,36 @@ pub trait ReadModelStore: Send + Sync {
         Err(ReadModelError::unsupported("checkpoint"))
     }
 
-    /// `(MIN(version), MAX(version))` over the projection's checkpoint rows;
-    /// `None` when it has no rows.
+    /// `(MIN(version), MAX(version))` over the projection's aggregate
+    /// checkpoint rows, the projection marker excluded; `None` when it has no
+    /// aggregate rows.
     async fn checkpoint_versions(&self, projection: &str) -> ReadModelResult<Option<(i64, i64)>> {
         let _ = projection;
         Err(ReadModelError::unsupported("checkpoint_versions"))
     }
 
+    /// The projection's marker version and aggregate version range, the
+    /// state a [`ResetCondition`] is evaluated against. Two reads; the
+    /// backend re-evaluates the condition inside `commit_batch`.
+    async fn projection_checkpoints(
+        &self,
+        projection: &str,
+    ) -> ReadModelResult<ProjectionCheckpoints> {
+        let built = self
+            .checkpoint(&CheckpointKey::projection_marker(projection))
+            .await?
+            .map(|marker| marker.version);
+        let versions = self.checkpoint_versions(projection).await?;
+        Ok(ProjectionCheckpoints { built, versions })
+    }
+
     /// Apply a batch in one database transaction, in this order:
     ///
-    /// 1. `reset`: evaluate `condition` ([`ReadModelError::Conflict`] if it does
-    ///    not hold), then delete the projection's checkpoints and every row of
-    ///    its table;
+    /// 1. `reset`: evaluate `condition` against the projection's marker and
+    ///    aggregate rows ([`ReadModelError::Conflict`] if it does not hold),
+    ///    then delete the projection's checkpoints (marker included) and every
+    ///    row of its table, and insert the marker at `reset.version` with
+    ///    `last_sequence = 0`;
     /// 2. `checkpoints`, sorted by key: `expected: None` inserts and does
     ///    nothing on an existing row; `expected: Some(e)` updates only a row
     ///    still equal to `e`. A write that changes no row is a `Conflict`;
@@ -444,14 +535,15 @@ impl InMemoryReadModelStore {
         }
     }
 
-    /// Every checkpoint row of a projection (test helper).
+    /// Every aggregate checkpoint row of a projection, the marker excluded
+    /// (test helper).
     pub fn checkpoints_of(&self, projection: &str) -> Vec<(CheckpointKey, Checkpoint)> {
         let mut rows: Vec<_> = self
             .checkpoints
             .lock()
             .unwrap()
             .iter()
-            .filter(|(key, _)| key.projection == projection)
+            .filter(|(key, _)| key.projection == projection && !key.is_projection_marker())
             .map(|(key, cp)| (key.clone(), *cp))
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -512,11 +604,38 @@ fn checkpoint_versions_in(
 ) -> Option<(i64, i64)> {
     checkpoints
         .iter()
-        .filter(|(key, _)| key.projection == projection)
+        .filter(|(key, _)| key.projection == projection && !key.is_projection_marker())
         .fold(None, |acc, (_, cp)| match acc {
             None => Some((cp.version, cp.version)),
             Some((min, max)) => Some((min.min(cp.version), max.max(cp.version))),
         })
+}
+
+fn projection_checkpoints_in(
+    checkpoints: &HashMap<CheckpointKey, Checkpoint>,
+    projection: &str,
+) -> ProjectionCheckpoints {
+    ProjectionCheckpoints {
+        built: checkpoints
+            .get(&CheckpointKey::projection_marker(projection))
+            .map(|marker| marker.version),
+        versions: checkpoint_versions_in(checkpoints, projection),
+    }
+}
+
+/// The marker row a reset writes.
+fn marker_checkpoint(version: i64) -> Checkpoint {
+    Checkpoint {
+        version,
+        last_sequence: 0,
+    }
+}
+
+/// The conflict a reset whose condition does not hold returns.
+pub fn reset_conflict(projection: &str) -> ReadModelError {
+    ReadModelError::conflict(format!(
+        "projection '{projection}' is already built at its current version or a newer one"
+    ))
 }
 
 #[async_trait]
@@ -633,6 +752,16 @@ impl ReadModelStore for InMemoryReadModelStore {
         ))
     }
 
+    async fn projection_checkpoints(
+        &self,
+        projection: &str,
+    ) -> ReadModelResult<ProjectionCheckpoints> {
+        Ok(projection_checkpoints_in(
+            &self.checkpoints.lock().unwrap(),
+            projection,
+        ))
+    }
+
     async fn commit_batch(&self, batch: ReadModelBatch) -> ReadModelResult<()> {
         if batch.is_empty() {
             return Ok(());
@@ -644,14 +773,11 @@ impl ReadModelStore for InMemoryReadModelStore {
         // Check the reset condition and every compare-and-set against the
         // state the batch would see, before anything is applied.
         if let Some(reset) = &batch.reset {
-            if !reset
-                .condition
-                .holds(checkpoint_versions_in(&checkpoints, &reset.projection))
-            {
-                return Err(ReadModelError::conflict(format!(
-                    "projection '{}' is already built at its current version or a newer one",
-                    reset.projection
-                )));
+            if !reset.condition.holds(
+                reset.version,
+                projection_checkpoints_in(&checkpoints, &reset.projection),
+            ) {
+                return Err(reset_conflict(&reset.projection));
             }
         }
         let reset_projection = batch.reset.as_ref().map(|r| r.projection.as_str());
@@ -677,6 +803,10 @@ impl ReadModelStore for InMemoryReadModelStore {
 
         if let Some(reset) = &batch.reset {
             checkpoints.retain(|key, _| key.projection != reset.projection);
+            checkpoints.insert(
+                CheckpointKey::projection_marker(&reset.projection),
+                marker_checkpoint(reset.version),
+            );
             tables.remove(&reset.table);
         }
         checkpoints.extend(staged);
@@ -821,20 +951,23 @@ impl<'a> ReadModelTransaction<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The staged checkpoint if any, else `None` after a reset of its
-    /// projection, else the base store's row.
+    /// The staged checkpoint if any; after a reset of its projection, the
+    /// staged marker for the marker key and `None` for any other; else the
+    /// base store's row.
     pub async fn checkpoint(&self, key: &CheckpointKey) -> ReadModelResult<Option<Checkpoint>> {
         {
             let staged = self.staged();
             if let Some(write) = staged.checkpoints.get(key) {
                 return Ok(Some(write.next));
             }
-            if staged
+            if let Some(reset) = staged
                 .reset
                 .as_ref()
-                .is_some_and(|reset| reset.projection == key.projection)
+                .filter(|reset| reset.projection == key.projection)
             {
-                return Ok(None);
+                return Ok(key
+                    .is_projection_marker()
+                    .then(|| marker_checkpoint(reset.version)));
             }
         }
         self.base.checkpoint(key).await
@@ -1299,15 +1432,89 @@ mod tests {
 
     #[test]
     fn a_startup_reset_never_holds_over_a_newer_version() {
-        let at2 = ResetCondition::UnlessUniformAt(2);
-        assert!(at2.holds(None), "never built");
-        assert!(at2.holds(Some((1, 1))), "older");
-        assert!(at2.holds(Some((1, 2))), "mixed older and current");
-        assert!(!at2.holds(Some((2, 2))), "already built");
-        assert!(!at2.holds(Some((2, 3))), "current and newer");
-        assert!(!at2.holds(Some((1, 3))), "older and newer");
-        assert!(!at2.holds(Some((3, 3))), "newer");
-        assert!(ResetCondition::Always.holds(Some((3, 3))), "forced");
+        let state = |built, versions| ProjectionCheckpoints { built, versions };
+        let holds = |built, versions| ResetCondition::UnlessBuilt.holds(2, state(built, versions));
+        assert!(holds(None, None), "never built");
+        assert!(
+            holds(None, Some((2, 2))),
+            "rows from the live path, no marker"
+        );
+        assert!(holds(Some(1), None), "built by an older version");
+        assert!(holds(Some(1), Some((1, 2))), "older marker, mixed rows");
+        assert!(
+            !holds(Some(2), None),
+            "built at this version, no aggregates yet"
+        );
+        assert!(!holds(Some(2), Some((2, 2))), "already built");
+        assert!(
+            holds(Some(2), Some((1, 2))),
+            "rows an older projector wrote after the rebuild"
+        );
+        assert!(!holds(Some(2), Some((2, 3))), "current and newer rows");
+        assert!(!holds(Some(1), Some((1, 3))), "older and newer rows");
+        assert!(!holds(Some(3), None), "newer marker");
+        assert!(!holds(None, Some((3, 3))), "newer rows");
+        assert!(
+            ResetCondition::Always.holds(2, state(Some(3), Some((3, 3)))),
+            "forced"
+        );
+    }
+
+    #[test]
+    fn only_a_reset_may_write_the_projection_marker() {
+        let marker = CheckpointKey::projection_marker("P");
+        assert!(marker.is_projection_marker());
+        assert_eq!(
+            (marker.aggregate_type.as_str(), marker.aggregate_id.as_str()),
+            ("", "")
+        );
+        assert!(!key("u1").is_projection_marker());
+        for key in [marker, CheckpointKey::new("P", "", "u1")] {
+            let error = ReadModelBatch {
+                checkpoints: vec![CheckpointWrite {
+                    key,
+                    expected: None,
+                    next: cp(1, 1),
+                }],
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert!(error.to_string().contains("reserved"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_writes_the_marker_and_aggregate_reads_ignore_it() {
+        let store = InMemoryReadModelStore::new();
+        store
+            .commit_batch(ReadModelBatch {
+                reset: Some(ProjectionReset {
+                    projection: "P".into(),
+                    table: "t".into(),
+                    version: 4,
+                    condition: ResetCondition::UnlessBuilt,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .checkpoint(&CheckpointKey::projection_marker("P"))
+                .await
+                .unwrap(),
+            Some(cp(4, 0))
+        );
+        assert_eq!(store.checkpoint_versions("P").await.unwrap(), None);
+        assert!(store.checkpoints_of("P").is_empty());
+        assert_eq!(
+            store.projection_checkpoints("P").await.unwrap(),
+            ProjectionCheckpoints {
+                built: Some(4),
+                versions: None
+            }
+        );
     }
 
     #[tokio::test]
@@ -1318,14 +1525,16 @@ mod tests {
             .upsert(Upsert::new("t", "u1", row("u1", "Old", 5)))
             .await
             .unwrap();
-        let reset = |condition| ProjectionReset {
+        store.set_checkpoint(CheckpointKey::projection_marker("P"), cp(2, 0));
+        let reset = |version| ProjectionReset {
             projection: "P".into(),
             table: "t".into(),
-            condition,
+            version,
+            condition: ResetCondition::UnlessBuilt,
         };
         let error = store
             .commit_batch(ReadModelBatch {
-                reset: Some(reset(ResetCondition::UnlessUniformAt(2))),
+                reset: Some(reset(2)),
                 ..Default::default()
             })
             .await
@@ -1335,7 +1544,7 @@ mod tests {
 
         store
             .commit_batch(ReadModelBatch {
-                reset: Some(reset(ResetCondition::UnlessUniformAt(3))),
+                reset: Some(reset(3)),
                 checkpoints: vec![CheckpointWrite {
                     key: key("u2"),
                     expected: None,
@@ -1458,6 +1667,7 @@ mod tests {
             ProjectionReset {
                 projection: "P".into(),
                 table: "t".into(),
+                version: 1,
                 condition: ResetCondition::Always,
             },
         )

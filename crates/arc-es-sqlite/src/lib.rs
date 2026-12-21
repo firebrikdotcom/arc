@@ -575,14 +575,68 @@ fn verify_stream_integrity_records(
     Ok(events)
 }
 
+/// `last_sequence` of the projection's checkpoint for one aggregate, 0 when
+/// it has none.
+fn checkpoint_floor(
+    conn: &mut SqliteConnection,
+    projection: &str,
+    (aggregate_type, aggregate_id): &(String, String),
+) -> EventStoreResult<i64> {
+    projection_checkpoints::table
+        .filter(projection_checkpoints::projection.eq(projection))
+        .filter(projection_checkpoints::aggregate_type.eq(aggregate_type))
+        .filter(projection_checkpoints::aggregate_id.eq(aggregate_id))
+        .select(projection_checkpoints::last_sequence)
+        .first::<i64>(conn)
+        .optional()
+        .map(|floor| floor.unwrap_or(0))
+        .map_err(|e| EventStoreError::database(e.to_string()))
+}
+
+/// Chain-verify the stored events of one aggregate with sequences `from..=to`
+/// (events a type-filtered read skipped) and return the last one's signature,
+/// the predecessor of the event at `to + 1`.
+fn verify_skipped_records(
+    conn: &mut SqliteConnection,
+    integrity: &IntegrityConfig,
+    (aggregate_type, aggregate_id): &(String, String),
+    from: i64,
+    to: i64,
+) -> EventStoreResult<EventSignature> {
+    let skipped: Vec<EventRecord> = events::table
+        .filter(events::aggregate_type.eq(aggregate_type))
+        .filter(events::aggregate_id.eq(aggregate_id))
+        .filter(events::sequence.between(from, to))
+        .order(events::sequence.asc())
+        .load(conn)
+        .map_err(|e| EventStoreError::database(e.to_string()))?;
+    let mut previous =
+        previous_signature_for_aggregate(conn, Some(aggregate_type), aggregate_id, from)?;
+    for record in &skipped {
+        let event = record.to_event()?;
+        let claimed = required_signature(record, aggregate_id, event.sequence)?;
+        if integrity.chain.sign_event(&previous, &event)? != claimed {
+            return Err(EventStoreError::from(IntegrityError::BrokenAt {
+                aggregate_id: event.aggregate_id,
+                sequence: event.sequence,
+            }));
+        }
+        previous = claimed;
+    }
+    Ok(previous)
+}
+
 /// Verify a stream read that may skip sequences within an aggregate (events
-/// of other types filtered out). Each event is checked against its immediate
-/// predecessor: the previous event of the read when its sequence is the one
-/// just before, else the stored predecessor.
+/// of other types filtered out). Every event is checked against its immediate
+/// predecessor, and so is every stored event the read skipped between the
+/// aggregate's floor (its checkpoint for `projection`, else 0) and the last
+/// event returned: a handled event retyped to an unhandled type fails the
+/// read instead of being passed over.
 fn verify_filtered_stream_integrity_records(
     conn: &mut SqliteConnection,
     integrity: &IntegrityConfig,
     records: &[EventRecord],
+    projection: Option<&str>,
 ) -> EventStoreResult<Vec<Event>> {
     use std::collections::HashMap;
 
@@ -592,8 +646,18 @@ fn verify_filtered_stream_integrity_records(
     for record in records {
         let event = record.to_event()?;
         let stream = (event.aggregate_type.clone(), event.aggregate_id.clone());
-        let previous = match last_by_aggregate.get(&stream) {
-            Some((sequence, sig)) if *sequence == event.sequence - 1 => sig.clone(),
+        let (after, signature) = match last_by_aggregate.get(&stream) {
+            Some((sequence, signature)) => (*sequence, Some(signature.clone())),
+            None => match projection {
+                Some(projection) => (checkpoint_floor(conn, projection, &stream)?, None),
+                None => (0, None),
+            },
+        };
+        let previous = match signature {
+            Some(signature) if after + 1 == event.sequence => signature,
+            _ if after + 1 < event.sequence => {
+                verify_skipped_records(conn, integrity, &stream, after + 1, event.sequence - 1)?
+            }
             _ => previous_signature_for_aggregate(
                 conn,
                 Some(&event.aggregate_type),
@@ -955,7 +1019,8 @@ impl EventStore for SqliteEventStore {
                         projection_checkpoints::table.on(projection_checkpoints::projection
                             .eq(projection)
                             .and(projection_checkpoints::aggregate_type.eq(events::aggregate_type))
-                            .and(projection_checkpoints::aggregate_id.eq(events::aggregate_id))),
+                            .and(projection_checkpoints::aggregate_id.eq(events::aggregate_id))
+                            .and(projection_checkpoints::aggregate_type.ne(""))),
                     )
                     .filter(events::event_type.eq_any(&event_types))
                     .filter(
@@ -982,9 +1047,12 @@ impl EventStore for SqliteEventStore {
             })?;
 
             match integrity.as_ref() {
-                Some(integrity) => {
-                    verify_filtered_stream_integrity_records(&mut conn, integrity, &records)
-                }
+                Some(integrity) => verify_filtered_stream_integrity_records(
+                    &mut conn,
+                    integrity,
+                    &records,
+                    projection.as_deref(),
+                ),
                 None => records.iter().map(|r| r.to_event()).collect(),
             }
         })

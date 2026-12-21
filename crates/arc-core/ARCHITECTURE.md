@@ -546,10 +546,15 @@ A `ProjectionUnit` over a store whose `supports_checkpoints()` is true (InMemory
 Postgres) is **checkpointed**. The `projection_checkpoints` table holds one row per
 `(projection, aggregate_type, aggregate_id)`: the projector `version` that built the rows and the
 `last_sequence` applied. Only handled event types create or move a checkpoint. Order is per
-aggregate (`events.sequence`); `events.id` is never stored.
+aggregate (`events.sequence`); `events.id` is never stored. One reserved marker row per projection
+(`aggregate_type = ''`, `aggregate_id = ''`, `last_sequence = 0`) records the version of the
+last rebuild; only a reset writes it, and aggregate reads (`checkpoint_versions`, the catch-up
+join) exclude it.
 
-- **Startup** (`ProjectionEngine::sync_all`): a projection with no checkpoints, or any checkpoint at
-  another version than `Projector::version()`, is rebuilt; then every aggregate catches up from
+- **Startup** (`ProjectionEngine::sync_all`, run by `arc serve` in both bus modes): a projection
+  whose marker is missing or older than `Projector::version()` (or whose aggregate rows include
+  one older than the marker) is rebuilt; a newer marker or row leaves it untouched with a
+  `VersionAhead` failure; then every aggregate catches up from
   its checkpoint through `EventStore::stream_for_projection(.., AfterCheckpoints)`, committing on
   its own. Duplicate names, a missing table or a failed read return `Err`; projector errors are
   reported in `SyncReport::failures`.

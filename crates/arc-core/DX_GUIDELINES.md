@@ -771,8 +771,8 @@ pub async fn rebuild(&mut self) -> Result<(), Box<dyn Error>> {
 
 Since ADR 0006 the engine does not rebuild at every start. Implement `Projector` and register it
 with `register_projector`: the resulting `ProjectionUnit` is checkpointed, and
-`ProjectionEngine::sync_all()` rebuilds it only when it has no checkpoints or its version changed,
-then applies only the events past each aggregate's checkpoint.
+`ProjectionEngine::sync_all()` rebuilds it only when it was never built (no marker row) or its
+version changed, then applies only the events past each aggregate's checkpoint.
 
 ```rust
 impl Projector for UserListProjector {

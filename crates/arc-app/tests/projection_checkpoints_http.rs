@@ -16,6 +16,9 @@ use std::{
     sync::Arc,
 };
 
+/// Both tests set `INTERNAL_PROJECTION_TOKEN`; run them one at a time.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn user_event(id: &str, sequence: i64) -> Event {
     Event::new(NewEvent {
         aggregate_type: "User",
@@ -30,6 +33,7 @@ fn user_event(id: &str, sequence: i64) -> Event {
 
 #[actix_web::test]
 async fn deliveries_advance_checkpoints_and_redeliveries_are_204_without_reapplying() {
+    let _lock = ENV_LOCK.lock().await;
     let _env = env_guard::EnvGuard::new(&[("INTERNAL_PROJECTION_TOKEN", Some("fixture-token"))]);
     let models = Arc::new(InMemoryReadModelStore::new());
     let event_store = InMemoryEventStore::new();
@@ -127,6 +131,125 @@ async fn deliveries_advance_checkpoints_and_redeliveries_are_204_without_reapply
         })
     );
     assert!(models.get(USERS_VIEW, "u1").await.unwrap().is_none());
+    handle.stop(true).await;
+}
+
+/// Records every event applied to it, so the test sees which events a
+/// delivery projected (the user projector's authoritative fold hides it).
+struct Recorder(Arc<std::sync::Mutex<Vec<i64>>>);
+
+#[async_trait::async_trait]
+impl Projector for Recorder {
+    fn name(&self) -> &str {
+        "Recorder"
+    }
+    fn handles(&self) -> Vec<String> {
+        UserProjector::new().handles()
+    }
+    async fn apply(
+        &self,
+        event: &Event,
+        _store: &dyn ReadModelStore,
+    ) -> arc_core::projection::ProjectionResult<()> {
+        self.0.lock().unwrap().push(event.sequence);
+        Ok(())
+    }
+}
+
+fn user_change(id: &str, sequence: i64, event_type: &str, payload: serde_json::Value) -> Event {
+    Event::new(NewEvent {
+        aggregate_type: "User",
+        aggregate_id: id,
+        sequence,
+        event_type,
+        payload,
+    })
+    .with_audit(AuditMetadata::test_default())
+    .with_stored_timestamp_precision()
+}
+
+#[actix_web::test]
+async fn a_sequence_gap_delivered_to_the_endpoint_is_filled() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = env_guard::EnvGuard::new(&[("INTERNAL_PROJECTION_TOKEN", Some("fixture-token"))]);
+    let models = Arc::new(InMemoryReadModelStore::new());
+    let event_store = InMemoryEventStore::new();
+    let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut engine = ProjectionEngine::new(Box::new(event_store.clone()));
+    engine.register_projector(
+        Box::new(UserProjector::new()),
+        models.clone() as Arc<dyn ReadModelStore>,
+        USERS_VIEW,
+    );
+    engine.register_projector(
+        Box::new(Recorder(applied.clone())),
+        models.clone() as Arc<dyn ReadModelStore>,
+        "recorder_view",
+    );
+    let engine = web::Data::new(engine);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(engine.clone())
+            .service(handle_user_projection)
+    })
+    .workers(1)
+    .listen(listener)
+    .unwrap()
+    .run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+
+    let registered = user_event("u2", 1);
+    let renamed = user_change(
+        "u2",
+        2,
+        "ProfileUpdated",
+        serde_json::json!({"name": "Grace"}),
+    );
+    let moved = user_change(
+        "u2",
+        3,
+        "EmailChanged",
+        serde_json::json!({"email": "grace@example.test"}),
+    );
+    event_store
+        .append_to(
+            "User",
+            "u2",
+            VersionCheck::New,
+            vec![registered.clone(), renamed, moved.clone()],
+        )
+        .await
+        .unwrap();
+    let response = post(addr, &registered).await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    // Sequence 2 was dead-lettered or filtered; 3 arrives with the checkpoint at 1.
+    let response = post(addr, &moved).await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    assert_eq!(
+        *applied.lock().unwrap(),
+        vec![1, 2, 3],
+        "the missing event 2 was loaded and applied before 3"
+    );
+    for projection in ["UserProjector", "Recorder"] {
+        assert_eq!(
+            models
+                .checkpoint(&CheckpointKey::new(projection, "User", "u2"))
+                .await
+                .unwrap(),
+            Some(Checkpoint {
+                version: 1,
+                last_sequence: 3
+            }),
+            "{projection}"
+        );
+    }
+    let row = models.get(USERS_VIEW, "u2").await.unwrap().unwrap();
+    assert_eq!(row["name"], "Grace");
+    assert_eq!(row["email"], "grace@example.test");
     handle.stop(true).await;
 }
 
