@@ -98,8 +98,9 @@ let core = CoreRegistry::process()?.open::<MyAggregate, _, _>(
         let path = key.sqlite_path().unwrap().to_str().unwrap();
         prepare_schema(path).await.map_err(|_| FfiError::SchemaInitializationFailed)?;
         let stack = build_stack(DatabaseDriver::Sqlite, path, projectors(), policy()).await?;
-        // Only if this application's startup policy explicitly requests replay:
-        stack.projection_engine.rebuild_all().await
+        // Bring projections up to date from their checkpoints (ADR 0006).
+        // `rebuild_all()` forces a full rebuild if a host ever needs one.
+        stack.projection_engine.sync_all().await
             .map_err(|_| FfiError::ProjectionRebuildFailed)?;
         Ok(stack)
     },
@@ -109,8 +110,9 @@ let result = core.run(|stack| async move {
 }).await?;
 ```
 
-There is no implicit replay. Prepare schema and choose replay before returning
-readiness. Initialization side effects must be idempotent: an ordinary failure
+There is no implicit replay. Prepare schema (including the
+`projection_checkpoints` table, which the generated Android `arc_base`
+migration creates) and call `sync_all()` before returning readiness. Initialization side effects must be idempotent: an ordinary failure
 or panic unblocks all current waiters and permits a later explicit retry with
 the same configuration. The closure must never await opening its own
 aggregate/key, including recursive initialization from the same thread.

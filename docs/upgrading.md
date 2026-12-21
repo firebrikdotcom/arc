@@ -108,6 +108,56 @@ application on sqlx 0.8 can no longer pass its `PgPool` or `PgConnection` to
 types do not unify. Move the application to sqlx 0.9 and Rust 1.94, or stay on
 Arc 0.10.x.
 
+### Projection checkpoints (next release) — upgrade steps
+
+`arc serve` no longer clears and replays every read model at every start
+([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Each
+projection keeps a checkpoint per aggregate in a new `projection_checkpoints`
+table, and `ProjectionEngine::sync_all()` reads only the events past them.
+
+- **SQLite web and Android apps** own their `migrations/`. Add
+  `migrations/2026-12-20-000001_create_projection_checkpoints/up.sql`:
+
+  ```sql
+  CREATE TABLE projection_checkpoints (
+      projection     TEXT   NOT NULL,
+      version        BIGINT NOT NULL,
+      aggregate_type TEXT   NOT NULL,
+      aggregate_id   TEXT   NOT NULL,
+      last_sequence  BIGINT NOT NULL,
+      PRIMARY KEY (projection, aggregate_type, aggregate_id)
+  );
+  ```
+
+  and `down.sql`: `DROP TABLE IF EXISTS projection_checkpoints;`. Then run
+  `make migrate`. (An Android app adds the same folder under
+  `rust/migrations/` and lists it in `rust/src/schema.rs`.) Without the table
+  `arc serve` exits with `projection_checkpoints table is missing; apply the
+  Arc migration create_projection_checkpoints`; it never falls back to the old
+  rebuild.
+- **Postgres apps:** nothing to do. `PostgresReadModelStore::initialize_schema`
+  creates the table at the next start.
+- **First start after the upgrade:** no checkpoints exist yet, so every
+  projection is rebuilt once, in one transaction; readers keep seeing the old
+  rows until it commits. Later starts only catch up.
+- **Changing a projector:** bump `Projector::version()` (default `1`) when
+  `apply` changes in a way that requires existing rows to be rebuilt. The next
+  start rebuilds that projection once. A projection's `name()` is its
+  checkpoint identity: renaming it rebuilds it under the new name, and the old
+  name's rows stay in `projection_checkpoints` until you delete them.
+- **Supplied stacks and FFI hosts** that call `rebuild_all()` at startup
+  should call `sync_all()` instead and log its `SyncReport`. `rebuild_all()`
+  still forces a full rebuild, now atomically.
+- **Startup failures:** `sync_all()` returns `Err` (and `arc serve` exits) on
+  duplicate projection names in one registration, a missing checkpoint table,
+  or a failed read. A projector error for one projection or aggregate is
+  reported in `SyncReport::failures`, logged, and startup continues with the
+  last committed state.
+- **Breaking API details:** exhaustive matches on `ReadModelError` gain
+  `Conflict` and `Unsupported`, on `ProjectionError` `VersionAhead`. Custom
+  `EventStore`, `ReadModelStore` and `Projection` implementations compile
+  unchanged and keep clear-and-replay (no checkpoints).
+
 - **SemVer:** `0.x` releases move in lockstep. A patch bump is compatible; a
   minor bump may break the public API surface defined in ADR 0002.
 - **Event envelopes** evolve additively within an `envelope_version`.
