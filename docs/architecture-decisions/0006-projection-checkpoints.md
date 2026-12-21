@@ -534,8 +534,8 @@ projections; the result is `Ok`. The command that produced the event has
 already appended it, so failing the handler would only turn a stored event
 into a failed command (`CommandBus` returns `PublishFailed` after the append)
 without writing anything. The event is not lost: it is past the aggregate's
-checkpoint, so an up-to-date instance's startup catch-up applies it, or the
-forced rebuild below after a rollback. `process` itself keeps returning
+checkpoint, so the aggregate's next event or the next start of an up-to-date instance
+applies it, or the forced rebuild below after a rollback. `process` itself keeps returning
 `VersionAhead` for retrying paths.
 
 **`sync_all_with(forced)`** (`sync_all()` is `sync_all_with(&None)`):
@@ -597,10 +597,11 @@ aggregate.
   `VersionAhead` on aggregates the newer one rebuilt, and writes nothing
   there; its `sync_all` reports the projection as a `VersionAhead` failure and
   leaves it untouched. In-process, `process_live` skips that event with a
-  warning and the command succeeds; an up-to-date instance's startup catch-up
-  applies it. Under Benthos the endpoint returns 500, which the projection
-  output retries (`backoff_on`) and then dead-letters; the next start of an
-  up-to-date instance catches it up.
+  warning and the command succeeds; it is applied by the
+  aggregate's next event or the next start of an up-to-date instance. Under Benthos the endpoint returns 500, which the projection
+  output retries (`backoff_on`) and then dead-letters; the same rule applies: the
+  next event of that aggregate or the next start of an up-to-date instance
+  catches it up.
 - **Rollback (`V+1` back to `V`)**: no instance at `V+1` is left to own the
   projection, so it would stay frozen at `V+1` rows with every live event
   skipped. Recovery is the operator switch `ARC_PROJECTIONS_REBUILD=<name>`
@@ -946,3 +947,5 @@ Where the implementation had to be more precise than the text above:
    with projectors of the same name share checkpoints. *Recommendation:*
    reject it at `serve` startup unless the name, view and version all match,
    in a follow-up; this change checks only within one engine.
+3. **Follow-up:** a periodic catch-up-only pass in `serve` would apply such
+   events without a restart.

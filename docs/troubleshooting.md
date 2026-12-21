@@ -93,13 +93,16 @@ it has never seen:
 
 - **In-process** (`EVENT_BUS=inprocess`): the event is skipped with a `warn` log line naming the
   projection, aggregate and both versions. The command still succeeds; the event is stored, and
-  the startup catch-up of an up-to-date instance applies it.
+  the aggregate's next event or the next start of an up-to-date instance
+  applies it.
 - **Benthos endpoint** (`EVENT_BUS=nats`): the endpoint returns 500. The projection output's
   `http_client` retries 500 (`backoff_on`), and after its retries the fallback dead-letters the
-  delivery; an up-to-date instance's startup sync catches it up. It is never acknowledged with 204.
+  delivery; the aggregate's next event or the next start of an up-to-date instance
+  applies it. It is never acknowledged with 204.
 - **Startup sync**: the projection is reported as a `VersionAhead` failure and left unchanged.
 
-During a rolling deploy this resolves itself once every instance runs the new version. If you
+After a rolling deploy, restart one up-to-date instance to apply skipped events at once;
+otherwise each is applied on its aggregate's next event. If you
 rolled back on purpose and want the older version's read model, rebuild it at the running version
 with the operator switch, then remove it:
 

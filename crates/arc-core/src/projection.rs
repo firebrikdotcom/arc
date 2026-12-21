@@ -579,9 +579,9 @@ impl ProjectionEngine {
     /// comes from a newer projector version is logged at `warn` and skipped,
     /// with nothing written, and the other projections still get the event.
     /// The command that produced the event has already appended it, so
-    /// failing here would only fail the command; the event is not lost, the
-    /// startup catch-up of an up-to-date instance applies it (or, after a
-    /// rollback, the forced rebuild selected with `ARC_PROJECTIONS_REBUILD`).
+    /// failing here would only fail the command; the event is not lost, but it is
+    /// applied only by the aggregate's next event or the next start of an
+    /// up-to-date instance (or, after a rollback, the forced rebuild selected with `ARC_PROJECTIONS_REBUILD`).
     /// Every other error is returned as by [`Self::process`].
     pub async fn process_live(&self, event: &Event) -> ProjectionResult<()> {
         self.process_with(event, OnVersionAhead::Skip).await
@@ -616,8 +616,9 @@ impl ProjectionEngine {
                             stored_version = stored,
                             projector_version = current,
                             "skipping an event for a projection a newer projector version owns; \
-                             nothing was written, and an up-to-date instance's startup catch-up \
-                             applies it (after a rollback, set ARC_PROJECTIONS_REBUILD)"
+                             nothing was written; it is applied by the aggregate's next event or the \
+                             next start of an up-to-date instance (after a rollback, set \
+                             ARC_PROJECTIONS_REBUILD)"
                         );
                     }
                     result => result?,

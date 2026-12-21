@@ -196,7 +196,7 @@ The projection's checkpoint for the event's aggregate is read, and then:
 | **Duplicate**: `sequence` at or below the checkpoint | Nothing is applied or written; Benthos acks it | 204 |
 | **Next**: `sequence` = checkpoint + 1 | The event is applied and the checkpoint advances in the same transaction | 204 |
 | **Gap**: `sequence` beyond checkpoint + 1 (filtered types, dead-lettered events) | The missing handled events are first read from the event store and applied, then the event; one commit | 204 |
-| **Version ahead**: the checkpoint (or, for an aggregate with none yet, the projection's marker) was written by a newer projector version | Nothing is written; Benthos retries (500 is in `backoff_on`), then dead-letters it; an up-to-date instance's startup sync catches it up | 500 |
+| **Version ahead**: the checkpoint (or, for an aggregate with none yet, the projection's marker) was written by a newer projector version | Nothing is written; Benthos retries (500 is in `backoff_on`), then dead-letters it; the aggregate's next event or the next start of an up-to-date instance applies it | 500 |
 | Conflict that survives three attempts, or a projector error | Nothing is written; Benthos retries | 500 |
 | Missing or mismatched event | Rejected before any read-model or checkpoint write | 400 |
 

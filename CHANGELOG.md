@@ -66,7 +66,7 @@
   already stored when a projection is owned by a newer projector version: it
   logs a warning (projection, aggregate, both versions), writes nothing for
   that projection, and the other projections still get the event; an
-  up-to-date instance's startup catch-up applies it. `process` and the Benthos
+  it is applied by the aggregate's next event or the next start of an up-to-date instance (restart one up-to-date instance to apply it at once). `process` and the Benthos
   endpoint still return `VersionAhead` (HTTP 500, retried by Benthos).
 - `process` and catch-up check an aggregate with no checkpoint yet against the
   projection's marker, so an older projector no longer starts a row under a

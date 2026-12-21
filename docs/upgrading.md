@@ -165,7 +165,7 @@ projector version bumps and catches up events Benthos dead-lettered.
   last committed state.
 - **Rolling back a projector version:** an older binary never overwrites rows
   a newer `Projector::version()` wrote. In-process it skips those events with
-  a warning (the command still succeeds); its startup sync reports the
+  a warning (the command still succeeds; the event is applied by the aggregate's next event or the next start of an up-to-date instance); its startup sync reports the
   projection as `VersionAhead` and leaves it alone. To serve the older
   version's read model, start once with `ARC_PROJECTIONS_REBUILD=<name>` (or
   `all`), then remove the variable; see
