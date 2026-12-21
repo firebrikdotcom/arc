@@ -16,8 +16,8 @@ default = []
 postgres = ["diesel/postgres"]
 
 [dependencies]
-arc-auth-core = { path = "../arc-auth-core", version = "0.11.1" }
-arc-web = { path = "../arc-web", version = "0.11.1" }
+arc-auth-core = { path = "../arc-auth-core", version = "0.11.2" }
+arc-web = { path = "../arc-web", version = "0.11.2" }
 argon2.workspace = true
 async-trait.workspace = true
 diesel.workspace = true
