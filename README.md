@@ -24,7 +24,7 @@ adapter.
 
 It uses Actix Web, Tera, SQLite or Postgres, NATS JetStream, and Benthos. Browser routes use cookie sessions; API routes use JWT bearer authentication.
 
-Version **0.12.0** is published across all fourteen Arc crates, plus `arc-laravel`; see the
+Version **0.13.0** is published across all fourteen Arc crates, plus `arc-laravel`; see the
 [package guide](docs/packages.md) and [changelog](CHANGELOG.md).
 
 ## Quality checks

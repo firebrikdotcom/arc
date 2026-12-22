@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 - 2026-12-22
+
+A breaking release for `arc-laravel` apps: `arc-laravel` now requires Laravel for Rust 0.4.0
+and no longer runs on 0.2.0. The other thirteen crates are unchanged apart from the lockstep
+version bump to 0.13.0.
 
 ### Changed
 
