@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-### Fixed
-
-- **arc-laravel's PostgreSQL schema lock with several write hosts**: the lock's session tries
-  each write host on its own, then the source, so a failover list (`DB_WRITE_HOSTS=pg1,pg2`)
-  no longer makes `migrate` fail when Laravel picks the host that isn't the writer's.
-
 ### Changed
 
 - **arc-laravel requires Laravel for Rust 0.4.0** (`laravel-rust` and `laravel-rust-core`
@@ -35,9 +29,10 @@
     connection is on: under `refresh_database`, the test's copy of the configured database.
     The session must be on the application writer's server (same database, schema, server
     address and port) and not in recovery, so a source that is a hot standby with the same
-    database name is never locked instead of the write endpoint; a failed first candidate is
-    logged at debug level, and `migrate` fails naming the expected and found servers when no
-    candidate matches.
+    database name is never locked instead of the write endpoint. The session tries each
+    write host on its own, then the source, so a failover list (`DB_WRITE_HOSTS=pg1,pg2`)
+    reaches the writer; each rejected candidate is logged at debug level, and `migrate`
+    fails naming the expected and found servers when no candidate matches.
   - After-commit and after-response deliveries are boxed futures: Laravel 0.4's scheduler
     leaves a debug build's scheduled task little of a 2 MiB worker stack, and a scheduled
     relay overflowed it.

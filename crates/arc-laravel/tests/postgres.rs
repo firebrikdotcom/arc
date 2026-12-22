@@ -880,8 +880,12 @@ async fn an_escalated_cursor_move_sees_appends_committed_while_it_waited() {
     })
     .await;
 
+    // A round counts only when the escalated move took its lock: the move waits at most the
+    // flush's 50 ms `lock_timeout`, so on a starved machine A's commit can land after it gave
+    // up (misses stay above zero) and the next round retries. Measured under heavy load, one
+    // retry always sufficed; ten leaves wide margin.
     let mut acquired = 0;
-    for round in 0..20 {
+    for round in 0..10 {
         let floor = app.scope(async || cursor("Account").await.unwrap()).await;
         // A appends and holds its transaction open.
         let (appended_tx, appended_rx) = tokio::sync::oneshot::channel();
