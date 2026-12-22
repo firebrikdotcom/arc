@@ -77,6 +77,9 @@ cargo publish -p arc-auth-rbac
 
 make publish-check PUBLISH_CRATES=arc-web-cli
 cargo publish -p arc-web-cli
+
+# Last. publish-check does not cover this crate; the dry run packages and builds it.
+(cd crates/arc-laravel && cargo publish --dry-run --locked && cargo publish --locked)
 ```
 
 Publish in dependency order:
@@ -105,8 +108,8 @@ cache.
 
 ## Public API Policy
 
-All fourteen reusable crates are pre-1.0 and versioned in lockstep. Within a
-compatible minor release line:
+All fourteen reusable workspace crates, and `arc-laravel`, are pre-1.0 and versioned in
+lockstep. Within a compatible minor release line:
 
 - Keep `arc-core` traits source-compatible unless there is a documented migration.
 - Treat the event envelope, `EventStore`, `ReadModelStore`, `EventBus`, `Aggregate`, and projection
@@ -119,7 +122,8 @@ Do not publish adapter crates with direct database-writing Benthos behavior. Ben
 routing/delivery layer; Arc-owned code owns projection writes.
 
 `arc-stack` and `arc-ffi` were first published in 0.9.0, published to crates.io with the
-other twelve packages; the release inventory is now fourteen packages that move together.
+other twelve packages; the release inventory is now fourteen workspace packages plus
+`arc-laravel` (since 0.12.0), which move together.
 The native adapter requires exact UniFFI 0.32.2; host binding generation is separate
 from its shipped dependencies. See [Native Adapters](ffi.md) for runtime, registry,
 feature isolation and the external Kotlin/Swift component smoke.

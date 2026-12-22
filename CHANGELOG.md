@@ -3,7 +3,7 @@
 ## 0.13.0 - 2026-12-22
 
 A breaking release for `arc-laravel` apps: `arc-laravel` now requires Laravel for Rust 0.4.0
-and no longer runs on 0.2.0. The other thirteen crates are unchanged apart from the lockstep
+and no longer runs on 0.2.0. The other fourteen crates are unchanged apart from the lockstep
 version bump to 0.13.0.
 
 ### Changed
@@ -26,16 +26,19 @@ version bump to 0.13.0.
     it begins, with the same retryable error, and `arc_laravel::transaction` and group-commit
     batches retry it. Group-commit batches whose transaction could not begin now fail their
     commands with that error, so the command bus retries them in a new batch.
-  - SQLite database files open in WAL mode unless the URL sets `journal_mode`
-    (`journal_mode=delete` keeps the rollback journal of 0.2).
+  - SQLite database files open in WAL mode unless the URL sets `journal_mode`, and with
+    `synchronous = NORMAL` unless it sets `synchronous`, whatever the journal mode. A power loss
+    can then lose recently committed transactions, events included: `synchronous=full` prevents
+    it, and `journal_mode=delete&synchronous=full` is the setup of 0.2. See "SQLite files: WAL
+    and durability" in docs/laravel.md.
   - On PostgreSQL, the schema advisory lock is held on an unregistered one-connection Laravel
     connection (0.4 has no detachable pooled connection), to the database the application's
     connection is on: under `refresh_database`, the test's copy of the configured database.
     The session must be on the application writer's server (same database, schema, server
     address and port) and not in recovery, so a source that is a hot standby with the same
     database name is never locked instead of the write endpoint. The session tries each
-    write host on its own, then the source, so a failover list (`DB_WRITE_HOSTS=pg1,pg2`)
-    reaches the writer; each rejected candidate is logged at debug level, and `migrate`
+    write host on its own, then the source, so a failover list (a `write` endpoint of
+    `Endpoint::hosts(["pg1", "pg2"])` in the connection's configuration) reaches the writer; each rejected candidate is logged at debug level, and `migrate`
     fails naming the expected and found servers when no candidate matches.
   - After-commit and after-response deliveries are boxed futures: Laravel 0.4's scheduler
     leaves a debug build's scheduled task little of a 2 MiB worker stack, and a scheduled

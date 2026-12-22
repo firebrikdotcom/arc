@@ -54,6 +54,12 @@ Application::configure()
 - Keep the store on the connection your `db::transaction` uses; on another one it refuses to
   work inside the transaction rather than commit on its own. `ARC_SEPARATE_DATABASE=true`
   opts into a database of its own, giving up atomicity with your models.
+- **SQLite durability.** Laravel for Rust 0.4 opens SQLite files in WAL mode with
+  `synchronous = NORMAL`, so a power loss can lose recently committed events. Add
+  `synchronous=full` to the database URL to keep them; see "SQLite files: WAL and durability" in
+  the guide.
+- Every transaction on a writable SQLite connection holds the write lock from its beginning, even
+  one that only reads: keep them short.
 - Aggregates derive `Serialize`/`Deserialize`; the command bus writes a snapshot every 5 events
   (Arc's default policy) in the append's transaction. Bump `SNAPSHOT_REVISION` when `apply` changes.
 - A before-response listener (`ArcEventCommitted`) failing after commit makes `db::transaction` return `AfterCommitError` (a 500 by

@@ -34,7 +34,7 @@ Laravel.
    `ARC_EVENT_INTEGRITY_KEY` (>= 32 bytes), `ARC_EVENT_INTEGRITY_KEY_ID`,
    `ARC_GROUP_COMMIT_MAX_COMMANDS` (default 1 = off) / `ARC_GROUP_COMMIT_MAX_WAIT_MS` (default 2):
    group commit for standalone commands only — up to N per transaction, each in its own savepoint
-   with its own result; a failed COMMIT fails the whole batch; adds up to the max wait per
+   with its own result; a transaction that cannot begin or a failed COMMIT fails the whole batch; adds up to the max wait per
    command; useless inside `db::transaction` and for low traffic.
 
 ## Rules
@@ -50,7 +50,10 @@ Laravel.
 - Laravel for Rust 0.4 begins SQLite transactions with `BEGIN IMMEDIATE` (the write lock is
   taken first, so reading before writing is safe); under concurrent writers a transaction can
   still meet a busy database as it begins: retry the whole transaction when
-  `arc_laravel::is_retryable(&error)`, or use `arc_laravel::transaction`, which does.
+  `arc_laravel::is_retryable(&error)`, or use `arc_laravel::transaction`, which does. A
+  transaction that only reads takes the lock too: keep them short.
+- SQLite files open in WAL mode with `synchronous = NORMAL`: a power loss can lose recently
+  committed events. Put `synchronous=full` in the URL when they must survive one.
 - Delivery is at least once: make Arc handlers and Laravel listeners idempotent. Publication is
   a per-type cursor, never passing an undelivered event. Acknowledgements are persisted to
   `event_publication_acks` in batches by a background flush (within the ack flush interval;

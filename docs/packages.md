@@ -53,6 +53,7 @@ Generated applications use published crates; they do not depend on an Arc reposi
 | `arc-auth-admin` | Sign-in, profile, password, and user-management UI |
 | `arc-auth-jwt` | API token issuance and JWT guard |
 | `arc-auth-rbac` | Role-based authorization policy and middleware |
+| `arc-laravel` | Arc's event store and event bus on a Laravel for Rust application's SQLite or PostgreSQL connection (see [Laravel for Rust](laravel.md)) |
 
 > The in-process event bus remains the zero-dependency default and is read-after-write
 > consistent. For distributed delivery, select `EVENT_BUS=nats`; Benthos (Redpanda Connect)

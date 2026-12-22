@@ -25,7 +25,9 @@ adapter.
 It uses Actix Web, Tera, SQLite or Postgres, NATS JetStream, and Benthos. Browser routes use cookie sessions; API routes use JWT bearer authentication.
 
 Version **0.13.0** is published across all fourteen Arc crates, plus `arc-laravel`; see the
-[package guide](docs/packages.md) and [changelog](CHANGELOG.md).
+[package guide](docs/packages.md) and [changelog](CHANGELOG.md). It breaks only applications that
+use `arc-laravel`, which now needs Laravel for Rust 0.4.0: see
+[how to move from 0.2](docs/laravel.md#moving-from-laravel-for-rust-02).
 
 ## Quality checks
 
@@ -168,6 +170,7 @@ Run `make help` for the complete command list.
 - `arc-web`: reusable Actix runtime and framework helpers
 - `arc-web-cli`: the published package that installs the `arc new` application and resource generator
 - `arc-app`: application-owned domains, routes, templates, validation, and migrations
+- `arc-laravel`: Arc's event store and event bus inside a Laravel for Rust application ([guide](docs/laravel.md))
 
 Benthos is the only durable distributed event router. It consumes `events.>` and delivers to HTTP or NATS handlers; it never writes Arc databases directly.
 
