@@ -131,7 +131,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arc-core"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "hmac 0.12.1",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "arc-es-postgres"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "arc-core",
  "async-trait",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "arc-es-sqlite"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "arc-core",
  "async-trait",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "arc-laravel"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "arc-core",
  "arc-es-postgres",
