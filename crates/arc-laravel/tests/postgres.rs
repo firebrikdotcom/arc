@@ -17,9 +17,9 @@ use arc_es_postgres::PostgresEventStore;
 use arc_laravel::{
     ArcLaravelEventBus, LaravelCommandBus, LaravelEventStore, command_bus, is_busy, is_retryable,
 };
+use common::sqlx::{self, Connection, Executor, PgConnection};
 use common::*;
 use laravel::db;
-use laravel::db::sqlx::{Connection, Executor, PgConnection};
 use laravel::testing::prelude::*;
 use serde_json::json;
 
@@ -575,7 +575,7 @@ async fn boot_warns_on_a_fresh_database_and_passes_once_migrated() {
     migrated
         .scope(async || {
             let store = store(&migrated).await;
-            let missing = LaravelEventStore::missing_tables_in(&store.any_connection().unwrap())
+            let missing = LaravelEventStore::missing_tables(&store.connection().unwrap())
                 .await
                 .unwrap();
             assert!(missing.is_empty(), "{missing:?}");
@@ -659,21 +659,20 @@ async fn pg_schema(url: &str) -> Vec<String> {
     let mut connection = PgConnection::connect(url).await.unwrap();
     let tables = "('events', 'snapshots', 'event_publications', \
                   'event_publication_cursors', 'event_publication_acks')";
-    let mut lines: Vec<String> =
-        laravel::db::sqlx::query_as::<_, (String,)>(laravel::db::sqlx::AssertSqlSafe(format!(
-            "SELECT 'column ' || table_name || '.' || column_name || ' ' || data_type || \
+    let mut lines: Vec<String> = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(format!(
+        "SELECT 'column ' || table_name || '.' || column_name || ' ' || data_type || \
              ' null=' || is_nullable || ' default=' || COALESCE(column_default, '-') \
              FROM information_schema.columns \
              WHERE table_schema = current_schema() AND table_name IN {tables}"
-        )))
-        .fetch_all(&mut connection)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(line,)| line)
-        .collect();
+    )))
+    .fetch_all(&mut connection)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(line,)| line)
+    .collect();
     lines.extend(
-        laravel::db::sqlx::query_as::<_, (String,)>(laravel::db::sqlx::AssertSqlSafe(format!(
+        sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(format!(
             "SELECT 'index ' || indexdef FROM pg_indexes \
              WHERE schemaname = current_schema() AND tablename IN {tables}"
         )))
@@ -684,7 +683,7 @@ async fn pg_schema(url: &str) -> Vec<String> {
         .map(|(line,)| line),
     );
     lines.extend(
-        laravel::db::sqlx::query_as::<_, (String,)>(laravel::db::sqlx::AssertSqlSafe(format!(
+        sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(format!(
             "SELECT 'constraint ' || c.conrelid::regclass::text || ' ' || c.conname || ' ' || \
              pg_get_constraintdef(c.oid) FROM pg_constraint c \
              WHERE c.conrelid::regclass::text IN {tables}"
@@ -748,7 +747,7 @@ async fn the_migration_leaves_an_interrupted_stream_index_swap_to_arc_schema_set
     db.migrated().await;
     arc.initialize_schema().await.unwrap();
 
-    let indexes: Vec<(String, String)> = laravel::db::sqlx::query_as(
+    let indexes: Vec<(String, String)> = sqlx::query_as(
         "SELECT ic.relname::text, pg_get_indexdef(ic.oid) FROM pg_index i \
          JOIN pg_class ic ON ic.oid = i.indexrelid \
          WHERE i.indrelid = 'events'::regclass \
@@ -1139,7 +1138,7 @@ async fn concurrent_build_started(url: String) {
     let mut connection = PgConnection::connect(&url).await.unwrap();
     let waiting = Instant::now();
     while waiting.elapsed() < Duration::from_secs(30) {
-        let building: i64 = laravel::db::sqlx::query_scalar(
+        let building: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_progress_create_index \
              WHERE datname = current_database() AND command = 'CREATE INDEX CONCURRENTLY'",
         )
@@ -1156,7 +1155,7 @@ async fn concurrent_build_started(url: String) {
 
 async fn publication_index_valid(url: &str) -> Option<bool> {
     let mut connection = PgConnection::connect(url).await.unwrap();
-    let valid = laravel::db::sqlx::query_scalar::<_, bool>(
+    let valid = sqlx::query_scalar::<_, bool>(
         "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('idx_events_type_id')",
     )
     .fetch_optional(&mut connection)
@@ -1238,7 +1237,7 @@ async fn the_migration_waits_while_arc_rebuilds_an_invalid_publication_index() {
 /// A session holding [`arc_laravel::SCHEMA_LOCK`] on `url`'s database, until it closes.
 async fn hold_schema_lock(url: &str) -> PgConnection {
     let mut session = PgConnection::connect(url).await.unwrap();
-    let locked: bool = laravel::db::sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(arc_laravel::SCHEMA_LOCK)
         .fetch_one(&mut session)
         .await
@@ -1365,7 +1364,7 @@ async fn the_migration_gives_up_past_the_schema_lock_limit_naming_the_holder() {
         .execute("SET application_name = 'arc-test-schema-lock-holder'")
         .await
         .unwrap();
-    let pid: i32 = laravel::db::sqlx::query_scalar("SELECT pg_backend_pid()")
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut holder)
         .await
         .unwrap();
@@ -1424,7 +1423,7 @@ async fn heap_items(url: &str) -> Option<i64> {
         connection
             .execute("CREATE EXTENSION IF NOT EXISTS pageinspect")
             .await?;
-        laravel::db::sqlx::query_scalar::<_, i64>(
+        sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM generate_series(0, \
              (pg_relation_size('events') / current_setting('block_size')::int)::int - 1) AS b, \
              heap_page_items(get_raw_page('events', b))",
@@ -1453,7 +1452,7 @@ async fn heap_items(url: &str) -> Option<i64> {
 async fn uncommitted_event(url: &str, id: &str, sequence: i64) -> PgConnection {
     let mut connection = PgConnection::connect(url).await.unwrap();
     connection.execute("BEGIN").await.unwrap();
-    laravel::db::sqlx::query(
+    sqlx::query(
         "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, \
          payload, \"timestamp\") VALUES ($1, 'Account', $2, $3, 'Deposited', '{}', 0)",
     )
@@ -1797,9 +1796,7 @@ async fn the_unique_key_upgrade_scopes_events_by_search_path() {
     let mut admin = PgConnection::connect(&db.url()).await.unwrap();
     for schema in ["legacy", "current"] {
         admin
-            .execute(laravel::db::sqlx::AssertSqlSafe(format!(
-                "CREATE SCHEMA {schema}"
-            )))
+            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .await
             .unwrap();
     }
@@ -1827,14 +1824,13 @@ async fn the_unique_key_upgrade_scopes_events_by_search_path() {
         migrate(&app(schema)).await;
     }
     for schema in ["legacy", "current"] {
-        let keys: String =
-            laravel::db::sqlx::query_scalar(laravel::db::sqlx::AssertSqlSafe(format!(
-                "SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint \
+        let keys: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint \
              WHERE conrelid = '{schema}.events'::regclass AND contype = 'u'"
-            )))
-            .fetch_one(&mut admin)
-            .await
-            .unwrap();
+        )))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
         assert_eq!(
             keys, "events_aggregate_type_aggregate_id_sequence_key,events_event_id_key",
             "{schema}"

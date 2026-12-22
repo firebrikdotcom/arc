@@ -120,7 +120,6 @@ async fn sqlite_busy_is_recognisable_and_retryable() {
     let app = configure(&format!("{}&busy_timeout=50", db.url())).create();
     migrate(&app).await;
     let store = (*app.resolve::<LaravelEventStore>().await).clone();
-    // Without snapshots each attempt reads (and so takes the write lock) once.
     let commands: LaravelCommandBus<Account> = command_bus(&store, &ArcLaravelEventBus::default())
         .unwrap()
         .with_snapshot_policy(SnapshotPolicy::Disabled);
@@ -137,7 +136,7 @@ async fn sqlite_busy_is_recognisable_and_retryable() {
             .unwrap_err();
         assert!(is_busy(&error), "{error:?}");
 
-        // Inside a transaction each attempt's read first takes the write lock (and is refused).
+        // The application's transaction takes the write lock as it begins, and is refused.
         let attempts = count_write_locks(&app).await;
         let error = db::transaction(async |_| {
             commands
@@ -157,7 +156,7 @@ async fn sqlite_busy_is_recognisable_and_retryable() {
             1,
             "never retried inside the app's transaction"
         );
-        assert_eq!(handled("busy"), 0, "the read was refused");
+        assert_eq!(handled("busy"), 0, "the transaction never began");
 
         holder.batch_execute("ROLLBACK").unwrap();
         store
@@ -375,16 +374,17 @@ async fn invalid_busy_retry_setting_fails_boot() {
     );
 }
 
-/// Counts the statements a read inside a transaction runs first on SQLite to take the write
-/// lock: one per attempt of a command dispatched in a transaction (or a group-commit batch).
+/// Counts the root transactions that begin, each of which takes SQLite's write lock first
+/// (Laravel's `BEGIN IMMEDIATE`, refused when the database stays busy): one per attempt of
+/// the application's transaction (or of a group-commit batch).
 #[cfg(feature = "sqlite")]
 async fn count_write_locks(app: &Application) -> Arc<AtomicUsize> {
     let attempts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&attempts);
     app.resolve::<DatabaseManager>()
         .await
-        .before_executing(move |query| {
-            if query.sql == "UPDATE events SET sequence = sequence WHERE 0" {
+        .before_starting_transaction(move |_, depth| {
+            if depth == 0 {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
             Ok(())
@@ -443,7 +443,6 @@ async fn sqlite_busy_in_a_group_commit_batch_is_retried_in_a_new_batch() {
     migrate(&app).await;
     let store = (*app.resolve::<LaravelEventStore>().await).clone();
     assert!(store.group_commit().is_some());
-    // Without snapshots each attempt reads (and so takes the write lock) once.
     let commands: LaravelCommandBus<Account> = command_bus(&store, &ArcLaravelEventBus::default())
         .unwrap()
         .with_snapshot_policy(SnapshotPolicy::Disabled);
@@ -460,7 +459,8 @@ async fn sqlite_busy_in_a_group_commit_batch_is_retried_in_a_new_batch() {
             )
             .await
             .unwrap();
-        // Each batch runs the command in a savepoint, whose read takes the write lock first.
+        // Each batch is a transaction that takes the write lock as it begins; a refused one
+        // runs no command, and the command bus retries it in a new batch.
         let tried = attempts.swap(0, Ordering::SeqCst);
         assert!(tried >= 2, "{tried}");
         assert_eq!(

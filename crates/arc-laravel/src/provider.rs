@@ -6,7 +6,7 @@ use arc_core::event_store::{EventStoreError, EventStoreResult};
 use arc_core::retry::RetryPolicy;
 use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
-use laravel::db::{AnyConnection, DatabaseManager};
+use laravel::db::{Connection, DatabaseManager};
 use laravel::foundation::ServiceProvider;
 
 use crate::sql::{self, Dialect};
@@ -305,10 +305,10 @@ impl ServiceProvider for ArcServiceProvider {
         config.delivery()?;
         config.schema_lock_timeout()?;
         let manager = app.resolve::<DatabaseManager>().await?;
-        let connection = store.any_connection_in(&manager)?;
+        let connection = store.connection_in(&manager)?;
         Dialect::of(connection.driver())?;
         check_database_choice(config, &manager, &connection).await?;
-        let missing = LaravelEventStore::missing_tables_in(&connection).await?;
+        let missing = LaravelEventStore::missing_tables(&connection).await?;
         match missing.len() {
             0 => Ok(()),
             n if n == crate::store::TABLES.len() => {
@@ -340,7 +340,7 @@ pub(crate) fn schema_lock_timeout() -> laravel::Result<Option<std::time::Duratio
 /// another process (this crate's migration or `arc_es_postgres`'s `initialize_schema`) is
 /// creating them right now: it holds the schema lock, so boot only warns.
 async fn partially_migrated(
-    connection: &AnyConnection,
+    connection: &Connection,
     missing: Vec<&'static str>,
 ) -> laravel::Result<()> {
     let partial = |missing: Vec<&'static str>| {
@@ -352,7 +352,7 @@ async fn partially_migrated(
     if connection.driver() == laravel::db::Driver::Postgres {
         // Checked again under the lock: the holder may have finished in between.
         let checked = crate::schema_lock::try_with_lock(connection, async || {
-            LaravelEventStore::missing_tables_in(connection).await
+            LaravelEventStore::missing_tables(connection).await
         })
         .await?;
         return match checked {
@@ -382,7 +382,7 @@ async fn partially_migrated(
 async fn check_database_choice(
     config: &ArcConfig,
     manager: &DatabaseManager,
-    connection: &AnyConnection,
+    connection: &Connection,
 ) -> laravel::Result<()> {
     let default = manager.default_connection()?;
     let Some(name) = config.connection_name() else {
@@ -419,7 +419,7 @@ async fn check_database_choice(
 /// What identifies the database a connection writes to: on SQLite the canonical path of its
 /// main database file (`None` for an in-memory database), on PostgreSQL its database, schema,
 /// server address and port.
-async fn identity(connection: &AnyConnection, dialect: Dialect) -> laravel::Result<Option<String>> {
+async fn identity(connection: &Connection, dialect: Dialect) -> laravel::Result<Option<String>> {
     match dialect {
         Dialect::Sqlite => {
             let file: Option<String> = connection

@@ -269,12 +269,17 @@ impl ArcLaravelEventBus {
             job,
         })));
         let background = Arc::clone(&queued);
-        let started = laravel::task::background(async move {
+        // Boxed, like the after-commit callbacks in `publish`: outside a transaction (a relay
+        // in a scheduled task, say) they run inline, nested inside Laravel's own task
+        // wrappers, and each wrapper of an unboxed future holds (and, in a debug build, copies
+        // on the stack) the whole delivery. Laravel for Rust 0.4's scheduler leaves a task
+        // little of a 2 MiB worker stack in a debug build.
+        let started = laravel::task::background(Box::pin(async move {
             match take(&background) {
                 Some(queued) => queued.run().await,
                 None => Ok(()),
             }
-        });
+        }));
         if let Err(error) = started {
             // Shutting down: deliver inline rather than leave the events for the relay.
             tracing::debug!(%error, "after-response delivery runs inline");
@@ -358,8 +363,12 @@ impl EventBus for ArcLaravelEventBus {
         let grouped = crate::group::in_group();
         let registered = match self.delivery {
             Delivery::BeforeResponse => {
+                // Boxed, as below: see `deliver`.
                 db::after_commit(move || {
-                    report(grouped, async move { bus.deliver_inline(events).await })
+                    Box::pin(report(
+                        grouped,
+                        async move { bus.deliver_inline(events).await },
+                    ))
                 })
                 .await
             }
@@ -387,7 +396,10 @@ impl EventBus for ArcLaravelEventBus {
                 let lane = Arc::clone(&self.lane);
                 db::after_commit(move || {
                     let ticket = ticket.unwrap_or_else(|| lane.reserve());
-                    report(grouped, async move { bus.deliver(events, ticket).await })
+                    Box::pin(report(
+                        grouped,
+                        async move { bus.deliver(events, ticket).await },
+                    ))
                 })
                 .await
             }

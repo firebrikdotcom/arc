@@ -9,13 +9,15 @@ connection picks the backend at run time; its feature must be on (`cargo build
 --no-default-features --features postgres` builds a PostgreSQL-only store). MySQL and MariaDB
 are refused at boot.
 
-Pinned to `laravel-rust = "=0.2.0"` (edition 2024, Rust 1.99).
+Pinned to `laravel-rust = "=0.4.0"` (edition 2024, Rust 1.99); your app must require the same
+version. Moving an app from Laravel for Rust 0.2: see "Moving from Laravel for Rust 0.2" in the
+guide.
 
 ## What it provides
 
 | Item | Purpose |
 |---|---|
-| `LaravelEventStore` (alias `LaravelSqliteEventStore`) | Arc `EventStore` on Laravel's query API, SQLite or PostgreSQL. `any_connection()` / `missing_tables_in(&AnyConnection)` work on either; `connection()`, `connection_in()` and `missing_tables(&Connection<Sqlite>)` are kept for SQLite (feature `sqlite`). Appends (with the command's snapshot, via `append_request`) are a transaction of their own, or a savepoint inside the caller's `db::transaction`. Durable publication through a per-type cursor (`event_publication_cursors`) and batched acknowledgements (`event_publication_acks`) instead of marker rows; `flush_publication_cursor()`, `with_publication_grace()`, `with_ack_flush_interval()`. Optional HMAC integrity chain, verified on every load, failing closed; snapshots sealed with a MAC. `separate(name)` keeps Arc's tables in a database of their own. |
+| `LaravelEventStore` (alias `LaravelSqliteEventStore`) | Arc `EventStore` on Laravel's query API, SQLite or PostgreSQL. `connection()`, `connection_in(&manager)` and `missing_tables(&Connection)` work on either (`laravel::db::Connection`); `any_connection()`, `any_connection_in()` and `missing_tables_in()` are deprecated aliases from Laravel for Rust 0.2. Appends (with the command's snapshot, via `append_request`) are a transaction of their own, or a savepoint inside the caller's `db::transaction`. Durable publication through a per-type cursor (`event_publication_cursors`) and batched acknowledgements (`event_publication_acks`) instead of marker rows; `flush_publication_cursor()`, `with_publication_grace()`, `with_ack_flush_interval()`. Optional HMAC integrity chain, verified on every load, failing closed; snapshots sealed with a MAC. `separate(name)` keeps Arc's tables in a database of their own. |
 | `ArcLaravelEventBus` | Arc `EventBus` that delivers only after the outermost transaction commits (`db::after_commit`). Before the response: an optional `with_before_response(bus)` Arc bus, then `ArcEventCommitted` listeners. After the response (a background task, batches in commit order): the inner Arc bus, then `ArcEventDispatched` listeners; `with_delivery(Delivery::BeforeResponse)` / `ARC_EVENT_DELIVERY=before_response` runs it inline. Nothing after a rollback. |
 | `ArcEventDispatched` / `ArcEventCommitted` `{ pub event: arc_core::event::Event }` | The Laravel events carrying each committed Arc event, after / before the response. |
 | `wait_for_deliveries()` | Waits for this process's queued after-response deliveries (tests). They are also registered with `arc_core::delivery`, so `arc_core::delivery::wait_for_deliveries()`, `LaravelCommandBus::wait_for_deliveries()` and a relay's in-flight check see them. |
@@ -23,7 +25,7 @@ Pinned to `laravel-rust = "=0.2.0"` (edition 2024, Rust 1.99).
 | `DEFAULT_PUBLICATION_GRACE` | 5 s: how old an event must be before `pending_publications` returns it. |
 | `DEFAULT_ACK_FLUSH_INTERVAL` | 250 ms: the longest an acknowledgement stays only in memory. |
 | `is_busy`, `is_retryable`, `BUSY_PREFIX`, `RETRYABLE_PREFIX` | Recognise SQLite `BUSY`/`LOCKED` and PostgreSQL `40001`/`40P01`/`55P03` failures: `is_busy` is `EventStoreError::is_transient()` (nothing written); `is_retryable(&laravel::Error)` also accepts the database's raw error of that kind (a plain model write that met a lock), and is false after a commit (`AfterCommitError`). `LaravelCommandBus` retries a busy command itself outside a transaction; inside a transaction use `arc_laravel::transaction`. |
-| `arc_laravel::transaction(\|tx\| ..)`, `transaction_with_policy(policy, ..)`, `LaravelEventStore::transaction`, `LaravelCommandBus::transaction` | `db::transaction` that runs the whole closure again, in a new transaction, when it failed with a retryable (busy) error, under the `ARC_BUSY_RETRY_*` policy (jittered backoff, retry cap, total budget). The way to commit a model row and a command together on a shared database. On SQLite each attempt takes the write lock first, so a read-then-write closure cannot hit `SQLITE_BUSY_SNAPSHOT`. Never retries a conflict, a rejection, a constraint violation or anything after the commit; inside an open transaction it runs once, in a savepoint. The closure must be `Clone` and may run more than once. Laravel's plain `db::transaction_with_attempts` suits model-only closures (no pause, cannot see Arc errors): see the [retry guidance](../../docs/laravel.md#plain-dbtransaction_with_attempts-on-sqlite). |
+| `arc_laravel::transaction(\|tx\| ..)`, `transaction_with_policy(policy, ..)`, `LaravelEventStore::transaction`, `LaravelCommandBus::transaction` | `db::transaction` that runs the whole closure again, in a new transaction, when it failed with a retryable (busy) error, under the `ARC_BUSY_RETRY_*` policy (jittered backoff, retry cap, total budget). The way to commit a model row and a command together on a shared database. On SQLite each attempt holds the write lock from its start (Laravel's `BEGIN IMMEDIATE`), so a read-then-write closure cannot hit `SQLITE_BUSY_SNAPSHOT`. Never retries a conflict, a rejection, a constraint violation or anything after the commit; inside an open transaction it runs once, in a savepoint. The closure must be `Clone` and may run more than once. Laravel's plain `db::transaction_with_attempts` suits model-only closures (no pause, cannot see Arc errors): see the [retry guidance](../../docs/laravel.md#plain-dbtransaction_with_attempts-on-sqlite). |
 | `ARC_BUSY_RETRY_ATTEMPTS`, `ARC_BUSY_RETRY_MAX_MS`, `ARC_BUSY_RETRY_BUDGET_MS`, `store.with_retry_policy(..)`, `LaravelCommandBus::with_retry_policy(..)` | Automatic retry of a busy command outside any transaction (and of a whole `arc_laravel::transaction`), with jittered exponential backoff (defaults: 5 retries, 500 ms cap, 15 s budget). The whole command runs again, so `handle` may run more than once; commands must be `Clone` (`dispatch_once` runs one attempt). |
 | `OTHER_CONNECTION` | The error a store returns inside a transaction open on another connection. |
 | `ArcServiceProvider` | Loads `ArcConfig`, registers the migration and the store and bus singletons, checks the key, the schema and the connection choice at boot. |
@@ -83,12 +85,12 @@ Application::configure()
 
 `crates/arc-laravel` is excluded from the root workspace and has its own `Cargo.lock` and CI
 job (`arc-laravel` in `.github/workflows/ci.yml`): Laravel for Rust needs edition 2024 and Rust
-1.99, and it depends on the `sqlx` facade, which Arc's workspace forbids (see
-`.github/workflows/security.yml`). The lockfile resolves a single `libsqlite3-sys` 0.40.0,
-shared by `sqlx-sqlite` and Diesel, and the crate requires `>= 0.39` (RUSTSEC-2026-0459).
-The `postgres` feature adds `sqlx-postgres` 0.9 (pure Rust); the tests also use
-`arc-es-postgres`, which is on the same sqlx 0.9 driver crates, so the lockfile has one sqlx
-version.
+1.99, above the workspace's MSRV. Since 0.3 it no longer uses `sqlx`: its own driver layer runs
+on `rusqlite` (SQLite) and `tokio-postgres` (PostgreSQL). The lockfile resolves a single
+`libsqlite3-sys` 0.40.0, shared by `rusqlite` 0.43 and Diesel (a dev-dependency), and the
+crate requires `>= 0.39` (RUSTSEC-2026-0459). The tests also use `arc-es-postgres` and its
+sqlx 0.9 driver crates (`sqlx-core`, `sqlx-postgres`, dev-dependencies only, for the
+PostgreSQL tests' own sessions); nothing of sqlx is in the crate's normal dependencies.
 
 ```sh
 cd crates/arc-laravel
@@ -137,7 +139,8 @@ and Diesel stay SQLite-only.
   SQL write, never retries a conflict, a rejection, a constraint violation or an
   `AfterCommitError`, honours the retry cap, the budget and a disabled policy, runs once
   inside an open transaction, and lets a read-then-write closure survive a concurrent writer
-  (in WAL mode, where a plain transaction would fail with `SQLITE_BUSY_SNAPSHOT`).
+  in WAL and rollback-journal mode (a plain `db::transaction` too, now that Laravel begins with
+  `BEGIN IMMEDIATE`; a deferred one would fail with `SQLITE_BUSY_SNAPSHOT` in WAL mode).
 
 - `tests/postgres.rs` (PostgreSQL only): a conflict inside `db::transaction` leaves the
   transaction usable (savepoint recovery after `23505`), racing appends give one winner and
@@ -150,7 +153,7 @@ and Diesel stay SQLite-only.
   integrity chain, pending events and cursor both ways).
 
 - `tests/transactions.rs`: atomic commit and rollback with a Laravel model, business-rule
-  rejection, standalone append, concurrent appends (default and WAL journal modes) and
+  rejection, standalone append, concurrent appends (Laravel's default WAL and the rollback journal) and
   concurrent commands inside app transactions without `SQLITE_BUSY`, savepoint version checks,
   a writer outside the app transaction, `async_trait` keeping the task-local transaction,
   publication order and acknowledgement, failed delivery kept for the relay.

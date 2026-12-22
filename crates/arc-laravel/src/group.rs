@@ -317,7 +317,7 @@ impl Drop for Stopped<'_> {
 /// insert finds the sequence taken and the append rolls back its savepoint) rolls back only
 /// its savepoint; the other jobs still commit.
 pub(crate) async fn run_batch(store: &LaravelEventStore, batch: Vec<Job>) {
-    let connection = match store.any_connection() {
+    let connection = match store.connection() {
         Ok(connection) => connection,
         Err(error) => {
             let error = CommitError::from(error);
@@ -350,6 +350,9 @@ pub(crate) async fn run_batch(store: &LaravelEventStore, batch: Vec<Job>) {
             Ok(())
         })
         .await;
+    // Jobs the transaction never ran: it couldn't begin (on SQLite, `BEGIN IMMEDIATE` found
+    // the database busy).
+    let unrun = batch.take();
     let outcomes = std::mem::take(&mut *outcomes.lock().unwrap_or_else(PoisonError::into_inner));
     let error = match committed {
         Ok(()) => None,
@@ -362,6 +365,14 @@ pub(crate) async fn run_batch(store: &LaravelEventStore, batch: Vec<Job>) {
     };
     for finish in outcomes {
         finish.finish(error.as_ref());
+    }
+    if let Some(jobs) = unrun {
+        let error = error.unwrap_or_else(|| {
+            CommitError::other("the group-commit batch's transaction ended before its commands ran")
+        });
+        for job in jobs {
+            job.pending.fail(&error);
+        }
     }
 }
 

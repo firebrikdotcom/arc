@@ -185,9 +185,16 @@ backend_tests! {
 backend_tests! {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_appends_at_the_same_version_yield_one_winner_and_conflicts() {
-        // Laravel's default SQLite journal mode; PostgreSQL has none.
-        race_appends(None, "delete").await;
+        // Laravel's default SQLite journal mode for a database file (WAL in Laravel for Rust
+        // 0.4); PostgreSQL has none.
+        race_appends(None, "wal").await;
     }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_appends_in_rollback_journal_mode_yield_one_winner_and_conflicts() {
+    race_appends(Some("delete"), "delete").await;
 }
 
 #[cfg(feature = "sqlite")]

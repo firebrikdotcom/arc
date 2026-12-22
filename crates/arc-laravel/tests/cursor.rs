@@ -596,6 +596,8 @@ async fn a_failed_background_flush_is_retried_on_its_own() {
         // The acknowledgement is in memory; another process now holds the write lock long
         // enough for the first background flush (and its busy retries) to fail.
         let mut holder = SqliteConnection::establish(&db.file()).unwrap();
+        // A background flush may hold the lock this instant: wait for it rather than fail.
+        holder.batch_execute("PRAGMA busy_timeout = 5000").unwrap();
         holder.batch_execute("BEGIN IMMEDIATE").unwrap();
         let held = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
@@ -604,7 +606,7 @@ async fn a_failed_background_flush_is_retried_on_its_own() {
         // No dispatch, acknowledgement, relay or explicit flush follows.
         // A read can itself meet the busy timeout while the lock is held: count it as "not yet".
         eventually(async || {
-            db::default_connection_for::<laravel::db::sqlx::Sqlite>()
+            db::default_connection()
                 .unwrap()
                 .query("SELECT last_event_id FROM event_publication_cursors WHERE aggregate_type = 'Account'")
                 .scalar::<i64>()

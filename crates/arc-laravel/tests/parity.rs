@@ -21,8 +21,6 @@ use diesel::connection::SimpleConnection;
 #[cfg(feature = "sqlite")]
 use diesel::{Connection, SqliteConnection};
 #[cfg(feature = "sqlite")]
-use laravel::db::sqlx::Row;
-#[cfg(feature = "sqlite")]
 use serde_json::json;
 #[cfg(feature = "sqlite")]
 use std::sync::Arc;
@@ -49,7 +47,7 @@ fn diesel_migrate(path: &str) {
 #[cfg(feature = "sqlite")]
 /// Columns, indexes (with their columns) and foreign keys of Arc's tables.
 async fn schema() -> Vec<String> {
-    let connection = laravel::db::default_connection_for::<laravel::db::sqlx::Sqlite>().unwrap();
+    let connection = laravel::db::default_connection().unwrap();
     let mut lines = Vec::new();
     for table in [
         "events",
@@ -67,11 +65,11 @@ async fn schema() -> Vec<String> {
         {
             lines.push(format!(
                 "{table} column {} {} notnull={} default={:?} pk={}",
-                row.get::<String, _>(0),
-                row.get::<String, _>(1),
-                row.get::<i64, _>(2),
-                row.get::<Option<String>, _>(3),
-                row.get::<i64, _>(4),
+                row.try_get::<String>(0).unwrap(),
+                row.try_get::<String>(1).unwrap(),
+                row.try_get::<i64>(2).unwrap(),
+                row.try_get::<Option<String>>(3).unwrap(),
+                row.try_get::<i64>(4).unwrap(),
             ));
         }
         let mut indexes = connection
@@ -83,10 +81,10 @@ async fn schema() -> Vec<String> {
             .iter()
             .map(|row| {
                 (
-                    row.get::<String, _>(0),
-                    row.get::<i64, _>(1),
-                    row.get::<String, _>(2),
-                    row.get::<i64, _>(3),
+                    row.try_get::<String>(0).unwrap(),
+                    row.try_get::<i64>(1).unwrap(),
+                    row.try_get::<String>(2).unwrap(),
+                    row.try_get::<i64>(3).unwrap(),
                 )
             })
             .collect::<Vec<_>>();
@@ -99,7 +97,11 @@ async fn schema() -> Vec<String> {
                 .await
                 .unwrap()
                 .iter()
-                .map(|row| row.get::<Option<String>, _>(0).unwrap_or_default())
+                .map(|row| {
+                    row.try_get::<Option<String>>(0)
+                        .unwrap()
+                        .unwrap_or_default()
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             lines.push(format!(
@@ -115,9 +117,9 @@ async fn schema() -> Vec<String> {
         {
             lines.push(format!(
                 "{table} fk {} -> {}({})",
-                row.get::<String, _>(1),
-                row.get::<String, _>(0),
-                row.get::<String, _>(2),
+                row.try_get::<String>(1).unwrap(),
+                row.try_get::<String>(0).unwrap(),
+                row.try_get::<String>(2).unwrap(),
             ));
         }
     }

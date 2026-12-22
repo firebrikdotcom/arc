@@ -56,8 +56,8 @@ mod postgres {
     use std::fmt::Write as _;
     use std::time::{Duration, Instant};
 
-    use laravel::db::AnyConnection;
-    use laravel::db::sqlx::{self, Connection as _, PgConnection, Postgres, Row as _};
+    use laravel::config::database::Database;
+    use laravel::db::{Connection, DatabaseManager};
 
     use super::{SCHEMA_LOCK, SCHEMA_LOCK_TIMEOUT_ENV};
 
@@ -70,37 +70,58 @@ mod postgres {
     /// The longest query text a warning or error quotes, in characters.
     const QUERY_PREVIEW_CHARS: usize = 200;
 
-    /// A session connection of `connection`'s database that never returns to the pool, so
-    /// whatever happens to its holder (an error, or a cancelled future that drops it), the
-    /// lock is released with its session.
-    async fn session(connection: &AnyConnection) -> laravel::Result<PgConnection> {
-        let pooled = connection
-            .clone()
-            .outside_transaction()
-            .typed::<Postgres>()?
-            .acquire()
-            .await?;
-        Ok(pooled.detach())
+    /// A session of `connection`'s database (its writer) beside `connection`'s pools: an
+    /// unregistered connection of its own whose pool holds one physical connection, never
+    /// closed for being idle or old, so every query of the lock holder runs in the same
+    /// PostgreSQL session. Whatever happens to its holder (an error, or a cancelled future that
+    /// drops it), dropping the last handle closes that session, which releases the lock.
+    ///
+    /// Laravel for Rust 0.3 dropped `sqlx` and with it the detachable pooled connection this
+    /// used before; an unregistered connection is its own way to get a dedicated session.
+    fn session(connection: &Connection) -> laravel::Result<Connection> {
+        let mut config = connection.configuration().clone();
+        config.max_connections = 1;
+        config.idle_timeout = None;
+        config.max_lifetime = None;
+        // Reads go to the writer, where the lock is taken and looked up.
+        config.read = None;
+        // Its own manager: the session is unregistered and shares no query listeners or
+        // transactions with the application's connections.
+        let manager = DatabaseManager::new(&Database::default(), ".");
+        Ok(manager.connect(config)?.outside_transaction())
     }
 
-    async fn try_lock(session: &mut PgConnection) -> laravel::Result<bool> {
-        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+    async fn try_lock(session: &Connection) -> laravel::Result<bool> {
+        Ok(session
+            .query("SELECT pg_try_advisory_lock($1)")
             .bind(SCHEMA_LOCK)
-            .fetch_one(&mut *session)
-            .await
-            .map_err(laravel::Error::from)
+            .use_write_connection()
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false))
     }
 
-    /// Release the lock and close `session`. When the unlock fails, dropping the connection
-    /// ends its session, which releases the lock.
-    async fn release(mut session: PgConnection) {
-        let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+    /// Release the lock and close `session`, which ends its PostgreSQL session; when the
+    /// unlock fails, that releases the lock anyway.
+    async fn release(session: Connection) {
+        let unlocked = session
+            .query("SELECT pg_advisory_unlock($1)")
             .bind(SCHEMA_LOCK)
-            .execute(&mut session)
+            .use_write_connection()
+            .scalar::<bool>()
             .await;
-        if unlocked.is_ok() {
-            let _ = session.close().await;
+        match unlocked {
+            Ok(Some(true)) => {}
+            // The session that took the lock ended before this (its connection broke): the lock
+            // went with it, and this unlock ran on a new session.
+            Ok(_) => tracing::warn!(
+                "Arc's event store schema lock was released before its work finished: the \
+                 session holding it ended"
+            ),
+            Err(error) => tracing::warn!(%error, "couldn't release Arc's event store schema \
+                 lock; closing its session releases it"),
         }
+        session.close().await;
     }
 
     /// The granted holder of the schema lock in the current database, as `arc_es_postgres`
@@ -122,19 +143,21 @@ mod postgres {
     /// The session holding the lock, described for a log line or error (pid,
     /// `application_name`, state and for how long, open transaction, wait event, query), or
     /// `None` when nobody holds it. Fields this role may not read are left out.
-    async fn lock_holder(session: &mut PgConnection) -> laravel::Result<Option<String>> {
-        let row = sqlx::query(LOCK_HOLDER)
+    async fn lock_holder(session: &Connection) -> laravel::Result<Option<String>> {
+        let row = session
+            .query(LOCK_HOLDER)
             .bind((SCHEMA_LOCK >> 32) & 0xFFFF_FFFF)
             .bind(SCHEMA_LOCK & 0xFFFF_FFFF)
             .bind(QUERY_PREVIEW_CHARS as i32)
-            .fetch_optional(&mut *session)
+            .use_write_connection()
+            .select_one()
             .await?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let text = |column: &str| row.try_get::<Option<String>, _>(column);
-        let secs = |column: &str| row.try_get::<Option<f64>, _>(column);
-        let mut shown = match row.try_get::<Option<i32>, _>("pid")? {
+        let text = |column: &str| row.try_get::<Option<String>>(column);
+        let secs = |column: &str| row.try_get::<Option<f64>>(column);
+        let mut shown = match row.try_get::<Option<i32>>("pid")? {
             Some(pid) => format!("pid {pid}"),
             None => "a prepared transaction".to_owned(),
         };
@@ -185,19 +208,19 @@ mod postgres {
     ///
     /// A database error, `work`'s error, or a wait past `timeout` (naming the holder).
     pub(crate) async fn with_lock<T>(
-        connection: &AnyConnection,
+        connection: &Connection,
         timeout: Option<Duration>,
         work: impl AsyncFnOnce() -> laravel::Result<T>,
     ) -> laravel::Result<T> {
-        let mut session = session(connection).await?;
-        acquire(&mut session, timeout, POLL_INTERVAL, WARN_INTERVAL).await?;
+        let session = session(connection)?;
+        acquire(&session, timeout, POLL_INTERVAL, WARN_INTERVAL).await?;
         let result = work().await;
         release(session).await;
         result
     }
 
     async fn acquire(
-        session: &mut PgConnection,
+        session: &Connection,
         timeout: Option<Duration>,
         poll_interval: Duration,
         warn_interval: Duration,
@@ -254,12 +277,12 @@ mod postgres {
     /// Run `work` holding the lock if no other process holds it; `None` when one does (it is
     /// setting up the schema right now).
     pub(crate) async fn try_with_lock<T>(
-        connection: &AnyConnection,
+        connection: &Connection,
         work: impl AsyncFnOnce() -> laravel::Result<T>,
     ) -> laravel::Result<Option<T>> {
-        let mut session = session(connection).await?;
-        if !try_lock(&mut session).await? {
-            let _ = session.close().await;
+        let session = session(connection)?;
+        if !try_lock(&session).await? {
+            session.close().await;
             return Ok(None);
         }
         let result = work().await;
