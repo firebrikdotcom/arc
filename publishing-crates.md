@@ -13,7 +13,7 @@ Arc's reusable crates are published in dependency order:
 9. `arc-web-cli`
 10. `arc-laravel`, last. It is published from `crates/arc-laravel` (outside the workspace, with its own
     lockfile, so `cargo publish -p` does not apply: run `cargo publish` inside that directory) and
-    requires `arc-core` 0.12.0 on crates.io first. Its `cargo package` verify fails until then.
+    requires `arc-core` 0.13.0 on crates.io first. Its `cargo package` verify fails until then.
 
 The storage and NATS crates depend on `arc-core` by version, with a local `path` retained for
 workspace development. Publish or make `arc-core` available in the registry before running

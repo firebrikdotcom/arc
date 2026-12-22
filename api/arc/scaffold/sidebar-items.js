@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ARC_VERSION","DATABASE_VALUE_ERROR","FILES","GIT_REPOSITORY_ENV","POSTGRES_MAKE_TARGETS","POSTGRES_README"],"enum":["Database","Only"],"fn":["create_project","git_init","initialize_git","isolated_git_command","render","render_database","validate_name","write_project"],"struct":["NewProject","TemplateFile"]};
