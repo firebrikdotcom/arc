@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 - 2026-12-21
 
-Planned as 0.12.0, a breaking release: `CommandBus::dispatch` requires
+A breaking release: `CommandBus::dispatch` requires
 `A::Command: Clone`; `EventStoreError` has a new `Transient` variant; every
 `Aggregate` must be `Serialize + DeserializeOwned` (and gains a defaulted
 `SNAPSHOT_REVISION` constant); and snapshots are on by default, so a `None`
@@ -113,7 +113,7 @@ with no compile error. See docs/upgrading.md.
   `db::transaction`; `ArcConfig` reads the same variables (boot fails on an
   invalid value) and passes them through `LaravelEventStore::with_retry_policy`;
   `LaravelCommandBus::with_retry_policy`. See docs/command-bus.md.
-- `arc-laravel` (unreleased crate) supports PostgreSQL behind its new
+- `arc-laravel` (first published in 0.12.0) supports PostgreSQL behind its new
   `postgres` cargo feature (`sqlite` stays the default). The store, renamed
   `LaravelEventStore` (`LaravelSqliteEventStore` remains as an alias), follows the
   driver of the configured Laravel connection; boot refuses MySQL and MariaDB.

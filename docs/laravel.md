@@ -29,8 +29,8 @@ kind of listener — an Arc `EventHandler` or a Laravel `#[listener]` — or it 
 ```toml
 # Cargo.toml of your Laravel app
 [dependencies]
-arc-core = "0.9"
-arc-laravel = { git = "https://github.com/firebrikdotcom/arc" }  # not yet on crates.io
+arc-core = "0.12"
+arc-laravel = "0.12"
 ```
 
 `arc-laravel` enables `laravel-rust`'s `database-sqlite` feature (its default `sqlite`

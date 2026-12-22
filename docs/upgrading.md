@@ -119,7 +119,7 @@ ACCESS EXCLUSIVE lock that blocks reads and writes while the new unique index
 builds, so appends keep going only on databases already at 0.6 or later; see
 [Postgres setup](postgres-setup.md#locks-and-index-builds-during-initialize_schema).
 
-### Transient-error retry (0.12.0, unreleased) — breaking changes
+### Transient-error retry (0.12.0) — breaking changes
 
 The command bus now runs a command again when the database was busy (SQLite
 "database is locked", PostgreSQL `40001`, `40P01` or `55P03`). This changes the
@@ -157,7 +157,7 @@ public API, so the release that ships it is a minor bump (`0.12.0`).
   (`busy_retry_attempts`, `busy_retry_max_ms`, `busy_retry_budget_ms`), so a
   struct literal needs them.
 
-### Automatic snapshots (0.12.0, unreleased) — breaking changes
+### Automatic snapshots (0.12.0) — breaking changes
 
 The command bus now snapshots every aggregate by default, once five events have
 accumulated since its last snapshot. Arc is beta, so there is no compatibility
@@ -199,7 +199,7 @@ shim; update applications as follows.
   `acknowledge_publications`. `save_snapshot` must not replace a stored snapshot
   with a lower version (the bundled stores enforce this).
 
-### Event delivery timing and cursor publication (0.12.0, unreleased)
+### Event delivery timing and cursor publication (0.12.0)
 
 Default behaviour is unchanged: event handlers, projections and the publication
 acknowledgement still run before `dispatch` returns. Things to know:
