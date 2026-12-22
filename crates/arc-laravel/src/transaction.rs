@@ -1,12 +1,11 @@
 //! A `db::transaction` that runs again, whole, when the database was busy.
 
 use arc_core::retry::RetryPolicy;
-use laravel::db::{AnyConnection, AnyTransaction};
+use laravel::db::{Connection, Transaction};
 use tokio::time::Instant;
 
 use crate::LaravelEventStore;
 use crate::is_retryable;
-use crate::sql::{Dialect, LOCK_FOR_WRITE};
 use crate::store::in_transaction;
 
 impl LaravelEventStore {
@@ -22,7 +21,7 @@ impl LaravelEventStore {
     /// Panics outside a Laravel application context.
     pub async fn transaction<T, F>(&self, callback: F) -> laravel::Result<T>
     where
-        F: AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T> + Clone,
+        F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
     {
         self.transaction_with_policy(self.retry_policy(), callback)
             .await
@@ -46,10 +45,11 @@ impl LaravelEventStore {
     ///   any other error, and anything after a successful commit (an
     ///   [`AfterCommitError`](laravel::db::AfterCommitError) is returned as it is: the data is
     ///   committed). A disabled policy (`ARC_BUSY_RETRY_ATTEMPTS=0`) runs the callback once.
-    /// - On SQLite each attempt takes the database's write lock as its first statement, so a
-    ///   callback that reads before it writes cannot fail at once with `SQLITE_BUSY_SNAPSHOT`
-    ///   in the middle of the transaction: the wait for another writer happens once, at the
-    ///   start, under the connection's busy timeout. PostgreSQL has no such statement, and
+    /// - On SQLite each attempt holds the database's write lock from its start (Laravel begins
+    ///   it with `BEGIN IMMEDIATE`), so a callback that reads before it writes cannot fail at
+    ///   once with `SQLITE_BUSY_SNAPSHOT` in the middle of the transaction: the wait for another
+    ///   writer happens once, at the start, under the connection's busy timeout, and a busy
+    ///   start is retried like any other busy attempt. PostgreSQL takes no such lock, and
     ///   each attempt keeps the database's `default_transaction_isolation`: under REPEATABLE
     ///   READ or SERIALIZABLE an append that loses a race fails the attempt with `40001`, which
     ///   is retried, and the next attempt sees the other writer's events (a
@@ -85,40 +85,34 @@ impl LaravelEventStore {
         callback: F,
     ) -> laravel::Result<T>
     where
-        F: AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T> + Clone,
+        F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
     {
-        let connection = self.any_connection()?;
+        let connection = self.connection()?;
         run(&connection, policy, callback).await
     }
 }
 
 /// Run `callback` in a transaction on `connection`, retrying under `policy`.
 pub(crate) async fn run<T, F>(
-    connection: &AnyConnection,
+    connection: &Connection,
     policy: RetryPolicy,
     callback: F,
 ) -> laravel::Result<T>
 where
-    F: AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T> + Clone,
+    F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
 {
     if in_transaction() {
         // A savepoint: a failure aborts the outer transaction too, so only the outermost
         // call can retry.
         return connection.transaction(callback).await;
     }
-    let sqlite = Dialect::of(connection.driver()).is_ok_and(|dialect| dialect == Dialect::Sqlite);
     let started = Instant::now();
     let mut retries = 0u32;
     loop {
         let attempt = callback.clone();
-        let result = connection
-            .transaction(async move |tx| {
-                if sqlite {
-                    tx.query(LOCK_FOR_WRITE).statement().await?;
-                }
-                attempt(tx).await
-            })
-            .await;
+        // On SQLite, Laravel begins it with `BEGIN IMMEDIATE`: the write lock is taken (or
+        // refused as busy) before the callback runs.
+        let result = connection.transaction(attempt).await;
         let error = match result {
             Ok(value) => return Ok(value),
             Err(error) => error,
@@ -174,7 +168,7 @@ where
 /// Panics outside a Laravel application context.
 pub async fn transaction<T, F>(callback: F) -> laravel::Result<T>
 where
-    F: AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T> + Clone,
+    F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
 {
     let store = laravel::container::resolve::<LaravelEventStore>().await?;
     store.transaction(callback).await
@@ -191,7 +185,7 @@ where
 /// Panics outside a Laravel application context.
 pub async fn transaction_with_policy<T, F>(policy: RetryPolicy, callback: F) -> laravel::Result<T>
 where
-    F: AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T> + Clone,
+    F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
 {
     let store = laravel::container::resolve::<LaravelEventStore>().await?;
     store.transaction_with_policy(policy, callback).await

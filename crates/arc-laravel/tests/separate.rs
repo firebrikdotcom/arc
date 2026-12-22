@@ -39,7 +39,7 @@ async fn separate_app(app_db: &TestDb, arc_db: &TestDb) -> Application {
 async fn arc_count(table: &str) -> i64 {
     db::connection("arc")
         .unwrap()
-        .query(laravel::db::sqlx::AssertSqlSafe(format!(
+        .query(laravel::db::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table}"
         )))
         .scalar::<i64>()

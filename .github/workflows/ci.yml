@@ -112,9 +112,8 @@ jobs:
       - name: Check workspace on the MSRV with the committed lockfile
         run: cargo check --locked --workspace --all-targets --all-features
 
-  # arc-laravel is excluded from the workspace (edition 2024, Rust 1.99, and Laravel for
-  # Rust's sqlx facade, which the workspace security check forbids), so it has its own job
-  # and lockfile.
+  # arc-laravel is excluded from the workspace (edition 2024 and Rust 1.99, above the
+  # workspace MSRV), so it has its own job and lockfile.
   arc-laravel:
     name: arc-laravel (Laravel for Rust)
     runs-on: ubuntu-latest

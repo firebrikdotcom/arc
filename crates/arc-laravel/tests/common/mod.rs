@@ -97,6 +97,22 @@ macro_rules! backend_tests {
     )*};
 }
 
+/// The raw PostgreSQL client the tests use for sessions of their own (lock holders, admin
+/// statements, catalog reads): the sqlx 0.9 driver crates `arc_es_postgres` builds on, which
+/// Laravel for Rust no longer brings since its 0.3 dropped `sqlx`.
+#[cfg(feature = "postgres")]
+#[allow(unused_imports)]
+pub mod sqlx {
+    pub use sqlx_core::connection::Connection;
+    pub use sqlx_core::executor::Executor;
+    pub use sqlx_core::query::query;
+    pub use sqlx_core::query_as::query_as;
+    pub use sqlx_core::query_scalar::query_scalar;
+    pub use sqlx_core::row::Row;
+    pub use sqlx_core::sql_str::AssertSqlSafe;
+    pub use sqlx_postgres::PgConnection;
+}
+
 /// Without the `postgres` feature no test selects PostgreSQL.
 #[cfg(not(feature = "postgres"))]
 pub fn pg_admin(_sql: String) {
@@ -114,12 +130,12 @@ pub fn pg_admin(sql: String) {
             .build()
             .unwrap()
             .block_on(async {
-                use laravel::db::sqlx::{Connection, Executor};
-                let mut connection = laravel::db::sqlx::PgConnection::connect(&url)
+                use self::sqlx::{Connection, Executor};
+                let mut connection = self::sqlx::PgConnection::connect(&url)
                     .await
                     .expect("connect to ARC_LARAVEL_PG_URL");
                 connection
-                    .execute(laravel::db::sqlx::AssertSqlSafe(sql))
+                    .execute(self::sqlx::AssertSqlSafe(sql))
                     .await
                     .expect("admin statement");
                 let _ = connection.close().await;
@@ -131,8 +147,18 @@ pub fn pg_admin(sql: String) {
 
 /// A fresh, empty PostgreSQL database on the test server; returns its URL.
 pub fn pg_database() -> String {
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let name = pg_database_name();
     pg_admin(format!("CREATE DATABASE {name}"));
+    pg_database_url(&name)
+}
+
+/// A new database name, unique to this run; nothing creates it.
+pub fn pg_database_name() -> String {
+    format!("t_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The URL of the database `name` on the test server, whether or not it exists.
+pub fn pg_database_url(name: &str) -> String {
     let base = pg_url().expect("ARC_LARAVEL_PG_URL");
     let (server, query) = match base.split_once('?') {
         Some((server, query)) => (server, format!("?{query}")),
@@ -487,9 +513,9 @@ pub fn stamped_event(
 
 /// `sql` written with `?` placeholders, in the running backend's placeholders (`$1`.. on
 /// PostgreSQL). Test SQL only; the crate writes each statement per database.
-pub fn q(sql: &str) -> laravel::db::sqlx::AssertSqlSafe<String> {
+pub fn q(sql: &str) -> laravel::db::AssertSqlSafe<String> {
     if !is_postgres() {
-        return laravel::db::sqlx::AssertSqlSafe(sql.to_owned());
+        return laravel::db::AssertSqlSafe(sql.to_owned());
     }
     let mut out = String::with_capacity(sql.len() + 8);
     let mut n = 0;
@@ -501,11 +527,11 @@ pub fn q(sql: &str) -> laravel::db::sqlx::AssertSqlSafe<String> {
             out.push(c);
         }
     }
-    laravel::db::sqlx::AssertSqlSafe(out)
+    laravel::db::AssertSqlSafe(out)
 }
 
 /// The application's default connection.
-pub fn app_db() -> laravel::db::AnyConnection {
+pub fn app_db() -> laravel::db::Connection {
     laravel::db::default_connection().unwrap()
 }
 
@@ -539,7 +565,7 @@ pub async fn journal_mode() -> String {
 /// The default connection's journal mode (SQLite only).
 #[cfg(feature = "sqlite")]
 pub async fn journal_mode() -> String {
-    laravel::db::default_connection_for::<laravel::db::sqlx::Sqlite>()
+    laravel::db::default_connection()
         .unwrap()
         .query("PRAGMA journal_mode")
         .scalar::<String>()

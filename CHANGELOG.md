@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **arc-laravel requires Laravel for Rust 0.4.0** (`laravel-rust` and `laravel-rust-core`
+  pinned to `=0.4.0`, edition 2024, Rust 1.99). Breaking for apps on 0.2: move the app to
+  `laravel-rust = "=0.4.0"` with Laravel's upgrade guide (0.3 replaced `sqlx` with its own
+  driver layer and collapsed `AnyConnection`/`AnyTransaction`/`AnyRow` into
+  `Connection`/`Transaction`/`Row`; migrations take `&mut Transaction<'_>` or `&Connection`).
+  In arc-laravel:
+  - `LaravelEventStore::connection()`, `connection_in()` and `missing_tables()` return or take
+    `laravel::db::Connection` on SQLite and PostgreSQL alike (before: SQLite-only
+    `Connection<Sqlite>`). `any_connection()`, `any_connection_in()` and `missing_tables_in()`
+    are deprecated aliases.
+  - Busy and conflict errors are classified from Laravel's `DatabaseError`; `is_busy` and
+    `is_retryable` keep their meaning (SQLite `BUSY`/`LOCKED`, PostgreSQL
+    40001/40P01/55P03).
+  - On SQLite, Laravel 0.4 begins transactions with `BEGIN IMMEDIATE`, so arc-laravel no
+    longer runs its own write-locking statement first; a busy database fails a transaction as
+    it begins, with the same retryable error, and `arc_laravel::transaction` and group-commit
+    batches retry it. Group-commit batches whose transaction could not begin now fail their
+    commands with that error, so the command bus retries them in a new batch.
+  - SQLite database files open in WAL mode unless the URL sets `journal_mode`
+    (`journal_mode=delete` keeps the rollback journal of 0.2).
+  - On PostgreSQL, the schema advisory lock is held on an unregistered one-connection Laravel
+    connection (0.4 has no detachable pooled connection), to the database the application's
+    connection is on: under `refresh_database`, the test's copy of the configured database.
+    The session must be on the application writer's server (same database, schema, server
+    address and port) and not in recovery, so a source that is a hot standby with the same
+    database name is never locked instead of the write endpoint. The session tries each
+    write host on its own, then the source, so a failover list (`DB_WRITE_HOSTS=pg1,pg2`)
+    reaches the writer; each rejected candidate is logged at debug level, and `migrate`
+    fails naming the expected and found servers when no candidate matches.
+  - After-commit and after-response deliveries are boxed futures: Laravel 0.4's scheduler
+    leaves a debug build's scheduled task little of a 2 MiB worker stack, and a scheduled
+    relay overflowed it.
+  - The crate no longer depends on `sqlx`; the lockfile keeps one `libsqlite3-sys` 0.40
+    (`rusqlite` 0.43 and Diesel). See "Moving from Laravel for Rust 0.2" in docs/laravel.md.
+
 ## 0.12.0 - 2026-12-21
 
 A breaking release: `CommandBus::dispatch` requires

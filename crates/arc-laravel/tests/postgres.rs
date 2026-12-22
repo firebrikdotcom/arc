@@ -17,9 +17,9 @@ use arc_es_postgres::PostgresEventStore;
 use arc_laravel::{
     ArcLaravelEventBus, LaravelCommandBus, LaravelEventStore, command_bus, is_busy, is_retryable,
 };
+use common::sqlx::{self, Connection, Executor, PgConnection};
 use common::*;
 use laravel::db;
-use laravel::db::sqlx::{Connection, Executor, PgConnection};
 use laravel::testing::prelude::*;
 use serde_json::json;
 
@@ -575,7 +575,7 @@ async fn boot_warns_on_a_fresh_database_and_passes_once_migrated() {
     migrated
         .scope(async || {
             let store = store(&migrated).await;
-            let missing = LaravelEventStore::missing_tables_in(&store.any_connection().unwrap())
+            let missing = LaravelEventStore::missing_tables(&store.connection().unwrap())
                 .await
                 .unwrap();
             assert!(missing.is_empty(), "{missing:?}");
@@ -659,21 +659,20 @@ async fn pg_schema(url: &str) -> Vec<String> {
     let mut connection = PgConnection::connect(url).await.unwrap();
     let tables = "('events', 'snapshots', 'event_publications', \
                   'event_publication_cursors', 'event_publication_acks')";
-    let mut lines: Vec<String> =
-        laravel::db::sqlx::query_as::<_, (String,)>(laravel::db::sqlx::AssertSqlSafe(format!(
-            "SELECT 'column ' || table_name || '.' || column_name || ' ' || data_type || \
+    let mut lines: Vec<String> = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(format!(
+        "SELECT 'column ' || table_name || '.' || column_name || ' ' || data_type || \
              ' null=' || is_nullable || ' default=' || COALESCE(column_default, '-') \
              FROM information_schema.columns \
              WHERE table_schema = current_schema() AND table_name IN {tables}"
-        )))
-        .fetch_all(&mut connection)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(line,)| line)
-        .collect();
+    )))
+    .fetch_all(&mut connection)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(line,)| line)
+    .collect();
     lines.extend(
-        laravel::db::sqlx::query_as::<_, (String,)>(laravel::db::sqlx::AssertSqlSafe(format!(
+        sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(format!(
             "SELECT 'index ' || indexdef FROM pg_indexes \
              WHERE schemaname = current_schema() AND tablename IN {tables}"
         )))
@@ -684,7 +683,7 @@ async fn pg_schema(url: &str) -> Vec<String> {
         .map(|(line,)| line),
     );
     lines.extend(
-        laravel::db::sqlx::query_as::<_, (String,)>(laravel::db::sqlx::AssertSqlSafe(format!(
+        sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(format!(
             "SELECT 'constraint ' || c.conrelid::regclass::text || ' ' || c.conname || ' ' || \
              pg_get_constraintdef(c.oid) FROM pg_constraint c \
              WHERE c.conrelid::regclass::text IN {tables}"
@@ -748,7 +747,7 @@ async fn the_migration_leaves_an_interrupted_stream_index_swap_to_arc_schema_set
     db.migrated().await;
     arc.initialize_schema().await.unwrap();
 
-    let indexes: Vec<(String, String)> = laravel::db::sqlx::query_as(
+    let indexes: Vec<(String, String)> = sqlx::query_as(
         "SELECT ic.relname::text, pg_get_indexdef(ic.oid) FROM pg_index i \
          JOIN pg_class ic ON ic.oid = i.indexrelid \
          WHERE i.indrelid = 'events'::regclass \
@@ -881,6 +880,10 @@ async fn an_escalated_cursor_move_sees_appends_committed_while_it_waited() {
     })
     .await;
 
+    // A round counts only when the escalated move took its lock: the move waits at most the
+    // flush's 50 ms `lock_timeout`, so on a starved machine A's commit can land after it gave
+    // up (misses stay above zero) and the next round retries. Measured under heavy load, one
+    // retry always sufficed; ten leaves wide margin.
     let mut acquired = 0;
     for round in 0..10 {
         let floor = app.scope(async || cursor("Account").await.unwrap()).await;
@@ -1139,7 +1142,7 @@ async fn concurrent_build_started(url: String) {
     let mut connection = PgConnection::connect(&url).await.unwrap();
     let waiting = Instant::now();
     while waiting.elapsed() < Duration::from_secs(30) {
-        let building: i64 = laravel::db::sqlx::query_scalar(
+        let building: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_progress_create_index \
              WHERE datname = current_database() AND command = 'CREATE INDEX CONCURRENTLY'",
         )
@@ -1156,7 +1159,7 @@ async fn concurrent_build_started(url: String) {
 
 async fn publication_index_valid(url: &str) -> Option<bool> {
     let mut connection = PgConnection::connect(url).await.unwrap();
-    let valid = laravel::db::sqlx::query_scalar::<_, bool>(
+    let valid = sqlx::query_scalar::<_, bool>(
         "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('idx_events_type_id')",
     )
     .fetch_optional(&mut connection)
@@ -1238,7 +1241,7 @@ async fn the_migration_waits_while_arc_rebuilds_an_invalid_publication_index() {
 /// A session holding [`arc_laravel::SCHEMA_LOCK`] on `url`'s database, until it closes.
 async fn hold_schema_lock(url: &str) -> PgConnection {
     let mut session = PgConnection::connect(url).await.unwrap();
-    let locked: bool = laravel::db::sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(arc_laravel::SCHEMA_LOCK)
         .fetch_one(&mut session)
         .await
@@ -1281,6 +1284,65 @@ async fn the_migration_and_arc_schema_setup_wait_for_the_same_lock() {
     arc.unwrap().unwrap();
     migrated.assert_successful();
     assert_eq!(publication_index_valid(&db.url()).await, Some(true));
+}
+
+/// A write endpoint listing several hosts (a failover list): the schema lock must find the
+/// app writer's own server whichever host Laravel would pick at random, so `migrate` never
+/// fails because the lock's session landed on another host (and the source is elsewhere).
+#[tokio::test]
+async fn the_migration_finds_its_writer_among_several_write_hosts() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let url = db.url();
+    let (scheme, rest) = url.split_once("://").expect("a URL scheme");
+    let (auth, rest) = rest.rsplit_once('@').map_or(("", rest), |(a, r)| (a, r));
+    let authority = rest.split(['/', '?']).next().expect("a host");
+    let server = if authority.contains(':') {
+        authority.to_owned()
+    } else {
+        format!("{authority}:5432")
+    };
+    let tail = &rest[authority.len()..];
+    let credentials = if auth.is_empty() {
+        String::new()
+    } else {
+        format!("{auth}@")
+    };
+    // The source is a server nobody listens on; only the write endpoint reaches the database.
+    let source = format!("{scheme}://{credentials}127.0.0.1:1{tail}");
+    // The failover list's other host is a database of its own on the same server: reachable, so
+    // Laravel can pick it, but not the writer the application settled on.
+    let other_url = pg_database();
+    for round in 0..20 {
+        let hosts = [
+            laravel::config::database::Host::Url(other_url.clone()),
+            laravel::config::database::Host::Address(server.clone()),
+        ];
+        let app = configure(&source)
+            .with_config(move |config, _| {
+                let connection = config
+                    .database
+                    .connections
+                    .get_mut(APP_CONNECTION)
+                    .expect("the app connection");
+                // One pooled connection: the application's writer is a single server.
+                connection.max_connections = 1;
+                connection.write = Some(laravel::config::database::Endpoint {
+                    hosts: hosts.to_vec(),
+                });
+            })
+            .create();
+        let result = app.command("migrate").await;
+        assert_eq!(
+            result.exit_code(),
+            0,
+            "round {round}: {} {}",
+            result.output(),
+            result.error_output()
+        );
+    }
 }
 
 /// Boot fails on a partially migrated database, but only warns while another process holds
@@ -1365,7 +1427,7 @@ async fn the_migration_gives_up_past_the_schema_lock_limit_naming_the_holder() {
         .execute("SET application_name = 'arc-test-schema-lock-holder'")
         .await
         .unwrap();
-    let pid: i32 = laravel::db::sqlx::query_scalar("SELECT pg_backend_pid()")
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut holder)
         .await
         .unwrap();
@@ -1411,6 +1473,206 @@ async fn boot_rejects_an_invalid_schema_lock_limit() {
     assert!(message.contains("soon"), "{message}");
 }
 
+// ── The schema lock under `refresh_database` ────────────────────────────────────────────────
+
+/// The database `app`'s default connection writes to.
+async fn app_database(app: &Application) -> String {
+    app.scope(async || {
+        db::default_connection()
+            .unwrap()
+            .query("SELECT current_database()")
+            .use_write_connection()
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .expect("a database name")
+    })
+    .await
+}
+
+/// Which of `databases` has a session holding [`arc_laravel::SCHEMA_LOCK`], and that session's
+/// pid, as `pg_locks` shows them; `None` when no session holds it in any of them. Tests running
+/// at the same time migrate databases of their own on the same server and take the lock there,
+/// so the lookup is limited to the databases the test is about.
+async fn schema_lock_holder(
+    observer: &mut PgConnection,
+    databases: &[&str],
+) -> Option<(String, i32)> {
+    sqlx::query_as(
+        "SELECT d.datname::text, l.pid FROM pg_locks l \
+         JOIN pg_database d ON d.oid = l.database \
+         WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 \
+           AND l.classid::bigint = $1 AND l.objid::bigint = $2 \
+           AND d.datname = ANY($3) \
+         LIMIT 1",
+    )
+    .bind((arc_laravel::SCHEMA_LOCK >> 32) & 0xFFFF_FFFF)
+    .bind(arc_laravel::SCHEMA_LOCK & 0xFFFF_FFFF)
+    .bind(databases)
+    .fetch_optional(observer)
+    .await
+    .unwrap()
+}
+
+/// Under `refresh_database`, Laravel runs a test on a copy of the configured database (a slot,
+/// such as `app_1`), and the configured database need not exist. Arc's migration takes the
+/// schema lock in the slot, the database it migrates: that is where `arc_es_postgres` would
+/// take it, and parallel tests on other slots don't wait for each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refreshed_test_database_is_migrated_under_its_own_schema_lock() {
+    if !postgres() {
+        return;
+    }
+    // A configured database that doesn't exist: the app runs on a slot of it.
+    let configured = pg_database_name();
+    let app = configure(&pg_database_url(&configured))
+        .refresh_database()
+        .create();
+    app.boot()
+        .await
+        .expect("boots on a slot of a database that doesn't exist");
+    let slot = app_database(&app).await;
+    let suffix = slot
+        .strip_prefix(&format!("{configured}_"))
+        .unwrap_or_else(|| panic!("{slot} is a slot of {configured}"))
+        .to_owned();
+    let missing = app
+        .scope(async || {
+            LaravelEventStore::missing_tables(&store(&app).await.connection().unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(missing.is_empty(), "the slot has Arc's tables: {missing:?}");
+    drop(app);
+
+    // Another configured database, whose slot (the same suffix: a new name starts at the
+    // first) exists and has an uncommitted `events` table: Arc's migration, holding the lock,
+    // waits for it, so `pg_locks` shows where the lock is.
+    let configured = pg_database_name();
+    let second_slot = format!("{configured}_{suffix}");
+    pg_admin(format!("CREATE DATABASE {second_slot}"));
+    let mut blocker = PgConnection::connect(&pg_database_url(&second_slot))
+        .await
+        .unwrap();
+    blocker.execute("BEGIN").await.unwrap();
+    blocker
+        .execute("CREATE TABLE events (id BIGINT)")
+        .await
+        .unwrap();
+    let app = configure(&pg_database_url(&configured))
+        .refresh_database()
+        .create();
+    let watch = async {
+        let mut observer = PgConnection::connect(&pg_url().unwrap()).await.unwrap();
+        let started = Instant::now();
+        let held = loop {
+            if let Some(held) =
+                schema_lock_holder(&mut observer, &[&configured, &second_slot]).await
+            {
+                break Some(held);
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        blocker.execute("ROLLBACK").await.unwrap();
+        blocker.close().await.unwrap();
+        observer.close().await.unwrap();
+        held
+    };
+    let (booted, held) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(app.boot(), watch)
+    })
+    .await
+    .expect("boot finishes once the blocker rolls back");
+    booted.expect("boots once the blocker rolls back");
+    let (database, _pid) = held.expect("Arc's migration held the schema lock");
+    assert_eq!(database, second_slot, "the lock is in the slot's database");
+    assert_eq!(app_database(&app).await, second_slot);
+    drop(app);
+    for database in [slot, second_slot] {
+        pg_admin(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"));
+    }
+}
+
+/// A write endpoint no server answers on: nothing listens on port 1.
+const UNREACHABLE_WRITER: &str = "postgres://arc:arc@127.0.0.1:1/arc";
+
+/// `builder` with [`UNREACHABLE_WRITER`] as the app connection's write endpoint
+/// (`DB_WRITE_URL`), its source left as it is.
+fn with_unreachable_writer(
+    builder: laravel::foundation::ApplicationBuilder,
+) -> laravel::foundation::ApplicationBuilder {
+    builder.with_config(|config, _| {
+        let connection = config
+            .database
+            .connections
+            .get_mut(APP_CONNECTION)
+            .expect("the app connection");
+        connection.write = Some(laravel::config::database::Endpoint::new(UNREACHABLE_WRITER));
+    })
+}
+
+/// Under `refresh_database`, a test's slot replaces the source and the write endpoint both, so
+/// the app writes to the slot on the source's server even when the configured write endpoint is
+/// unreachable. The schema lock's first session, on the write endpoint, fails to connect; the
+/// second, on the source with the slot's database, has the app writer's identity (database,
+/// schema, server address and port, compared as PostgreSQL reports them on both sessions), so
+/// the lock is taken there and the migration runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refreshed_test_database_locks_on_the_source_when_the_write_endpoint_is_unreachable() {
+    if !postgres() {
+        return;
+    }
+    let configured = pg_database_name();
+    let app = with_unreachable_writer(configure(&pg_database_url(&configured)).refresh_database())
+        .create();
+    tokio::time::timeout(Duration::from_secs(60), app.boot())
+        .await
+        .expect("boot finishes")
+        .expect("boots on a slot, locking on the source's server");
+    let slot = app_database(&app).await;
+    assert!(slot.starts_with(&format!("{configured}_")), "{slot}");
+    let missing = app
+        .scope(async || {
+            LaravelEventStore::missing_tables(&store(&app).await.connection().unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(missing.is_empty(), "the slot has Arc's tables: {missing:?}");
+    drop(app);
+    pg_admin(format!("DROP DATABASE IF EXISTS {slot} WITH (FORCE)"));
+}
+
+/// Outside tests the app itself writes to the write endpoint, so when that is unreachable the
+/// schema lock can't learn which server the app writes to: `migrate` fails with the
+/// connection's error. It never falls back to the source, which may be another server (such as
+/// a hot standby with the same database name) where the lock would exclude nothing.
+#[tokio::test]
+async fn migrate_fails_clearly_when_the_write_endpoint_is_unreachable() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let app = with_unreachable_writer(db.configure()).create();
+    let output = tokio::time::timeout(Duration::from_secs(90), app.command("migrate"))
+        .await
+        .expect("migrate finishes");
+    output.assert_failed();
+    let text = format!("{}{}", output.output(), output.error_output());
+    assert!(
+        text.contains("couldn't connect") && text.contains("127.0.0.1:1"),
+        "the error says the writer couldn't be reached: {text}"
+    );
+    assert!(
+        !text.contains("arc:arc@"),
+        "no credentials in the error: {text}"
+    );
+}
+
 // ── Lost races without server ERRORs ────────────────────────────────────────────────────────
 
 /// Heap line pointers in `events` on the database at `url`: one per row ever inserted there,
@@ -1424,7 +1686,7 @@ async fn heap_items(url: &str) -> Option<i64> {
         connection
             .execute("CREATE EXTENSION IF NOT EXISTS pageinspect")
             .await?;
-        laravel::db::sqlx::query_scalar::<_, i64>(
+        sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM generate_series(0, \
              (pg_relation_size('events') / current_setting('block_size')::int)::int - 1) AS b, \
              heap_page_items(get_raw_page('events', b))",
@@ -1453,7 +1715,7 @@ async fn heap_items(url: &str) -> Option<i64> {
 async fn uncommitted_event(url: &str, id: &str, sequence: i64) -> PgConnection {
     let mut connection = PgConnection::connect(url).await.unwrap();
     connection.execute("BEGIN").await.unwrap();
-    laravel::db::sqlx::query(
+    sqlx::query(
         "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, \
          payload, \"timestamp\") VALUES ($1, 'Account', $2, $3, 'Deposited', '{}', 0)",
     )
@@ -1797,9 +2059,7 @@ async fn the_unique_key_upgrade_scopes_events_by_search_path() {
     let mut admin = PgConnection::connect(&db.url()).await.unwrap();
     for schema in ["legacy", "current"] {
         admin
-            .execute(laravel::db::sqlx::AssertSqlSafe(format!(
-                "CREATE SCHEMA {schema}"
-            )))
+            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .await
             .unwrap();
     }
@@ -1827,14 +2087,13 @@ async fn the_unique_key_upgrade_scopes_events_by_search_path() {
         migrate(&app(schema)).await;
     }
     for schema in ["legacy", "current"] {
-        let keys: String =
-            laravel::db::sqlx::query_scalar(laravel::db::sqlx::AssertSqlSafe(format!(
-                "SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint \
+        let keys: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint \
              WHERE conrelid = '{schema}.events'::regclass AND contype = 'u'"
-            )))
-            .fetch_one(&mut admin)
-            .await
-            .unwrap();
+        )))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
         assert_eq!(
             keys, "events_aggregate_type_aggregate_id_sequence_key,events_event_id_key",
             "{schema}"

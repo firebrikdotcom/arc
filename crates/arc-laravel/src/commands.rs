@@ -100,7 +100,7 @@ where
     /// Panics outside a Laravel application context.
     pub async fn transaction<T, F>(&self, callback: F) -> laravel::Result<T>
     where
-        F: AsyncFnOnce(&mut laravel::db::AnyTransaction<'_>) -> laravel::Result<T> + Clone,
+        F: AsyncFnOnce(&mut laravel::db::Transaction<'_>) -> laravel::Result<T> + Clone,
     {
         self.store
             .transaction_with_policy(self.retry, callback)
@@ -287,7 +287,7 @@ where
             let slot: Mutex<Option<CommandBusResult<Vec<Event>>>> = Mutex::default();
             let slot_ref = &slot;
             // A savepoint of the batch's transaction: a failing command rolls back alone.
-            let saved = match store.any_connection() {
+            let saved = match store.connection() {
                 Ok(connection) => {
                     connection
                         .transaction(async move |_| -> laravel::Result<()> {

@@ -1,6 +1,6 @@
 ---
 name: arc-laravel
-description: Use Arc event sourcing inside a Laravel for Rust (laravel-rust 0.2.0) application through the arc-laravel crate - wiring ArcServiceProvider, building a CommandBus, dispatching commands and writing Laravel models in one db::transaction, and reacting to ArcEventDispatched (after the response) or ArcEventCommitted (before it) in #[listener]s. Use when adding or changing event-sourced operations in a Laravel for Rust app, or when working on crates/arc-laravel itself.
+description: Use Arc event sourcing inside a Laravel for Rust (laravel-rust 0.4.0) application through the arc-laravel crate - wiring ArcServiceProvider, building a CommandBus, dispatching commands and writing Laravel models in one db::transaction, and reacting to ArcEventDispatched (after the response) or ArcEventCommitted (before it) in #[listener]s. Use when adding or changing event-sourced operations in a Laravel for Rust app, or when working on crates/arc-laravel itself.
 ---
 
 # arc-laravel
@@ -47,9 +47,10 @@ Laravel.
   models as projections. Migrate it with `migrate --database=<name>`.
 - Aggregates derive `Serialize` + `Deserialize`; the command bus snapshots every 5 events (Arc's
   default policy) in the append's transaction. Bump the aggregate's `SNAPSHOT_REVISION` whenever `apply` or its fields change.
-- Start a transaction that reads other tables first with a write, or SQLite may answer
-  `database is locked` under concurrent writers; retry the whole transaction when
-  `arc_laravel::is_retryable(&error)`.
+- Laravel for Rust 0.4 begins SQLite transactions with `BEGIN IMMEDIATE` (the write lock is
+  taken first, so reading before writing is safe); under concurrent writers a transaction can
+  still meet a busy database as it begins: retry the whole transaction when
+  `arc_laravel::is_retryable(&error)`, or use `arc_laravel::transaction`, which does.
 - Delivery is at least once: make Arc handlers and Laravel listeners idempotent. Publication is
   a per-type cursor, never passing an undelivered event. Acknowledgements are persisted to
   `event_publication_acks` in batches by a background flush (within the ack flush interval;

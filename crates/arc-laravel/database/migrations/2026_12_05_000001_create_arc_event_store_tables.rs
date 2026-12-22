@@ -24,7 +24,7 @@
 //! text without that clause, so the schema is unchanged), and the statements commit together:
 //! after a crash between the two commits, the next `migrate` runs them again and changes
 //! nothing.
-use laravel::db::{AnyConnection, Driver};
+use laravel::db::{Connection, Driver};
 
 const SQLITE: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS events (
@@ -196,7 +196,7 @@ BEGIN
     END IF;
 END $$"#;
 
-pub async fn migrate(connection: &AnyConnection) -> laravel::Result<()> {
+pub async fn migrate(connection: &Connection) -> laravel::Result<()> {
     match connection.driver() {
         Driver::Sqlite => run(connection, SQLITE).await,
         #[cfg(feature = "postgres")]
@@ -215,7 +215,7 @@ pub async fn migrate(connection: &AnyConnection) -> laravel::Result<()> {
 
 /// Run `statements` in one transaction.
 async fn run(
-    connection: &AnyConnection,
+    connection: &Connection,
     statements: &'static [&'static str],
 ) -> laravel::Result<()> {
     connection

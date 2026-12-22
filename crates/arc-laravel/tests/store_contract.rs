@@ -17,8 +17,6 @@ use arc_core::snapshot::Snapshot;
 use arc_laravel::LaravelEventStore;
 use async_trait::async_trait;
 use common::*;
-#[cfg(feature = "sqlite")]
-use laravel::db::sqlx::{Row, Sqlite};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -842,14 +840,14 @@ async fn test_actor_id_index_used() {
             .append("u1", VersionCheck::New, vec![event])
             .await
             .unwrap();
-        let plan: Vec<String> = laravel::db::default_connection_for::<Sqlite>()
+        let plan: Vec<String> = laravel::db::default_connection()
             .unwrap()
             .query("EXPLAIN QUERY PLAN SELECT * FROM events WHERE actor_id = 'alice-uuid'")
             .select()
             .await
             .unwrap()
             .iter()
-            .map(|row| row.get("detail"))
+            .map(|row| row.try_get::<String>("detail").unwrap())
             .collect();
         assert!(
             plan.iter().any(|d| d.contains("idx_events_actor_id")),
@@ -1083,13 +1081,13 @@ backend_tests! {
 }
 
 /// Replaces `event_pool_configures_initial_and_replacement_connections`: Laravel owns the pool,
-/// and every SQLite connection it opens keeps sqlx's 5 s busy timeout, the bound the diesel
+/// and every SQLite connection it opens keeps Laravel's default 5 s busy timeout, the bound the diesel
 /// store sets on its own connections.
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn laravel_connections_have_a_bounded_busy_timeout() {
     with_store(false, async |_| {
-        let timeout = laravel::db::default_connection_for::<Sqlite>()
+        let timeout = laravel::db::default_connection()
             .unwrap()
             .query("PRAGMA busy_timeout")
             .scalar::<i64>()

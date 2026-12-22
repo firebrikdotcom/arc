@@ -568,15 +568,25 @@ backend_tests! {
 }
 
 /// SQLite only: holds the database file's write lock from another connection.
+///
+/// The first background flush runs 100 ms after the acknowledgement, and each of its attempts
+/// meets the 50 ms busy timeout up to three times; the lock is held for 400 ms, past the first
+/// flush, so only a retry can persist the acknowledgement.
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_background_flush_is_retried_on_its_own() {
     use diesel::connection::SimpleConnection;
-    use diesel::{Connection, SqliteConnection};
+    use diesel::{Connection, RunQueryDsl, SqliteConnection};
+
+    #[derive(diesel::QueryableByName)]
+    struct Cursor {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+        last_event_id: Option<i64>,
+    }
 
     let db = TestDb::sqlite();
     let app = configure(&format!("{}&busy_timeout=50", db.url()))
-        .with_env("ARC_PUBLICATION_ACK_FLUSH_MS", "20")
+        .with_env("ARC_PUBLICATION_ACK_FLUSH_MS", "100")
         .with_env("ARC_EVENT_DELIVERY", "before_response")
         .create();
     migrate(&app).await;
@@ -585,26 +595,49 @@ async fn a_failed_background_flush_is_retried_on_its_own() {
         command_bus(&store, &*app.resolve::<ArcLaravelEventBus>().await).unwrap();
 
     app.scope(async || {
-        let events = commands
-            .dispatch(
-                AccountCommand::Open { id: "retry".into() },
-                CommandContext::for_actor("t"),
+        // A round in which the first flush committed before the holder took the lock (a
+        // stalled machine) would test nothing: it is set up again with another account.
+        let mut rounds = 0;
+        let (id, held) = loop {
+            rounds += 1;
+            assert!(rounds <= 5, "the first flush beat the lock holder {rounds} times");
+            let events = commands
+                .dispatch(
+                    AccountCommand::Open {
+                        id: format!("retry-{rounds}"),
+                    },
+                    CommandContext::for_actor("t"),
+                )
+                .await
+                .unwrap();
+            let id = row_id(events[0].event_id).await;
+            // The acknowledgement is in memory; another process now takes the write lock. A
+            // flush of an earlier round may hold it this instant: wait for that one.
+            let mut holder = SqliteConnection::establish(&db.file()).unwrap();
+            holder.batch_execute("PRAGMA busy_timeout = 5000").unwrap();
+            holder.batch_execute("BEGIN IMMEDIATE").unwrap();
+            let cursor = diesel::sql_query(
+                "SELECT last_event_id FROM event_publication_cursors \
+                 WHERE aggregate_type = 'Account'",
             )
-            .await
-            .unwrap();
-        let id = row_id(events[0].event_id).await;
-        // The acknowledgement is in memory; another process now holds the write lock long
-        // enough for the first background flush (and its busy retries) to fail.
-        let mut holder = SqliteConnection::establish(&db.file()).unwrap();
-        holder.batch_execute("BEGIN IMMEDIATE").unwrap();
-        let held = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            holder.batch_execute("ROLLBACK").unwrap();
-        });
+            .load::<Cursor>(&mut holder)
+            .unwrap()
+            .first()
+            .and_then(|cursor| cursor.last_event_id);
+            if cursor.is_some_and(|cursor| cursor >= id) {
+                holder.batch_execute("ROLLBACK").unwrap();
+                continue;
+            }
+            let held = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                holder.batch_execute("ROLLBACK").unwrap();
+            });
+            break (id, held);
+        };
         // No dispatch, acknowledgement, relay or explicit flush follows.
         // A read can itself meet the busy timeout while the lock is held: count it as "not yet".
         eventually(async || {
-            db::default_connection_for::<laravel::db::sqlx::Sqlite>()
+            db::default_connection()
                 .unwrap()
                 .query("SELECT last_event_id FROM event_publication_cursors WHERE aggregate_type = 'Account'")
                 .scalar::<i64>()

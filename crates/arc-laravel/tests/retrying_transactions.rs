@@ -80,14 +80,15 @@ impl Drop for Holder {
     }
 }
 
-/// Counts the write-lock statements the helper starts (one per attempt).
+/// Counts the root transactions that begin (one per attempt of the helper), each taking the
+/// write lock first with Laravel's `BEGIN IMMEDIATE`.
 async fn count_attempts(app: &Application) -> Arc<AtomicUsize> {
     let attempts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&attempts);
     app.resolve::<DatabaseManager>()
         .await
-        .before_executing(move |query| {
-            if query.sql == "UPDATE events SET sequence = sequence WHERE 0" {
+        .before_starting_transaction(move |_, depth| {
+            if depth == 0 {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
             Ok(())
@@ -457,10 +458,11 @@ async fn after_the_commit_nothing_is_run_again() {
 }
 
 /// A callback that reads before it writes, while another connection tries to write in
-/// between. In WAL mode a plain deferred transaction loses: the other writer commits and the
-/// first one's write is refused at once (`SQLITE_BUSY_SNAPSHOT`). The helper holds the write
-/// lock from the start, so the other writer waits (and here gives up) and the write succeeds.
-async fn read_then_write(mode: &str, plain_transaction_loses: bool) {
+/// between. A deferred transaction would lose in WAL mode: the other writer commits and the
+/// first one's write is refused at once (`SQLITE_BUSY_SNAPSHOT`). Laravel (since 0.4) begins
+/// with `BEGIN IMMEDIATE`, so a plain `db::transaction` and the helper both hold the write
+/// lock from the start: the other writer waits (and here gives up) and the write succeeds.
+async fn read_then_write(mode: &str) {
     let db = TestDb::sqlite();
     let app = configure(&format!("{}&busy_timeout=50&journal_mode={mode}", db.url())).create();
     migrate(&app).await;
@@ -477,18 +479,20 @@ async fn read_then_write(mode: &str, plain_transaction_loses: bool) {
 
     app.scope(async || {
         assert_eq!(journal_mode().await, mode);
-        if plain_transaction_loses {
-            let error = db::transaction(async |_| {
-                assert_eq!(count("widgets", "").await, 0);
-                assert!(tokio::task::spawn_blocking(rival.clone()).await.unwrap());
-                run_sql("INSERT INTO widgets (name) VALUES ('mine')").await
-            })
-            .await
-            .unwrap_err();
-            assert!(is_retryable(&error), "{error:?}");
-            assert_eq!(count("widgets", "").await, 1);
-            exec("DELETE FROM widgets").await;
-        }
+        let rival_won = db::transaction(async |_| {
+            assert_eq!(count("widgets", "").await, 0);
+            let rival_won = tokio::task::spawn_blocking(rival.clone()).await.unwrap();
+            run_sql("INSERT INTO widgets (name) VALUES ('mine')").await?;
+            Ok(rival_won)
+        })
+        .await
+        .unwrap();
+        assert!(
+            !rival_won,
+            "a plain transaction holds the write lock from the start"
+        );
+        assert_eq!(count("widgets", "WHERE name = 'mine'").await, 1);
+        exec("DELETE FROM widgets").await;
 
         let runs = AtomicUsize::new(0);
         let rival_won = AtomicUsize::new(0);
@@ -511,10 +515,10 @@ async fn read_then_write(mode: &str, plain_transaction_loses: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_then_write_callback_survives_a_concurrent_writer_in_wal_mode() {
-    read_then_write("wal", true).await;
+    read_then_write("wal").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_then_write_callback_survives_a_concurrent_writer_in_delete_mode() {
-    read_then_write("delete", false).await;
+    read_then_write("delete").await;
 }

@@ -12,9 +12,8 @@ keywords = ["event-sourcing", "laravel", "sqlite", "postgres", "cqrs"]
 categories = ["database", "asynchronous"]
 
 # Kept out of Arc's workspace on purpose: Laravel for Rust needs edition 2024 and
-# Rust 1.99, and it brings the `sqlx` facade, which Arc's workspace security check
-# forbids. This crate has its own lockfile and CI job, and is published to crates.io from
-# `crates/arc-laravel` after the workspace crates.
+# Rust 1.99, above the workspace's MSRV. This crate has its own lockfile and CI job, and is
+# published to crates.io from `crates/arc-laravel` after the workspace crates.
 [workspace]
 
 [features]
@@ -26,13 +25,18 @@ postgres = ["laravel-rust/database-postgres", "laravel-core/database-postgres"]
 
 [dependencies]
 arc-core = { path = "../arc-core", version = "0.12.0" }
-laravel-rust = { version = "=0.2.0", default-features = false, features = ["database"] }
+# Exact: Laravel for Rust is in beta and each minor version may change its public API (0.3
+# replaced sqlx with its own driver layer; 0.4 begins SQLite transactions with BEGIN
+# IMMEDIATE). An application must require the same version.
+laravel-rust = { version = "=0.4.0", default-features = false, features = ["database"] }
 # The same crate `laravel-rust` builds on, for `db::callbacks::current()` (the task's open
-# transaction) and `errors::panic::catch` (a grouped command's delivery panic), which the
-# `laravel` facade doesn't re-export. Pinned with `laravel-rust`.
-laravel-core = { package = "laravel-rust-core", version = "=0.2.0", default-features = false, features = ["database"] }
-# Not used directly: raises the floor of the SQLite build that `sqlx-sqlite` links to a
-# release patched for RUSTSEC-2026-0459, the same floor Arc's workspace keeps.
+# transaction on any connection; the facade's `db::in_transaction()` only sees the default
+# one) and `errors::panic::catch` (a grouped command's delivery panic), which the `laravel`
+# facade doesn't re-export. Pinned with `laravel-rust`.
+laravel-core = { package = "laravel-rust-core", version = "=0.4.0", default-features = false, features = ["database"] }
+# Not used directly: keeps the SQLite build that Laravel's `rusqlite` 0.43 links (0.40, bundled)
+# at or above the release patched for RUSTSEC-2026-0459, the same floor Arc's workspace keeps,
+# should a later Laravel pin an older one.
 libsqlite3-sys = { version = ">=0.39, <0.41", default-features = false, optional = true }
 async-trait = "0.1"
 serde_json = "1"
@@ -45,9 +49,13 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 arc-core = { path = "../arc-core", version = "0.12.0", features = ["test-utils"] }
 arc-es-sqlite = { path = "../arc-es-sqlite" }
-# Postgres schema parity and cross-store reads (`--features postgres`). It builds on the same
-# sqlx 0.9 driver crates as Laravel's sqlx facade, so the lockfile has one sqlx version.
+# Postgres schema parity and cross-store reads (`--features postgres`), on the sqlx 0.9 driver
+# crates (not a dependency of Laravel for Rust since its 0.3).
 arc-es-postgres = { path = "../arc-es-postgres" }
+# The `postgres` tests' own sessions (lock holders, admin statements, catalog reads): the sqlx
+# 0.9 driver crates `arc-es-postgres` already brings, so no other client is added.
+sqlx-core = { version = "0.9.0", default-features = false, features = ["_rt-tokio"] }
+sqlx-postgres = { version = "0.9.0", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }

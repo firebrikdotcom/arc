@@ -20,7 +20,7 @@ postgres = ["arc-laravel/postgres", "laravel-rust/database-postgres"]
 [dependencies]
 arc-core = { path = "../../../arc-core" }
 arc-laravel = { path = "../..", features = ["sqlite"] }
-laravel-rust = { version = "=0.2.0", features = ["database-sqlite"] }
+laravel-rust = { version = "=0.4.0", features = ["database-sqlite"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

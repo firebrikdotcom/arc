@@ -78,11 +78,6 @@ macro_rules! select_events {
     };
 }
 
-/// A write that changes no row. SQLite takes the database's write lock for it (waiting up to
-/// the busy timeout), so a transaction that runs it first never has to upgrade a read lock.
-/// PostgreSQL has row-level locking and runs nothing like it.
-pub(crate) const LOCK_FOR_WRITE: &str = "UPDATE events SET sequence = sequence WHERE 0";
-
 pub(crate) const EVENT_AT: Sql = select_events!(
     "WHERE aggregate_type = ? AND aggregate_id = ? AND sequence = ? LIMIT 1",
     "WHERE aggregate_type = $1 AND aggregate_id = $2 AND sequence = $3 LIMIT 1"

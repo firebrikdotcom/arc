@@ -25,17 +25,18 @@ use arc_core::integrity::{
 use arc_core::retry::RetryPolicy;
 use arc_core::snapshot::Snapshot;
 use async_trait::async_trait;
-use laravel::db::{self, AnyConnection, AnyQuery, AnyRow, AnyTransaction, DatabaseManager};
-#[cfg(feature = "sqlite")]
-use laravel::db::{Connection, sqlx::Sqlite};
+use laravel::db::{
+    self, Connection, DatabaseError, DatabaseManager, ErrorKind, Query, Row, ServerError,
+    Transaction,
+};
 use uuid::Uuid;
 
 use crate::group::{GroupCommit, Writer};
-use crate::sql::{self, Dialect, LOCK_FOR_WRITE, Sql};
+use crate::sql::{self, Dialect, Sql};
 
-/// Attempts for a standalone append: one. On SQLite, Laravel begins transactions with a
-/// deferred `BEGIN`; the append's first statement takes the write lock and waits up to the
-/// connection's busy timeout for it. When SQLite still answers `BUSY`/`LOCKED` (or PostgreSQL
+/// Attempts for a standalone append: one. On SQLite, Laravel begins transactions with
+/// `BEGIN IMMEDIATE`, which takes the write lock and waits up to the connection's busy timeout
+/// for it. When SQLite still answers `BUSY`/`LOCKED` (or PostgreSQL
 /// reports a serialization failure, deadlock or lock timeout), the append returns
 /// [`EventStoreError::Transient`] and the [`LaravelCommandBus`](crate::LaravelCommandBus) runs
 /// the whole command again under its retry policy; retrying here too would multiply the two.
@@ -406,7 +407,7 @@ impl LaravelEventStore {
     /// # Panics
     ///
     /// Panics outside a Laravel application context.
-    pub fn any_connection(&self) -> laravel::Result<AnyConnection> {
+    pub fn connection(&self) -> laravel::Result<Connection> {
         match &self.connection {
             Some(name) => db::connection(name),
             None => db::default_connection(),
@@ -419,47 +420,48 @@ impl LaravelEventStore {
     /// # Errors
     ///
     /// Fails when the connection isn't registered or its driver is disabled.
-    pub fn any_connection_in(&self, manager: &DatabaseManager) -> laravel::Result<AnyConnection> {
+    pub fn connection_in(&self, manager: &DatabaseManager) -> laravel::Result<Connection> {
         match &self.connection {
             Some(name) => manager.connection(name),
             None => manager.default_connection(),
         }
     }
 
-    /// Resolve the store's connection as a SQLite connection.
+    /// The same as [`connection`](Self::connection), under its name from before Laravel for
+    /// Rust 0.3 had one connection type.
     ///
     /// # Errors
     ///
-    /// Fails when the connection isn't registered or isn't SQLite.
+    /// As [`connection`](Self::connection).
     ///
     /// # Panics
     ///
     /// Panics outside a Laravel application context.
-    #[cfg(feature = "sqlite")]
-    pub fn connection(&self) -> laravel::Result<Connection<Sqlite>> {
-        self.any_connection()?.typed::<Sqlite>()
+    #[deprecated(note = "use `connection`, which now works on every backend")]
+    pub fn any_connection(&self) -> laravel::Result<Connection> {
+        self.connection()
     }
 
-    /// Resolve the store's connection through `manager` as a SQLite connection.
+    /// The same as [`connection_in`](Self::connection_in), under its name from before Laravel
+    /// for Rust 0.3 had one connection type.
     ///
     /// # Errors
     ///
-    /// Fails when the connection isn't registered or isn't SQLite.
-    #[cfg(feature = "sqlite")]
-    pub fn connection_in(&self, manager: &DatabaseManager) -> laravel::Result<Connection<Sqlite>> {
-        self.any_connection_in(manager)?.typed::<Sqlite>()
+    /// As [`connection_in`](Self::connection_in).
+    #[deprecated(note = "use `connection_in`, which now works on every backend")]
+    pub fn any_connection_in(&self, manager: &DatabaseManager) -> laravel::Result<Connection> {
+        self.connection_in(manager)
     }
 
-    /// The Arc tables missing from a SQLite `connection`'s database, in migration order.
+    /// The same as [`missing_tables`](Self::missing_tables), under its name from before Laravel
+    /// for Rust 0.3 had one connection type.
     ///
     /// # Errors
     ///
-    /// Fails when the database can't be queried.
-    #[cfg(feature = "sqlite")]
-    pub async fn missing_tables(
-        connection: &Connection<Sqlite>,
-    ) -> laravel::Result<Vec<&'static str>> {
-        Self::missing_tables_in(&AnyConnection::from(connection.clone())).await
+    /// As [`missing_tables`](Self::missing_tables).
+    #[deprecated(note = "use `missing_tables`, which now works on every backend")]
+    pub async fn missing_tables_in(connection: &Connection) -> laravel::Result<Vec<&'static str>> {
+        Self::missing_tables(connection).await
     }
 
     /// The Arc tables missing from `connection`'s database (on SQLite or PostgreSQL), in
@@ -468,9 +470,7 @@ impl LaravelEventStore {
     /// # Errors
     ///
     /// Fails when the database can't be queried or its driver isn't supported.
-    pub async fn missing_tables_in(
-        connection: &AnyConnection,
-    ) -> laravel::Result<Vec<&'static str>> {
+    pub async fn missing_tables(connection: &Connection) -> laravel::Result<Vec<&'static str>> {
         let dialect = Dialect::of(connection.driver())?;
         let mut missing = Vec::new();
         for table in TABLES {
@@ -488,8 +488,8 @@ impl LaravelEventStore {
     }
 
     /// The store's connection and its dialect.
-    fn db_connection(&self) -> EventStoreResult<(AnyConnection, Dialect)> {
-        let connection = self.any_connection().map_err(database_error)?;
+    fn db_connection(&self) -> EventStoreResult<(Connection, Dialect)> {
+        let connection = self.connection().map_err(database_error)?;
         let dialect = Dialect::of(connection.driver()).map_err(database_error)?;
         Ok((connection, dialect))
     }
@@ -497,33 +497,23 @@ impl LaravelEventStore {
     /// The connection for a read, and its dialect. Every read the store runs goes to the
     /// writer (see [`read`]), so a read replica never serves a stale stream head.
     ///
-    /// On SQLite, inside a transaction, the read first takes the write lock (see
-    /// [`LOCK_FOR_WRITE`]). `CommandBus` reads the stream before it appends; in a deferred
-    /// transaction that read would take a read lock that SQLite refuses to upgrade, without
-    /// waiting, once another connection writes (`SQLITE_BUSY`, or `SQLITE_BUSY_SNAPSHOT` in
-    /// WAL mode). A savepoint can't retry, so the lock is taken up front, where the busy
-    /// timeout applies. Outside a transaction a read takes no lock.
+    /// On SQLite, a read inside a transaction already runs under the database's write lock:
+    /// Laravel begins a transaction on a writable SQLite connection with `BEGIN IMMEDIATE`,
+    /// which waits for the lock (up to the busy timeout) before the transaction's first
+    /// statement. `CommandBus` reads the stream before it appends, so that read never holds a
+    /// read lock SQLite would refuse to upgrade once another connection writes (`SQLITE_BUSY`,
+    /// or `SQLITE_BUSY_SNAPSHOT` in WAL mode). Outside a transaction a read takes no lock.
     ///
-    /// The lock is taken in a savepoint of the open transaction. When that transaction is on
-    /// another connection, the store's connection would begin a transaction of its own (and
-    /// wait for the other connection's lock on the same file), so the read fails instead.
+    /// When the open transaction is on another connection, the store's read would wait for
+    /// that connection's lock on the same file, so the read fails at once instead (see
+    /// [`on_other_connection`]).
     ///
-    /// A [separate](Self::separate) store never joins the application's transaction, so its
-    /// reads take no lock. PostgreSQL locks rows, not the database, so its reads take none
-    /// either.
-    async fn read_connection(&self) -> EventStoreResult<(AnyConnection, Dialect)> {
+    /// A [separate](Self::separate) store never joins the application's transaction, so it
+    /// reads on its own. PostgreSQL locks rows, not the database, and reads what is committed.
+    async fn read_connection(&self) -> EventStoreResult<(Connection, Dialect)> {
         let (connection, dialect) = self.db_connection()?;
-        if dialect == Dialect::Sqlite && !self.separate && in_transaction() {
-            connection
-                .transaction(async |tx| -> laravel::Result<EventStoreResult<()>> {
-                    if tx.level() == 1 {
-                        return Ok(Err(other_connection()));
-                    }
-                    tx.query(LOCK_FOR_WRITE).statement().await?;
-                    Ok(Ok(()))
-                })
-                .await
-                .map_err(database_error)??;
+        if dialect == Dialect::Sqlite && !self.separate && on_other_connection(&connection) {
+            return Err(other_connection());
         }
         Ok((connection, dialect))
     }
@@ -548,9 +538,12 @@ impl LaravelEventStore {
         let integrity = self.integrity.as_deref();
         let new_events = &new_events;
         let snapshot = snapshot.as_ref();
-        // A transaction already open in this task, on any connection.
-        let ambient = in_transaction();
-        let separate = self.separate;
+        // A transaction already open in this task, on another connection: these events would
+        // commit even if it rolls back. Refuse before writing anything, unless the separate
+        // database was chosen on purpose.
+        if !self.separate && on_other_connection(&connection) {
+            return Err(other_connection());
+        }
 
         // Domain failures found before anything is written come back as `Ok(Err(..))`, so the
         // caller gets the exact `EventStoreError`. A version conflict found by the insert is an
@@ -563,24 +556,13 @@ impl LaravelEventStore {
             .transaction_with_attempts(
                 APPEND_ATTEMPTS,
                 async |tx| -> laravel::Result<EventStoreResult<()>> {
-                    // A root transaction although the task has one open: the open one is on
-                    // another connection, and these events would commit even if it rolls
-                    // back. Refuse before writing anything, unless the separate database was
-                    // chosen on purpose.
-                    if ambient && tx.level() == 1 && !separate {
-                        return Ok(Err(other_connection()));
-                    }
+                    // SQLite: the transaction holds the write lock before anything is read
+                    // (Laravel's `BEGIN IMMEDIATE`, or the open transaction this savepoint is
+                    // in), so a read never has to upgrade its lock later, which SQLite refuses
+                    // with SQLITE_BUSY without waiting whenever another connection writes.
+                    // PostgreSQL takes no lock: the unique index decides between two appends
+                    // at one version.
                     read_committed_root(tx).await?;
-                    // SQLite: take the write lock before reading anything. A deferred
-                    // transaction that read first would have to upgrade its lock later, and
-                    // SQLite refuses that upgrade with SQLITE_BUSY without waiting whenever
-                    // another connection is writing. This statement changes no row but is a
-                    // write, so SQLite takes the lock (waiting for it up to the busy timeout)
-                    // now. PostgreSQL takes no lock: the unique index decides between two
-                    // appends at one version.
-                    if dialect == Dialect::Sqlite {
-                        tx.query(LOCK_FOR_WRITE).statement().await?;
-                    }
 
                     // `New` and `Expected` don't read the stream head: the events are inserted
                     // at `expected + 1..` and the UNIQUE (aggregate_type, aggregate_id,
@@ -767,7 +749,7 @@ impl LaravelEventStore {
     /// process; every other append writes nothing.
     async fn queue_publication(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         dialect: Dialect,
         aggregate_type: &str,
         inserted: &[(Uuid, i64)],
@@ -833,7 +815,7 @@ impl LaravelEventStore {
     /// transaction commits.
     async fn flush_cursors(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         dialect: Dialect,
         types: &BTreeSet<String>,
         advance: bool,
@@ -936,6 +918,9 @@ impl LaravelEventStore {
     async fn flush_in_transaction(&self, only: Option<&str>) -> EventStoreResult<Option<i64>> {
         let (connection, dialect) = self.db_connection()?;
         let ambient = in_transaction() && !self.separate;
+        if ambient && !connection.in_transaction() {
+            return Err(other_connection());
+        }
         // Root flushes of this process run one at a time, so none writes an acknowledgement
         // another is writing. A savepoint flush doesn't wait: the open transaction may hold
         // the write lock a root flush is waiting for.
@@ -953,13 +938,8 @@ impl LaravelEventStore {
             .transaction_with_attempts(
                 FLUSH_TRANSACTION_ATTEMPTS,
                 async |tx| -> laravel::Result<EventStoreResult<Option<i64>>> {
-                    if ambient && tx.level() == 1 {
-                        return Ok(Err(other_connection()));
-                    }
+                    // SQLite: under the write lock from the start (`BEGIN IMMEDIATE`).
                     read_committed_root(tx).await?;
-                    if dialect == Dialect::Sqlite {
-                        tx.query(LOCK_FOR_WRITE).statement().await?;
-                    }
                     *outcome.lock().unwrap_or_else(PoisonError::into_inner) =
                         self.flush_cursors(tx, dialect, types, advance).await?;
                     Ok(Ok(match only {
@@ -1027,7 +1007,7 @@ impl LaravelEventStore {
     /// Returns `only`'s cursor after the move, or `None` when the lock wasn't taken.
     async fn advance_postgres(
         &self,
-        connection: &AnyConnection,
+        connection: &Connection,
         types: &BTreeSet<String>,
         only: Option<&str>,
     ) -> EventStoreResult<Option<Option<i64>>> {
@@ -1207,14 +1187,14 @@ impl LaravelEventStore {
         }
     }
 
-    async fn select_records(&self, query: AnyQuery<'static>) -> EventStoreResult<Vec<EventRecord>> {
+    async fn select_records(&self, query: Query<'static>) -> EventStoreResult<Vec<EventRecord>> {
         let rows = query.select().await.map_err(database_error)?;
         rows.iter().map(EventRecord::from_row).collect()
     }
 
     async fn previous_signature_for_aggregate(
         &self,
-        connection: &AnyConnection,
+        connection: &Connection,
         dialect: Dialect,
         aggregate_type: Option<&str>,
         aggregate_id: &str,
@@ -1238,7 +1218,7 @@ impl LaravelEventStore {
 
     async fn verify_records(
         &self,
-        connection: &AnyConnection,
+        connection: &Connection,
         dialect: Dialect,
         aggregate_type: Option<&str>,
         aggregate_id: &str,
@@ -1292,7 +1272,7 @@ impl LaravelEventStore {
         let (aggregate_type, id) = match stashed {
             Some(found) => found,
             None => {
-                let connection = self.any_connection()?;
+                let connection = self.connection()?;
                 let dialect = Dialect::of(connection.driver())?;
                 let row = read(&connection, sql::EVENT_BY_ID, dialect)
                     .bind(event_id.to_string())
@@ -1314,7 +1294,7 @@ impl LaravelEventStore {
     /// signature is missing.
     async fn event_signature(
         &self,
-        connection: &AnyConnection,
+        connection: &Connection,
         dialect: Dialect,
         aggregate_type: &str,
         aggregate_id: &str,
@@ -1336,9 +1316,9 @@ impl LaravelEventStore {
     /// command bus replays the verified events instead.
     async fn verified_snapshot(
         &self,
-        connection: &AnyConnection,
+        connection: &Connection,
         dialect: Dialect,
-        row: Option<&AnyRow>,
+        row: Option<&Row>,
     ) -> EventStoreResult<Option<Snapshot>> {
         let Some(snapshot) = row.map(snapshot_from_row).transpose()? else {
             return Ok(None);
@@ -1376,12 +1356,12 @@ const PROBE_REUSE: Duration = Duration::from_millis(100);
 const LOCK_MISS_WARNING: u32 = 20;
 
 /// A read on the writer (never a replica, which could serve a stale stream head).
-fn read(connection: &AnyConnection, sql: Sql, dialect: Dialect) -> AnyQuery<'static> {
+fn read(connection: &Connection, sql: Sql, dialect: Dialect) -> Query<'static> {
     connection.query(sql.on(dialect)).use_write_connection()
 }
 
 async fn read_cursor(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     dialect: Dialect,
     aggregate_type: &str,
 ) -> laravel::Result<Option<i64>> {
@@ -1395,7 +1375,7 @@ async fn read_cursor(
 /// acknowledged, and delete the acknowledgements it passed. The caller makes sure no event
 /// below the ids it reads can still commit (SQLite's write lock, PostgreSQL's table lock).
 async fn advance_cursor(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     dialect: Dialect,
     aggregate_type: &str,
     cursor: i64,
@@ -1516,31 +1496,29 @@ const STREAM_SEQUENCE_KEY: &str = "events_aggregate_type_aggregate_id_sequence_k
 /// index: another writer appended at that version first. Any other unique violation (a
 /// duplicate `event_id`) is not a conflict.
 fn is_sequence_conflict(error: &laravel::Error, dialect: Dialect) -> bool {
-    database_error_of(error).is_some_and(|error| {
-        error.is_unique_violation()
+    server_error_of(error).is_some_and(|error| {
+        error.kind == ErrorKind::UniqueViolation
             && match dialect {
-                Dialect::Sqlite => error.message().contains("events.sequence"),
-                Dialect::Postgres => error.constraint() == Some(STREAM_SEQUENCE_KEY),
+                Dialect::Sqlite => error.message.contains("events.sequence"),
+                Dialect::Postgres => error.constraint.as_deref() == Some(STREAM_SEQUENCE_KEY),
             }
     })
 }
 
-/// The database's own error inside `error`, if it is one.
-fn database_error_of(
-    error: &laravel::Error,
-) -> Option<&dyn laravel::db::sqlx::error::DatabaseError> {
+/// The database server's (or SQLite engine's) own error inside `error`, if it is one.
+fn server_error_of(error: &laravel::Error) -> Option<&ServerError> {
     error
-        .downcast_ref::<laravel::db::sqlx::Error>()
-        .and_then(laravel::db::sqlx::Error::as_database_error)
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
 }
 
 /// PostgreSQL's `lock_not_available` (55P03): `NOWAIT` or `lock_timeout` gave up on a lock.
 fn is_lock_unavailable(error: &laravel::Error) -> bool {
-    database_error_of(error).is_some_and(|error| error.code().as_deref() == Some("55P03"))
+    server_error_of(error).is_some_and(|error| error.code.as_deref() == Some("55P03"))
 }
 
 async fn stream_version(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     dialect: Dialect,
     aggregate_type: &str,
     aggregate_id: &str,
@@ -1558,7 +1536,7 @@ async fn stream_version(
 /// The stored signature of the event at `sequence`, or `None` when the row or its signature
 /// is missing.
 async fn event_signature_at(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     dialect: Dialect,
     aggregate_type: &str,
     aggregate_id: &str,
@@ -1577,7 +1555,7 @@ async fn event_signature_at(
 
 /// Replace the stream's stored snapshot (one per stream), unless the stored one is newer.
 async fn upsert_snapshot(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     dialect: Dialect,
     snapshot: &Snapshot,
 ) -> laravel::Result<()> {
@@ -1598,6 +1576,14 @@ pub(crate) fn in_transaction() -> bool {
     laravel_core::db::callbacks::current().is_some()
 }
 
+/// Whether the current task's open transaction is on another connection than `connection`:
+/// a transaction `connection` began would be a root transaction of its own, committing apart
+/// from the open one (and, on SQLite, waiting at `BEGIN IMMEDIATE` for the open one's lock on
+/// the same file). Checked before anything begins.
+pub(crate) fn on_other_connection(connection: &Connection) -> bool {
+    in_transaction() && !connection.in_transaction()
+}
+
 /// The message prefix of an [`EventStoreError::Transient`] for SQLite's `BUSY` or `LOCKED`
 /// (codes 5 and 6): the database was locked by another connection. The operation can be
 /// retried; see [`is_busy`](crate::is_busy).
@@ -1615,30 +1601,19 @@ pub const OTHER_CONNECTION: &str = "the event store's connection is not the one 
 /// be retried; see [`is_busy`](crate::is_busy).
 pub const RETRYABLE_PREFIX: &str = "database conflict (PostgreSQL 40001/40P01/55P03, retryable): ";
 
-#[cfg(feature = "sqlite")]
+/// SQLite's `BUSY` or `LOCKED`, any extended code: Laravel classifies the engine's extended
+/// code (`code & 0xff` of 5 or 6) as [`ErrorKind::Busy`] or [`ErrorKind::Locked`], kinds only
+/// the SQLite driver reports.
 fn is_sqlite_busy(error: &laravel::Error) -> bool {
-    database_error_of(error)
-        .and_then(|error| error.try_downcast_ref::<laravel::db::sqlx::sqlite::SqliteError>())
-        .and_then(laravel::db::sqlx::error::DatabaseError::code)
-        .and_then(|code| code.parse::<u32>().ok())
-        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+    server_error_of(error)
+        .is_some_and(|error| matches!(error.kind, ErrorKind::Busy | ErrorKind::Locked))
 }
 
-#[cfg(not(feature = "sqlite"))]
-fn is_sqlite_busy(_: &laravel::Error) -> bool {
-    false
-}
-
-#[cfg(feature = "postgres")]
+/// PostgreSQL's `serialization_failure`, `deadlock_detected` or `lock_not_available`, by
+/// SQLSTATE. SQLite reports numeric codes, which never match.
 fn is_postgres_retryable(error: &laravel::Error) -> bool {
-    database_error_of(error)
-        .and_then(|error| error.try_downcast_ref::<laravel::db::sqlx::postgres::PgDatabaseError>())
-        .is_some_and(|error| matches!(error.code(), "40001" | "40P01" | "55P03"))
-}
-
-#[cfg(not(feature = "postgres"))]
-fn is_postgres_retryable(_: &laravel::Error) -> bool {
-    false
+    server_error_of(error)
+        .is_some_and(|error| matches!(error.code.as_deref(), Some("40001" | "40P01" | "55P03")))
 }
 
 /// Whether `error` is the database's own lost race, raw as the driver raised it: SQLite
@@ -1654,7 +1629,7 @@ pub(crate) fn is_database_transient(error: &laravel::Error) -> bool {
 /// snapshot fails with `40001` (and logs an ERROR) instead of reporting the lost race, and an
 /// acknowledgement or cursor upsert can fail the same way. Inside a caller's transaction (a
 /// savepoint) the caller's isolation applies and nothing is changed.
-pub(crate) async fn read_committed_root(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub(crate) async fn read_committed_root(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     if tx.level() == 1 && tx.driver() == laravel::db::Driver::Postgres {
         tx.query(sql::PG_READ_COMMITTED).statement().await?;
     }
@@ -1676,7 +1651,7 @@ fn other_connection() -> EventStoreError {
 }
 
 /// A column that couldn't be read or decoded.
-fn sqlx_error(error: laravel::Error) -> EventStoreError {
+fn column_error(error: laravel::Error) -> EventStoreError {
     EventStoreError::database(error.to_string())
 }
 
@@ -1689,13 +1664,13 @@ fn broken(aggregate_id: &str, sequence: i64) -> EventStoreError {
 
 /// The signature of the row a previous-signature query returned, or genesis when there is
 /// none. A row without a signature or key id breaks the chain, as in `SqliteEventStore`.
-fn previous_from_row(row: Option<&AnyRow>, aggregate_id: &str) -> EventStoreResult<EventSignature> {
+fn previous_from_row(row: Option<&Row>, aggregate_id: &str) -> EventStoreResult<EventSignature> {
     let Some(row) = row else {
         return Ok(EventSignature::genesis());
     };
-    let sequence: i64 = row.try_get("sequence").map_err(sqlx_error)?;
-    let signature: Option<String> = row.try_get("integrity_signature").map_err(sqlx_error)?;
-    let key_id: Option<String> = row.try_get("integrity_key_id").map_err(sqlx_error)?;
+    let sequence: i64 = row.try_get("sequence").map_err(column_error)?;
+    let signature: Option<String> = row.try_get("integrity_signature").map_err(column_error)?;
+    let key_id: Option<String> = row.try_get("integrity_key_id").map_err(column_error)?;
     required_signature(signature, key_id, aggregate_id, sequence)
 }
 
@@ -1781,7 +1756,7 @@ impl NewEventRecord {
     /// sequence (PostgreSQL's `ON CONFLICT DO NOTHING`).
     async fn insert(
         self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         dialect: Dialect,
     ) -> laravel::Result<Option<i64>> {
         let id = tx
@@ -1832,24 +1807,24 @@ struct EventRecord {
 }
 
 impl EventRecord {
-    fn from_row(row: &AnyRow) -> EventStoreResult<Self> {
+    fn from_row(row: &Row) -> EventStoreResult<Self> {
         Ok(Self {
-            event_id: row.try_get("event_id").map_err(sqlx_error)?,
-            aggregate_type: row.try_get("aggregate_type").map_err(sqlx_error)?,
-            aggregate_id: row.try_get("aggregate_id").map_err(sqlx_error)?,
-            sequence: row.try_get("sequence").map_err(sqlx_error)?,
-            event_type: row.try_get("event_type").map_err(sqlx_error)?,
-            payload: row.try_get("payload").map_err(sqlx_error)?,
-            timestamp: row.try_get("timestamp").map_err(sqlx_error)?,
-            actor_id: row.try_get("actor_id").map_err(sqlx_error)?,
-            actor_session_id: row.try_get("actor_session_id").map_err(sqlx_error)?,
-            source_ip: row.try_get("source_ip").map_err(sqlx_error)?,
-            user_agent: row.try_get("user_agent").map_err(sqlx_error)?,
-            timestamp_utc_us: row.try_get("timestamp_utc_us").map_err(sqlx_error)?,
-            causation_id: row.try_get("causation_id").map_err(sqlx_error)?,
-            correlation_id: row.try_get("correlation_id").map_err(sqlx_error)?,
-            integrity_signature: row.try_get("integrity_signature").map_err(sqlx_error)?,
-            integrity_key_id: row.try_get("integrity_key_id").map_err(sqlx_error)?,
+            event_id: row.try_get("event_id").map_err(column_error)?,
+            aggregate_type: row.try_get("aggregate_type").map_err(column_error)?,
+            aggregate_id: row.try_get("aggregate_id").map_err(column_error)?,
+            sequence: row.try_get("sequence").map_err(column_error)?,
+            event_type: row.try_get("event_type").map_err(column_error)?,
+            payload: row.try_get("payload").map_err(column_error)?,
+            timestamp: row.try_get("timestamp").map_err(column_error)?,
+            actor_id: row.try_get("actor_id").map_err(column_error)?,
+            actor_session_id: row.try_get("actor_session_id").map_err(column_error)?,
+            source_ip: row.try_get("source_ip").map_err(column_error)?,
+            user_agent: row.try_get("user_agent").map_err(column_error)?,
+            timestamp_utc_us: row.try_get("timestamp_utc_us").map_err(column_error)?,
+            causation_id: row.try_get("causation_id").map_err(column_error)?,
+            correlation_id: row.try_get("correlation_id").map_err(column_error)?,
+            integrity_signature: row.try_get("integrity_signature").map_err(column_error)?,
+            integrity_key_id: row.try_get("integrity_key_id").map_err(column_error)?,
         })
     }
 
@@ -1897,13 +1872,13 @@ impl EventRecord {
     }
 }
 
-fn snapshot_from_row(row: &AnyRow) -> EventStoreResult<Snapshot> {
-    let state: String = row.try_get("state").map_err(sqlx_error)?;
-    let created_at: i64 = row.try_get("created_at").map_err(sqlx_error)?;
+fn snapshot_from_row(row: &Row) -> EventStoreResult<Snapshot> {
+    let state: String = row.try_get("state").map_err(column_error)?;
+    let created_at: i64 = row.try_get("created_at").map_err(column_error)?;
     Ok(Snapshot {
-        aggregate_id: row.try_get("aggregate_id").map_err(sqlx_error)?,
-        aggregate_type: row.try_get("aggregate_type").map_err(sqlx_error)?,
-        version: row.try_get("version").map_err(sqlx_error)?,
+        aggregate_id: row.try_get("aggregate_id").map_err(column_error)?,
+        aggregate_type: row.try_get("aggregate_type").map_err(column_error)?,
+        version: row.try_get("version").map_err(column_error)?,
         state: serde_json::from_str(&state)
             .map_err(|e| EventStoreError::serialization(e.to_string()))?,
         created_at: created_at as u64,
@@ -1972,9 +1947,9 @@ impl EventStore for LaravelEventStore {
         let newest = now.saturating_sub(grace);
         let mut pending = Vec::with_capacity(rows.len());
         for row in rows {
-            let aggregate_id: String = row.try_get("aggregate_id").map_err(sqlx_error)?;
-            let sequence: i64 = row.try_get("sequence").map_err(sqlx_error)?;
-            let stamped: i64 = row.try_get("timestamp_utc_us").map_err(sqlx_error)?;
+            let aggregate_id: String = row.try_get("aggregate_id").map_err(column_error)?;
+            let sequence: i64 = row.try_get("sequence").map_err(column_error)?;
+            let stamped: i64 = row.try_get("timestamp_utc_us").map_err(column_error)?;
             // Only a stamp between the window's start and now is in flight; a future stamp
             // can't be, and must not hold back the events after it.
             if stamped > newest && stamped <= now {
