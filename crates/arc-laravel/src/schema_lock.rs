@@ -60,6 +60,7 @@ mod postgres {
     use laravel::db::{Connection, DatabaseManager};
 
     use super::{SCHEMA_LOCK, SCHEMA_LOCK_TIMEOUT_ENV};
+    use crate::sql;
 
     /// How often a waiting setup tries the lock again.
     const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -86,8 +87,15 @@ mod postgres {
     /// exist), while `configuration()` still returns the configured source. So the session
     /// asks the connection for its database and connects to that one, and fails rather than
     /// lock another.
+    ///
+    /// A session is accepted only on the same server as `connection`'s writer: the same
+    /// [`sql::PG_IDENTITY`] (database, schema, server address and port), and not in recovery.
+    /// A name alone isn't enough: the source can be a hot standby of the write endpoint with the
+    /// same database name, where `pg_try_advisory_lock` succeeds and excludes nothing.
     async fn session(connection: &Connection) -> laravel::Result<Connection> {
-        let database = current_database(&connection.clone().outside_transaction()).await?;
+        let app = connection.clone().outside_transaction();
+        let database = current_database(&app).await?;
+        let expected = identity(&app).await?;
         let mut config = connection.configuration().clone();
         config.max_connections = 1;
         config.idle_timeout = None;
@@ -100,28 +108,75 @@ mod postgres {
         // both, so the slot is the source with its database renamed.
         let mut candidates = Vec::with_capacity(2);
         if config.write.is_some() {
-            candidates.push(config.clone());
+            candidates.push(("the write endpoint", config.clone()));
             config.write = None;
         }
-        candidates.push(config);
+        candidates.push(("the source", config));
+        let last = candidates.len() - 1;
         let mut found = Vec::with_capacity(2);
-        for config in candidates {
+        for (index, (endpoint, config)) in candidates.into_iter().enumerate() {
             // Its own manager: the session is unregistered and shares no query listeners or
             // transactions with the application's connections.
             let manager = DatabaseManager::new(&Database::default(), ".");
             let session = manager.connect(config)?.outside_transaction();
-            match current_database(&session).await {
-                Ok(name) if name == database => return Ok(session),
-                Ok(name) => found.push(format!("database {name:?}")),
-                Err(error) => found.push(error.to_string()),
+            let verdict = match server(&session).await {
+                Ok((identity, in_recovery)) => accept(&expected, &identity, in_recovery),
+                Err(error) => Err(format!("an error ({error})")),
+            };
+            match verdict {
+                Ok(()) => return Ok(session),
+                Err(reason) => {
+                    if index < last {
+                        tracing::debug!(
+                            connection = connection.name(),
+                            endpoint,
+                            reason = %reason,
+                            "Arc's event store schema lock can't use a session on {endpoint}; \
+                             trying the next candidate"
+                        );
+                    }
+                    found.push(format!("{endpoint}: {reason}"));
+                }
             }
             session.close().await;
         }
         Err(laravel::Error::msg(format!(
-            "couldn't open a session on database {database:?} (the one Arc's tables are in) for \
-             Arc's event store schema lock; its configuration led to {}",
+            "couldn't open a session on {} (the one Arc's tables are in, which connection `{}` \
+             writes to) for Arc's event store schema lock; its configuration led to {}",
+            describe(&expected),
+            connection.name(),
             found.join(", then ")
         )))
+    }
+
+    /// Whether a session on the server `found` (in recovery or not) may take the lock for a
+    /// writer on `expected`, both [`sql::PG_IDENTITY`] values; the reason when it may not.
+    fn accept(expected: &str, found: &str, in_recovery: bool) -> Result<(), String> {
+        if found != expected {
+            Err(describe(found))
+        } else if in_recovery {
+            Err(format!("{} in recovery (a standby)", describe(found)))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A [`sql::PG_IDENTITY`] value for a message: database, schema and server, without
+    /// credentials (it has none).
+    fn describe(identity: &str) -> String {
+        let mut fields = identity.rsplitn(3, '|');
+        let (port, address, rest) = (fields.next(), fields.next(), fields.next());
+        let (Some(port), Some(address), Some((database, schema))) =
+            (port, address, rest.and_then(|rest| rest.split_once('|')))
+        else {
+            return format!("{identity:?}");
+        };
+        let server = if address.is_empty() {
+            "a local socket".to_owned()
+        } else {
+            format!("{address}:{port}")
+        };
+        format!("database {database:?} (schema {schema:?}) on {server}")
     }
 
     /// The database `connection`'s writer is on.
@@ -132,6 +187,28 @@ mod postgres {
             .scalar::<String>()
             .await?
             .ok_or_else(|| laravel::Error::msg("PostgreSQL returned no current_database()"))
+    }
+
+    /// [`sql::PG_IDENTITY`] of `connection`'s writer.
+    async fn identity(connection: &Connection) -> laravel::Result<String> {
+        connection
+            .query(sql::PG_IDENTITY)
+            .use_write_connection()
+            .scalar::<String>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("PostgreSQL returned no server identity"))
+    }
+
+    /// [`sql::PG_IDENTITY`] of `session`'s server, and whether it is in recovery.
+    async fn server(session: &Connection) -> laravel::Result<(String, bool)> {
+        let identity = identity(session).await?;
+        let in_recovery = session
+            .query("SELECT pg_is_in_recovery()")
+            .use_write_connection()
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false);
+        Ok((identity, in_recovery))
     }
 
     /// `source` naming the database `database`. A URL gets a `dbname` parameter, which Laravel
@@ -401,6 +478,48 @@ mod postgres {
                 unreachable!()
             };
             assert_eq!(options.database.as_deref(), Some("app_1"));
+        }
+
+        const WRITER: &str = "app|public|10.0.0.1|5432";
+
+        #[test]
+        fn a_session_on_the_writers_server_is_accepted() {
+            assert_eq!(accept(WRITER, WRITER, false), Ok(()));
+            assert_eq!(accept("app|public||", "app|public||", false), Ok(()));
+        }
+
+        #[test]
+        fn the_same_database_name_on_another_server_is_rejected() {
+            for other in [
+                "app|public|10.0.0.2|5432",
+                "app|public|10.0.0.1|5433",
+                "app|public||",
+            ] {
+                let reason = accept(WRITER, other, false).unwrap_err();
+                assert_eq!(reason, describe(other), "{other}");
+            }
+            assert!(accept("app|public||", WRITER, false).is_err());
+            assert!(accept(WRITER, "app_1|public|10.0.0.1|5432", false).is_err());
+        }
+
+        #[test]
+        fn a_server_in_recovery_is_rejected() {
+            let reason = accept(WRITER, WRITER, true).unwrap_err();
+            assert!(reason.contains("in recovery"), "{reason}");
+            assert!(reason.contains("10.0.0.1:5432"), "{reason}");
+        }
+
+        #[test]
+        fn identities_are_described_by_database_schema_and_server() {
+            assert_eq!(
+                describe(WRITER),
+                r#"database "app" (schema "public") on 10.0.0.1:5432"#
+            );
+            assert_eq!(
+                describe("a|b|c|public||"),
+                r#"database "a" (schema "b|c|public") on a local socket"#
+            );
+            assert_eq!(describe("odd"), r#""odd""#);
         }
 
         #[test]

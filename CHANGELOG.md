@@ -27,6 +27,11 @@
   - On PostgreSQL, the schema advisory lock is held on an unregistered one-connection Laravel
     connection (0.4 has no detachable pooled connection), to the database the application's
     connection is on: under `refresh_database`, the test's copy of the configured database.
+    The session must be on the application writer's server (same database, schema, server
+    address and port) and not in recovery, so a source that is a hot standby with the same
+    database name is never locked instead of the write endpoint; a failed first candidate is
+    logged at debug level, and `migrate` fails naming the expected and found servers when no
+    candidate matches.
   - After-commit and after-response deliveries are boxed futures: Laravel 0.4's scheduler
     leaves a debug build's scheduled task little of a 2 MiB worker stack, and a scheduled
     relay overflowed it.

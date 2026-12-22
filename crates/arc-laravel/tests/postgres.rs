@@ -1427,17 +1427,25 @@ async fn app_database(app: &Application) -> String {
     .await
 }
 
-/// The database whose session holds [`arc_laravel::SCHEMA_LOCK`], and that session's pid, as
-/// `pg_locks` shows them (any database on the server); `None` when no session holds it.
-async fn schema_lock_holder(observer: &mut PgConnection) -> Option<(String, i32)> {
+/// Which of `databases` has a session holding [`arc_laravel::SCHEMA_LOCK`], and that session's
+/// pid, as `pg_locks` shows them; `None` when no session holds it in any of them. Tests running
+/// at the same time migrate databases of their own on the same server and take the lock there,
+/// so the lookup is limited to the databases the test is about.
+async fn schema_lock_holder(
+    observer: &mut PgConnection,
+    databases: &[&str],
+) -> Option<(String, i32)> {
     sqlx::query_as(
         "SELECT d.datname::text, l.pid FROM pg_locks l \
          JOIN pg_database d ON d.oid = l.database \
          WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 \
-           AND l.classid::bigint = $1 AND l.objid::bigint = $2",
+           AND l.classid::bigint = $1 AND l.objid::bigint = $2 \
+           AND d.datname = ANY($3) \
+         LIMIT 1",
     )
     .bind((arc_laravel::SCHEMA_LOCK >> 32) & 0xFFFF_FFFF)
     .bind(arc_laravel::SCHEMA_LOCK & 0xFFFF_FFFF)
+    .bind(databases)
     .fetch_optional(observer)
     .await
     .unwrap()
@@ -1496,7 +1504,9 @@ async fn a_refreshed_test_database_is_migrated_under_its_own_schema_lock() {
         let mut observer = PgConnection::connect(&pg_url().unwrap()).await.unwrap();
         let started = Instant::now();
         let held = loop {
-            if let Some(held) = schema_lock_holder(&mut observer).await {
+            if let Some(held) =
+                schema_lock_holder(&mut observer, &[&configured, &second_slot]).await
+            {
                 break Some(held);
             }
             if started.elapsed() > Duration::from_secs(30) {
@@ -1522,6 +1532,82 @@ async fn a_refreshed_test_database_is_migrated_under_its_own_schema_lock() {
     for database in [slot, second_slot] {
         pg_admin(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"));
     }
+}
+
+/// A write endpoint no server answers on: nothing listens on port 1.
+const UNREACHABLE_WRITER: &str = "postgres://arc:arc@127.0.0.1:1/arc";
+
+/// `builder` with [`UNREACHABLE_WRITER`] as the app connection's write endpoint
+/// (`DB_WRITE_URL`), its source left as it is.
+fn with_unreachable_writer(
+    builder: laravel::foundation::ApplicationBuilder,
+) -> laravel::foundation::ApplicationBuilder {
+    builder.with_config(|config, _| {
+        let connection = config
+            .database
+            .connections
+            .get_mut(APP_CONNECTION)
+            .expect("the app connection");
+        connection.write = Some(laravel::config::database::Endpoint::new(UNREACHABLE_WRITER));
+    })
+}
+
+/// Under `refresh_database`, a test's slot replaces the source and the write endpoint both, so
+/// the app writes to the slot on the source's server even when the configured write endpoint is
+/// unreachable. The schema lock's first session, on the write endpoint, fails to connect; the
+/// second, on the source with the slot's database, has the app writer's identity (database,
+/// schema, server address and port, compared as PostgreSQL reports them on both sessions), so
+/// the lock is taken there and the migration runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refreshed_test_database_locks_on_the_source_when_the_write_endpoint_is_unreachable() {
+    if !postgres() {
+        return;
+    }
+    let configured = pg_database_name();
+    let app = with_unreachable_writer(configure(&pg_database_url(&configured)).refresh_database())
+        .create();
+    tokio::time::timeout(Duration::from_secs(60), app.boot())
+        .await
+        .expect("boot finishes")
+        .expect("boots on a slot, locking on the source's server");
+    let slot = app_database(&app).await;
+    assert!(slot.starts_with(&format!("{configured}_")), "{slot}");
+    let missing = app
+        .scope(async || {
+            LaravelEventStore::missing_tables(&store(&app).await.connection().unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(missing.is_empty(), "the slot has Arc's tables: {missing:?}");
+    drop(app);
+    pg_admin(format!("DROP DATABASE IF EXISTS {slot} WITH (FORCE)"));
+}
+
+/// Outside tests the app itself writes to the write endpoint, so when that is unreachable the
+/// schema lock can't learn which server the app writes to: `migrate` fails with the
+/// connection's error. It never falls back to the source, which may be another server (such as
+/// a hot standby with the same database name) where the lock would exclude nothing.
+#[tokio::test]
+async fn migrate_fails_clearly_when_the_write_endpoint_is_unreachable() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let app = with_unreachable_writer(db.configure()).create();
+    let output = tokio::time::timeout(Duration::from_secs(90), app.command("migrate"))
+        .await
+        .expect("migrate finishes");
+    output.assert_failed();
+    let text = format!("{}{}", output.output(), output.error_output());
+    assert!(
+        text.contains("couldn't connect") && text.contains("127.0.0.1:1"),
+        "the error says the writer couldn't be reached: {text}"
+    );
+    assert!(
+        !text.contains("arc:arc@"),
+        "no credentials in the error: {text}"
+    );
 }
 
 // ── Lost races without server ERRORs ────────────────────────────────────────────────────────

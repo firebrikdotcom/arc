@@ -790,8 +790,13 @@ app to 0.4.0 with Laravel's upgrade guide (sections 0.3 and 0.4), then:
   connection to the same writer, outside the application's pools. It opens one extra
   connection while it runs, as before. The session connects to the database the application's
   connection is on, which it asks the connection for: under `refresh_database`, that is the
-  test's copy (such as `app_1`), not the configured database, which need not exist. A session
-  that ends up on another database fails `migrate` instead of locking the wrong one.
+  test's copy (such as `app_1`), not the configured database, which need not exist. It tries
+  the write endpoint (`DB_WRITE_URL` or write hosts) first, then the source, and keeps a
+  session only on the server the application writes to: the same database, schema, server
+  address and port as the application's writer, and not in recovery. A source that is a hot
+  standby of the write endpoint, with the same database name, is never used, since a lock
+  there would exclude nothing. When no candidate matches, `migrate` fails naming the expected
+  server and what each candidate reached (no credentials) instead of locking the wrong one.
 
 ## Caveats
 
