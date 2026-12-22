@@ -119,6 +119,14 @@ ACCESS EXCLUSIVE lock that blocks reads and writes while the new unique index
 builds, so appends keep going only on databases already at 0.6 or later; see
 [Postgres setup](postgres-setup.md#locks-and-index-builds-during-initialize_schema).
 
+### 0.12 → 0.13 (arc-laravel on Laravel for Rust 0.4.0) — breaking changes
+
+Release 0.13.0 is a lockstep bump; only `arc-laravel` changes. It requires Laravel for Rust
+0.4.0 (`laravel-rust = "=0.4.0"`, edition 2024, Rust 1.99) and no longer runs on 0.2.0.
+Applications that do not use `arc-laravel` only bump the version numbers. For the steps (one
+`Connection` type, `&mut Transaction<'_>` migrations, renamed accessors), see
+[Moving from Laravel for Rust 0.2](laravel.md#moving-from-laravel-for-rust-02).
+
 ### Transient-error retry (0.12.0) — breaking changes
 
 The command bus now runs a command again when the database was busy (SQLite
