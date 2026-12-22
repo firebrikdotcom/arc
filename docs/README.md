@@ -5,6 +5,9 @@ Arc is a Rust framework for building event-sourced Actix Web applications.
 All fourteen Arc packages, and `arc-laravel`, are published at **0.13.0**, including projection checkpoints (a restart replays only new events), sqlx 0.9 in `arc-es-postgres`, one-backend apps (`arc new --database`), PostgreSQL support in `arc-auth-db`
 and the security and reliability fixes described in [Published Packages](packages.md).
 
+Release 0.13.0 breaks only applications that use `arc-laravel`, which now needs Laravel for Rust
+0.4.0: see [how to move from 0.2](laravel.md#moving-from-laravel-for-rust-02).
+
 Start here:
 
 ```bash
@@ -46,6 +49,7 @@ See [Authentication Plugins](auth-plugins.md).
 - [Build an event-sourced resource](resources.md)
 - [Install and configure authentication plugins](auth-plugins.md)
 - [Add a server-rendered page](ui.md)
+- [Use Arc in a Laravel for Rust application](laravel.md)
 - [Test the application](testing.md)
 - [Fix common startup problems](troubleshooting.md)
 

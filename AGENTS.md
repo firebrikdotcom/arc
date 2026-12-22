@@ -31,6 +31,7 @@ Operational guide for agents working in this repository. Keep changes aligned wi
   - `crates/arc-es-nats`: NATS JetStream `EventBus` implementation (the publish side).
   - `crates/arc-stack`: headless event-sourced stack assembly shared by adapters.
   - `crates/arc-ffi`: native async runtime and shared core registry for UniFFI consumers.
+  - `crates/arc-laravel`: event store and event bus on a Laravel for Rust connection (SQLite or Postgres). Outside the workspace, with its own lockfile and Rust 1.99; run its cargo commands inside the directory. Guide: `docs/laravel.md`.
   - `crates/arc-app`: Actix Web application, Tera templates, Vite assets, auth, API/admin routes, user domain wiring.
 - Backend framework: Actix Web.
 - Write model: command handlers and aggregates through `CommandBus`.

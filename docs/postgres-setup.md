@@ -83,7 +83,8 @@ error. See [Configuration](configuration.md#schema-setup-lock-wait-postgresql). 
 created before the concurrent index builds below (`idx_events_aggregate` when it needs a rebuild,
 `idx_events_type_id` when it is missing or INVALID), so a process that starts during a long build
 finds all of them and lacks at most an index. arc-laravel's PostgreSQL migration takes the same
-lock (see [Laravel for Rust](laravel.md#postgresql)).
+lock (see [Laravel for Rust](laravel.md#postgresql)), on a session it first checks; when that fails,
+see [Troubleshooting](troubleshooting.md#arc-laravel-cannot-open-a-schema-lock-session).
 
 This "self-healing" schema boundary ensures that the database is always ready for use without requiring manual migration steps during initial setup or testing.
 
