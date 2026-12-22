@@ -788,7 +788,10 @@ app to 0.4.0 with Laravel's upgrade guide (sections 0.3 and 0.4), then:
 - **PostgreSQL schema lock.** `migrate` (and boot, on a partly migrated database) holds Arc's
   schema advisory lock on a session of its own: an unregistered one-connection Laravel
   connection to the same writer, outside the application's pools. It opens one extra
-  connection while it runs, as before.
+  connection while it runs, as before. The session connects to the database the application's
+  connection is on, which it asks the connection for: under `refresh_database`, that is the
+  test's copy (such as `app_1`), not the configured database, which need not exist. A session
+  that ends up on another database fails `migrate` instead of locking the wrong one.
 
 ## Caveats
 

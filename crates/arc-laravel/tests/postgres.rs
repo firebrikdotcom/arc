@@ -1410,6 +1410,120 @@ async fn boot_rejects_an_invalid_schema_lock_limit() {
     assert!(message.contains("soon"), "{message}");
 }
 
+// ── The schema lock under `refresh_database` ────────────────────────────────────────────────
+
+/// The database `app`'s default connection writes to.
+async fn app_database(app: &Application) -> String {
+    app.scope(async || {
+        db::default_connection()
+            .unwrap()
+            .query("SELECT current_database()")
+            .use_write_connection()
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .expect("a database name")
+    })
+    .await
+}
+
+/// The database whose session holds [`arc_laravel::SCHEMA_LOCK`], and that session's pid, as
+/// `pg_locks` shows them (any database on the server); `None` when no session holds it.
+async fn schema_lock_holder(observer: &mut PgConnection) -> Option<(String, i32)> {
+    sqlx::query_as(
+        "SELECT d.datname::text, l.pid FROM pg_locks l \
+         JOIN pg_database d ON d.oid = l.database \
+         WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 \
+           AND l.classid::bigint = $1 AND l.objid::bigint = $2",
+    )
+    .bind((arc_laravel::SCHEMA_LOCK >> 32) & 0xFFFF_FFFF)
+    .bind(arc_laravel::SCHEMA_LOCK & 0xFFFF_FFFF)
+    .fetch_optional(observer)
+    .await
+    .unwrap()
+}
+
+/// Under `refresh_database`, Laravel runs a test on a copy of the configured database (a slot,
+/// such as `app_1`), and the configured database need not exist. Arc's migration takes the
+/// schema lock in the slot, the database it migrates: that is where `arc_es_postgres` would
+/// take it, and parallel tests on other slots don't wait for each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refreshed_test_database_is_migrated_under_its_own_schema_lock() {
+    if !postgres() {
+        return;
+    }
+    // A configured database that doesn't exist: the app runs on a slot of it.
+    let configured = pg_database_name();
+    let app = configure(&pg_database_url(&configured))
+        .refresh_database()
+        .create();
+    app.boot()
+        .await
+        .expect("boots on a slot of a database that doesn't exist");
+    let slot = app_database(&app).await;
+    let suffix = slot
+        .strip_prefix(&format!("{configured}_"))
+        .unwrap_or_else(|| panic!("{slot} is a slot of {configured}"))
+        .to_owned();
+    let missing = app
+        .scope(async || {
+            LaravelEventStore::missing_tables(&store(&app).await.connection().unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(missing.is_empty(), "the slot has Arc's tables: {missing:?}");
+    drop(app);
+
+    // Another configured database, whose slot (the same suffix: a new name starts at the
+    // first) exists and has an uncommitted `events` table: Arc's migration, holding the lock,
+    // waits for it, so `pg_locks` shows where the lock is.
+    let configured = pg_database_name();
+    let second_slot = format!("{configured}_{suffix}");
+    pg_admin(format!("CREATE DATABASE {second_slot}"));
+    let mut blocker = PgConnection::connect(&pg_database_url(&second_slot))
+        .await
+        .unwrap();
+    blocker.execute("BEGIN").await.unwrap();
+    blocker
+        .execute("CREATE TABLE events (id BIGINT)")
+        .await
+        .unwrap();
+    let app = configure(&pg_database_url(&configured))
+        .refresh_database()
+        .create();
+    let watch = async {
+        let mut observer = PgConnection::connect(&pg_url().unwrap()).await.unwrap();
+        let started = Instant::now();
+        let held = loop {
+            if let Some(held) = schema_lock_holder(&mut observer).await {
+                break Some(held);
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        blocker.execute("ROLLBACK").await.unwrap();
+        blocker.close().await.unwrap();
+        observer.close().await.unwrap();
+        held
+    };
+    let (booted, held) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(app.boot(), watch)
+    })
+    .await
+    .expect("boot finishes once the blocker rolls back");
+    booted.expect("boots once the blocker rolls back");
+    let (database, _pid) = held.expect("Arc's migration held the schema lock");
+    assert_eq!(database, second_slot, "the lock is in the slot's database");
+    assert_eq!(app_database(&app).await, second_slot);
+    drop(app);
+    for database in [slot, second_slot] {
+        pg_admin(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"));
+    }
+}
+
 // ── Lost races without server ERRORs ────────────────────────────────────────────────────────
 
 /// Heap line pointers in `events` on the database at `url`: one per row ever inserted there,

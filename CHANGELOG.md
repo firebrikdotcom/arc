@@ -25,7 +25,8 @@
   - SQLite database files open in WAL mode unless the URL sets `journal_mode`
     (`journal_mode=delete` keeps the rollback journal of 0.2).
   - On PostgreSQL, the schema advisory lock is held on an unregistered one-connection Laravel
-    connection (0.4 has no detachable pooled connection).
+    connection (0.4 has no detachable pooled connection), to the database the application's
+    connection is on: under `refresh_database`, the test's copy of the configured database.
   - After-commit and after-response deliveries are boxed futures: Laravel 0.4's scheduler
     leaves a debug build's scheduled task little of a 2 MiB worker stack, and a scheduled
     relay overflowed it.

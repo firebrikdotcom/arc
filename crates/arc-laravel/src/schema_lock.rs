@@ -56,7 +56,7 @@ mod postgres {
     use std::fmt::Write as _;
     use std::time::{Duration, Instant};
 
-    use laravel::config::database::Database;
+    use laravel::config::database::{Database, Source};
     use laravel::db::{Connection, DatabaseManager};
 
     use super::{SCHEMA_LOCK, SCHEMA_LOCK_TIMEOUT_ENV};
@@ -70,25 +70,107 @@ mod postgres {
     /// The longest query text a warning or error quotes, in characters.
     const QUERY_PREVIEW_CHARS: usize = 200;
 
-    /// A session of `connection`'s database (its writer) beside `connection`'s pools: an
+    /// A session of the database `connection` writes to, beside `connection`'s pools: an
     /// unregistered connection of its own whose pool holds one physical connection, never
     /// closed for being idle or old, so every query of the lock holder runs in the same
     /// PostgreSQL session. Whatever happens to its holder (an error, or a cancelled future that
     /// drops it), dropping the last handle closes that session, which releases the lock.
     ///
-    /// Laravel for Rust 0.3 dropped `sqlx` and with it the detachable pooled connection this
-    /// used before; an unregistered connection is its own way to get a dedicated session.
-    fn session(connection: &Connection) -> laravel::Result<Connection> {
+    /// Since 0.3, Laravel for Rust has no detachable pooled connection, which this used before
+    /// (it came with `sqlx`); an unregistered connection is its own way to get a dedicated
+    /// session.
+    ///
+    /// The lock is per database, so the session must be on the one `connection` writes to,
+    /// which isn't always the configured one: under `refresh_database`, Laravel moves a test's
+    /// connection to a copy of it (a slot, such as `app_1`; the configured database need not
+    /// exist), while `configuration()` still returns the configured source. So the session
+    /// asks the connection for its database and connects to that one, and fails rather than
+    /// lock another.
+    async fn session(connection: &Connection) -> laravel::Result<Connection> {
+        let database = current_database(&connection.clone().outside_transaction()).await?;
         let mut config = connection.configuration().clone();
         config.max_connections = 1;
         config.idle_timeout = None;
         config.max_lifetime = None;
         // Reads go to the writer, where the lock is taken and looked up.
         config.read = None;
-        // Its own manager: the session is unregistered and shares no query listeners or
-        // transactions with the application's connections.
-        let manager = DatabaseManager::new(&Database::default(), ".");
-        Ok(manager.connect(config)?.outside_transaction())
+        config.source = with_database(&config.source, &database)?;
+        // As configured first: the writer may be a write endpoint (`DB_WRITE_URL` or hosts).
+        // Then on the source alone: a test's slot replaces the source and the write endpoint
+        // both, so the slot is the source with its database renamed.
+        let mut candidates = Vec::with_capacity(2);
+        if config.write.is_some() {
+            candidates.push(config.clone());
+            config.write = None;
+        }
+        candidates.push(config);
+        let mut found = Vec::with_capacity(2);
+        for config in candidates {
+            // Its own manager: the session is unregistered and shares no query listeners or
+            // transactions with the application's connections.
+            let manager = DatabaseManager::new(&Database::default(), ".");
+            let session = manager.connect(config)?.outside_transaction();
+            match current_database(&session).await {
+                Ok(name) if name == database => return Ok(session),
+                Ok(name) => found.push(format!("database {name:?}")),
+                Err(error) => found.push(error.to_string()),
+            }
+            session.close().await;
+        }
+        Err(laravel::Error::msg(format!(
+            "couldn't open a session on database {database:?} (the one Arc's tables are in) for \
+             Arc's event store schema lock; its configuration led to {}",
+            found.join(", then ")
+        )))
+    }
+
+    /// The database `connection`'s writer is on.
+    async fn current_database(connection: &Connection) -> laravel::Result<String> {
+        connection
+            .query("SELECT current_database()")
+            .use_write_connection()
+            .scalar::<String>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("PostgreSQL returned no current_database()"))
+    }
+
+    /// `source` naming the database `database`. A URL gets a `dbname` parameter, which Laravel
+    /// reads after the URL's path, so it wins.
+    fn with_database(source: &Source, database: &str) -> laravel::Result<Source> {
+        match source {
+            Source::Postgres(options) => Ok(Source::Postgres(options.clone().database(database))),
+            Source::Url(url) => {
+                let (url, fragment) = url
+                    .split_once('#')
+                    .map_or((url.as_str(), None), |(url, fragment)| {
+                        (url, Some(fragment))
+                    });
+                let separator = if url.contains('?') { '&' } else { '?' };
+                let mut renamed = format!("{url}{separator}dbname={}", form_encode(database));
+                if let Some(fragment) = fragment {
+                    renamed.push('#');
+                    renamed.push_str(fragment);
+                }
+                Ok(Source::Url(renamed))
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(laravel::Error::msg(
+                "Arc's event store schema lock needs a PostgreSQL connection",
+            )),
+        }
+    }
+
+    /// `value` as an `application/x-www-form-urlencoded` query value.
+    fn form_encode(value: &str) -> String {
+        let mut encoded = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(char::from(byte));
+            } else {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+        encoded
     }
 
     async fn try_lock(session: &Connection) -> laravel::Result<bool> {
@@ -212,7 +294,7 @@ mod postgres {
         timeout: Option<Duration>,
         work: impl AsyncFnOnce() -> laravel::Result<T>,
     ) -> laravel::Result<T> {
-        let session = session(connection)?;
+        let session = session(connection).await?;
         acquire(&session, timeout, POLL_INTERVAL, WARN_INTERVAL).await?;
         let result = work().await;
         release(session).await;
@@ -280,7 +362,7 @@ mod postgres {
         connection: &Connection,
         work: impl AsyncFnOnce() -> laravel::Result<T>,
     ) -> laravel::Result<Option<T>> {
-        let session = session(connection)?;
+        let session = session(connection).await?;
         if !try_lock(&session).await? {
             session.close().await;
             return Ok(None);
@@ -293,6 +375,33 @@ mod postgres {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_url_names_the_database_in_a_dbname_parameter() {
+            let renamed =
+                |url: &str| match with_database(&Source::Url(url.into()), "app_1 x").unwrap() {
+                    Source::Url(url) => url,
+                    _ => unreachable!(),
+                };
+            assert_eq!(
+                renamed("postgres://u@h/app"),
+                "postgres://u@h/app?dbname=app_1%20x"
+            );
+            assert_eq!(
+                renamed("postgres://u@h/app?sslmode=disable#f"),
+                "postgres://u@h/app?sslmode=disable&dbname=app_1%20x#f"
+            );
+        }
+
+        #[test]
+        fn typed_options_name_the_database() {
+            let source =
+                Source::Postgres(laravel::config::database::PostgresOptions::new().database("app"));
+            let Source::Postgres(options) = with_database(&source, "app_1").unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(options.database.as_deref(), Some("app_1"));
+        }
 
         #[test]
         fn long_queries_are_shown_on_one_truncated_line() {

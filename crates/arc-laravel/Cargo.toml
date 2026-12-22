@@ -50,7 +50,7 @@ uuid = { version = "1", features = ["v4"] }
 arc-core = { path = "../arc-core", version = "0.12.0", features = ["test-utils"] }
 arc-es-sqlite = { path = "../arc-es-sqlite" }
 # Postgres schema parity and cross-store reads (`--features postgres`), on the sqlx 0.9 driver
-# crates (Laravel itself no longer uses sqlx).
+# crates (not a dependency of Laravel for Rust since its 0.3).
 arc-es-postgres = { path = "../arc-es-postgres" }
 # The `postgres` tests' own sessions (lock holders, admin statements, catalog reads): the sqlx
 # 0.9 driver crates `arc-es-postgres` already brings, so no other client is added.

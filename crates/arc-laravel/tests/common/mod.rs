@@ -147,8 +147,18 @@ pub fn pg_admin(sql: String) {
 
 /// A fresh, empty PostgreSQL database on the test server; returns its URL.
 pub fn pg_database() -> String {
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let name = pg_database_name();
     pg_admin(format!("CREATE DATABASE {name}"));
+    pg_database_url(&name)
+}
+
+/// A new database name, unique to this run; nothing creates it.
+pub fn pg_database_name() -> String {
+    format!("t_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The URL of the database `name` on the test server, whether or not it exists.
+pub fn pg_database_url(name: &str) -> String {
     let base = pg_url().expect("ARC_LARAVEL_PG_URL");
     let (server, query) = match base.split_once('?') {
         Some((server, query)) => (server, format!("?{query}")),
