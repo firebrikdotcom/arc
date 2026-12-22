@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- **arc-laravel's PostgreSQL schema lock with several write hosts**: the lock's session tries
+  each write host on its own, then the source, so a failover list (`DB_WRITE_HOSTS=pg1,pg2`)
+  no longer makes `migrate` fail when Laravel picks the host that isn't the writer's.
+
 ### Changed
 
 - **arc-laravel requires Laravel for Rust 0.4.0** (`laravel-rust` and `laravel-rust-core`

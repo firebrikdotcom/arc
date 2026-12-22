@@ -791,7 +791,9 @@ app to 0.4.0 with Laravel's upgrade guide (sections 0.3 and 0.4), then:
   connection while it runs, as before. The session connects to the database the application's
   connection is on, which it asks the connection for: under `refresh_database`, that is the
   test's copy (such as `app_1`), not the configured database, which need not exist. It tries
-  the write endpoint (`DB_WRITE_URL` or write hosts) first, then the source, and keeps a
+  each host of the write endpoint (`DB_WRITE_URL` or write hosts) in turn, one candidate per host
+  (Laravel picks among a list's hosts at random, so a failover list would otherwise land on a
+  server other than the writer's), then the source, and keeps a
   session only on the server the application writes to: the same database, schema, server
   address and port as the application's writer, and not in recovery. A source that is a hot
   standby of the write endpoint, with the same database name, is never used, since a lock

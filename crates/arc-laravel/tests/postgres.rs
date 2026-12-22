@@ -881,7 +881,7 @@ async fn an_escalated_cursor_move_sees_appends_committed_while_it_waited() {
     .await;
 
     let mut acquired = 0;
-    for round in 0..10 {
+    for round in 0..20 {
         let floor = app.scope(async || cursor("Account").await.unwrap()).await;
         // A appends and holds its transaction open.
         let (appended_tx, appended_rx) = tokio::sync::oneshot::channel();
@@ -1280,6 +1280,65 @@ async fn the_migration_and_arc_schema_setup_wait_for_the_same_lock() {
     arc.unwrap().unwrap();
     migrated.assert_successful();
     assert_eq!(publication_index_valid(&db.url()).await, Some(true));
+}
+
+/// A write endpoint listing several hosts (a failover list): the schema lock must find the
+/// app writer's own server whichever host Laravel would pick at random, so `migrate` never
+/// fails because the lock's session landed on another host (and the source is elsewhere).
+#[tokio::test]
+async fn the_migration_finds_its_writer_among_several_write_hosts() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let url = db.url();
+    let (scheme, rest) = url.split_once("://").expect("a URL scheme");
+    let (auth, rest) = rest.rsplit_once('@').map_or(("", rest), |(a, r)| (a, r));
+    let authority = rest.split(['/', '?']).next().expect("a host");
+    let server = if authority.contains(':') {
+        authority.to_owned()
+    } else {
+        format!("{authority}:5432")
+    };
+    let tail = &rest[authority.len()..];
+    let credentials = if auth.is_empty() {
+        String::new()
+    } else {
+        format!("{auth}@")
+    };
+    // The source is a server nobody listens on; only the write endpoint reaches the database.
+    let source = format!("{scheme}://{credentials}127.0.0.1:1{tail}");
+    // The failover list's other host is a database of its own on the same server: reachable, so
+    // Laravel can pick it, but not the writer the application settled on.
+    let other_url = pg_database();
+    for round in 0..20 {
+        let hosts = [
+            laravel::config::database::Host::Url(other_url.clone()),
+            laravel::config::database::Host::Address(server.clone()),
+        ];
+        let app = configure(&source)
+            .with_config(move |config, _| {
+                let connection = config
+                    .database
+                    .connections
+                    .get_mut(APP_CONNECTION)
+                    .expect("the app connection");
+                // One pooled connection: the application's writer is a single server.
+                connection.max_connections = 1;
+                connection.write = Some(laravel::config::database::Endpoint {
+                    hosts: hosts.to_vec(),
+                });
+            })
+            .create();
+        let result = app.command("migrate").await;
+        assert_eq!(
+            result.exit_code(),
+            0,
+            "round {round}: {} {}",
+            result.output(),
+            result.error_output()
+        );
+    }
 }
 
 /// Boot fails on a partially migrated database, but only warns while another process holds

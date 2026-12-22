@@ -56,7 +56,7 @@ mod postgres {
     use std::fmt::Write as _;
     use std::time::{Duration, Instant};
 
-    use laravel::config::database::{Database, Source};
+    use laravel::config::database::{ConnectionConfig, Database, Endpoint, Source};
     use laravel::db::{Connection, DatabaseManager};
 
     use super::{SCHEMA_LOCK, SCHEMA_LOCK_TIMEOUT_ENV};
@@ -103,15 +103,7 @@ mod postgres {
         // Reads go to the writer, where the lock is taken and looked up.
         config.read = None;
         config.source = with_database(&config.source, &database)?;
-        // As configured first: the writer may be a write endpoint (`DB_WRITE_URL` or hosts).
-        // Then on the source alone: a test's slot replaces the source and the write endpoint
-        // both, so the slot is the source with its database renamed.
-        let mut candidates = Vec::with_capacity(2);
-        if config.write.is_some() {
-            candidates.push(("the write endpoint", config.clone()));
-            config.write = None;
-        }
-        candidates.push(("the source", config));
+        let candidates = candidates(config);
         let last = candidates.len() - 1;
         let mut found = Vec::with_capacity(2);
         for (index, (endpoint, config)) in candidates.into_iter().enumerate() {
@@ -147,6 +139,35 @@ mod postgres {
             connection.name(),
             found.join(", then ")
         )))
+    }
+
+    /// The configurations to try for the lock's session, in order: one per host of the write
+    /// endpoint (a failover list is tried in random order by Laravel, so a single candidate on
+    /// the whole endpoint could land on another server than the app's writer), then the source
+    /// alone, since a test's slot replaces the source and the write endpoint both, so the slot is
+    /// the source with its database renamed.
+    fn candidates(config: ConnectionConfig) -> Vec<(String, ConnectionConfig)> {
+        let mut candidates = Vec::new();
+        if let Some(write) = config.write.clone() {
+            let single = write.hosts.len() == 1;
+            for (index, host) in write.hosts.into_iter().enumerate() {
+                let mut candidate = config.clone();
+                candidate.write = Some(Endpoint { hosts: vec![host] });
+                let name = if single {
+                    "the write endpoint".to_owned()
+                } else {
+                    format!("write host {}", index + 1)
+                };
+                candidates.push((name, candidate));
+            }
+            if candidates.is_empty() {
+                candidates.push(("the write endpoint".to_owned(), config.clone()));
+            }
+        }
+        let mut source = config;
+        source.write = None;
+        candidates.push(("the source".to_owned(), source));
+        candidates
     }
 
     /// Whether a session on the server `found` (in recovery or not) may take the lock for a
@@ -452,6 +473,32 @@ mod postgres {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn each_write_host_is_a_candidate_before_the_source() {
+            let mut config = ConnectionConfig::new("postgres://u@src/app");
+            config.write = Some(Endpoint::hosts(["pg1:5432", "pg2:5432"]));
+            let found = candidates(config);
+            let names: Vec<_> = found.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["write host 1", "write host 2", "the source"]);
+            let hosts =
+                |config: &ConnectionConfig| config.write.as_ref().map(|write| write.hosts.len());
+            assert_eq!(hosts(&found[0].1), Some(1));
+            assert_eq!(hosts(&found[1].1), Some(1));
+            assert_eq!(hosts(&found[2].1), None);
+        }
+
+        #[test]
+        fn one_write_host_or_none_keeps_the_old_candidates() {
+            let mut config = ConnectionConfig::new("postgres://u@src/app");
+            let none = candidates(config.clone());
+            assert_eq!(none.len(), 1);
+            assert_eq!(none[0].0, "the source");
+            config.write = Some(Endpoint::new("postgres://u@w/app"));
+            let one = candidates(config);
+            let names: Vec<_> = one.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["the write endpoint", "the source"]);
+        }
 
         #[test]
         fn a_url_names_the_database_in_a_dbname_parameter() {
