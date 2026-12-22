@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["IntegrityError","IntegrityResult"],"struct":["EventSignature","HmacSha256Chain"],"trait":["IntegrityChain"]};
+window.SIDEBAR_ITEMS = {"constant":["SNAPSHOT_KEY_ID_FIELD","SNAPSHOT_MAC_DOMAIN","SNAPSHOT_MAC_FIELD"],"enum":["IntegrityError","IntegrityResult"],"fn":["open_sealed_snapshot","seal_snapshot"],"struct":["EventSignature","HmacSha256Chain"],"trait":["IntegrityChain"]};

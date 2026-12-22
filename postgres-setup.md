@@ -63,7 +63,8 @@ The `initialize_schema()` method is called during application startup (in `build
 
 - `events`: The append-only event log.
 - `snapshots`: The aggregate snapshots table.
-- `event_publications`: Durable publication queue entries.
+- `event_publications`: Legacy durable publication markers; `initialize_schema()` converts any it finds.
+- `event_publication_cursors` and `event_publication_acks`: Durable publication, a per-type cursor plus acknowledged ids above it.
 - `users_view`: The default projection table for users.
 - `projection_checkpoints`: Per projection and aggregate, the projector
   version and the last applied sequence, so startup catches up instead of
@@ -73,6 +74,16 @@ The `initialize_schema()` method is called during application startup (in `build
 
 `ArcAppBuilder::serve` also creates `jwt_sessions` (the JWT session-revocation
 registry) through `PostgresSessionStore::initialize_schema()`.
+
+Processes that start at once run this setup one at a time under an advisory lock. A process that
+finds it taken waits with no limit by default, logging a warning every 30 seconds that names the
+holding session (pid, `application_name`, state, duration, query); set
+`ARC_SCHEMA_LOCK_TIMEOUT_SECS` to fail instead after that many seconds, with the holder in the
+error. See [Configuration](configuration.md#schema-setup-lock-wait-postgresql). Every table is
+created before the concurrent index builds below (`idx_events_aggregate` when it needs a rebuild,
+`idx_events_type_id` when it is missing or INVALID), so a process that starts during a long build
+finds all of them and lacks at most an index. arc-laravel's PostgreSQL migration takes the same
+lock (see [Laravel for Rust](laravel.md#postgresql)).
 
 This "self-healing" schema boundary ensures that the database is always ready for use without requiring manual migration steps during initial setup or testing.
 
@@ -85,7 +96,8 @@ several replicas at once (for example each one running `migrate`):
   `events`, so appends are not blocked, even by a write transaction that is
   already open.
 - Calls take turns under a session advisory lock. A call that has to wait polls
-  for the lock and logs a warning every 30 seconds until it gets it.
+  for the lock and logs a warning every 30 seconds, naming the session that
+  holds it, until it gets it (or until `ARC_SCHEMA_LOCK_TIMEOUT_SECS` runs out).
 - The stream index `idx_events_aggregate` must be a valid index on
   `(aggregate_type, aggregate_id, sequence)`. If it is missing, still has the
   `(aggregate_id, sequence)` shape of databases created before 0.6, or is
@@ -109,6 +121,10 @@ several replicas at once (for example each one running `migrate`):
   unique index builds. Appends keep going during `initialize_schema()` only on
   databases already at 0.6 or later; time that first upgrade on a copy of a
   large database.
+- The relay's `idx_events_type_id` on `(aggregate_type, id)` is checked the
+  same way: a valid one is left alone; a missing one is built with
+  `CREATE INDEX CONCURRENTLY`, and an INVALID one is dropped with
+  `DROP INDEX CONCURRENTLY` and built again.
 - The other `events` indexes are created with a plain `CREATE INDEX`, and only
   when they are missing. On a large table that has lost one of them, create it
   yourself first with `CREATE INDEX CONCURRENTLY` and the same name.
@@ -194,4 +210,4 @@ has the expected schema.
 - **Audit Metadata**: Audit fields (who, when, from where, why) are persisted inline on each event row.
 - **Integrity Metadata**: When `EVENT_INTEGRITY_KEY` is configured, signatures and key ids are persisted inline on each event row and verified on load/stream.
 - **Upgrading to 0.10.0 with `EVENT_INTEGRITY_KEY` set**: before 0.10.0 the stores built by `arc-stack` (and so every Arc application) ignored `EVENT_INTEGRITY_KEY` on PostgreSQL and wrote unsigned events. From 0.10.0 the key is honoured, so a PostgreSQL deployment that already sets the key over that unsigned history fails appends with `IntegrityError::BrokenAt`. Before upgrading, either unset `EVENT_INTEGRITY_KEY` (keep writing unsigned events) or begin signing on a fresh event log; unsigned history is never resealed.
-- **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first statement of every event-store write transaction (appends, publication acknowledgements, snapshot saves), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.
+- **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first query of every event-store write transaction (appends, publication acknowledgements, snapshot saves; each is READ COMMITTED whatever `default_transaction_isolation` says), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.

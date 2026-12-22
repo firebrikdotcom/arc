@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Snapshot"]};
+window.SIDEBAR_ITEMS = {"struct":["Snapshot","SnapshotEnvelope"]};

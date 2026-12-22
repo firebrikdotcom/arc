@@ -30,7 +30,7 @@ practical procedure.
 ArcApp::builder()
     .register_aggregate::<UserAggregate>()
     .register_projectors(user_projectors())  // your read-model projectors
-    .snapshot_policy(user_snapshot_policy())  // optional
+    .snapshot_policy(user_snapshot_policy())  // optional; default snapshots every 5 events
     .register_routes(routes::config)          // your controllers/routes
     .serve(app_url, app_port)
     .await
@@ -43,7 +43,7 @@ source:
 |----------------|------------------------------------------------------------------|
 | Routes         | `register_routes(cfg)` — mount your controllers                  |
 | Aggregate      | `builder()` + `register_aggregate::<A>()` + projectors           |
-| Snapshots      | `snapshot_policy(..)`                                            |
+| Snapshots      | `snapshot_policy(..)` (default: every 5 events; `Some(Disabled)` turns off) |
 | Event handlers | Benthos handler manifests under `config/handlers/*.yaml` (ADR 0001) |
 
 ## Upgrade procedure
@@ -118,6 +118,147 @@ old unique constraint `events_aggregate_id_sequence_key` replaced once, under an
 ACCESS EXCLUSIVE lock that blocks reads and writes while the new unique index
 builds, so appends keep going only on databases already at 0.6 or later; see
 [Postgres setup](postgres-setup.md#locks-and-index-builds-during-initialize_schema).
+
+### Transient-error retry (0.12.0) — breaking changes
+
+The command bus now runs a command again when the database was busy (SQLite
+"database is locked", PostgreSQL `40001`, `40P01` or `55P03`). This changes the
+public API, so the release that ships it is a minor bump (`0.12.0`).
+
+- **Commands must be `Clone`.** `CommandBus::dispatch` (and
+  `LaravelCommandBus::dispatch`) require `A::Command: Clone`. Add
+  `#[derive(Clone)]` to each command type. `dispatch_once` runs one attempt
+  without the bound.
+- **`handle` may run more than once** for one dispatch. Keep it free of side
+  effects (no emails, HTTP calls or counters there); do side effects in event
+  handlers, which still run once per committed event.
+- **`EventStoreError::Transient`.** Busy errors from `arc-es-sqlite`,
+  `arc-es-postgres` and `arc-laravel` are `Transient` instead of
+  `DatabaseError`; the message and `Display` text are unchanged. Exhaustive
+  `match`es on `EventStoreError` need an arm; code that matched
+  `DatabaseError { message }` containing "locked" should call
+  `error.is_transient()`. Custom stores can return
+  `EventStoreError::transient(..)` for their own retryable failures.
+- **Retries need a Tokio runtime with timers.** The pause between attempts uses
+  `tokio::time::sleep`: a host that builds its own runtime must enable the time driver
+  (`enable_all()`), or call `.with_retry_policy(RetryPolicy::disabled())`; otherwise the first
+  transient error panics ("timers are disabled") instead of returning an error.
+- **Your own retry loops** around `dispatch` can go: the bus retries up to 5
+  times by default and starts no retry after 15 s (the last attempt can add up
+  to the busy or lock timeout). Around a whole transaction use
+  `arc_laravel::transaction` (or a loop on `arc_laravel::is_retryable`), because the bus never retries inside one in
+  `arc-laravel`, whether through `LaravelCommandBus` or a plain `CommandBus` on
+  its store (`EventStore::retry_allowed`). Set `ARC_BUSY_RETRY_ATTEMPTS=0` (or
+  `.with_retry_policy(RetryPolicy::disabled())`) to turn retrying off;
+  `ARC_BUSY_RETRY_MAX_MS` and `ARC_BUSY_RETRY_BUDGET_MS` tune it. An invalid
+  value stops startup.
+- **`arc-laravel`:** a standalone append makes one attempt instead of three;
+  the bus retries instead. `ArcConfig` has three new public fields
+  (`busy_retry_attempts`, `busy_retry_max_ms`, `busy_retry_budget_ms`), so a
+  struct literal needs them.
+
+### Automatic snapshots (0.12.0) — breaking changes
+
+The command bus now snapshots every aggregate by default, once five events have
+accumulated since its last snapshot. Arc is beta, so there is no compatibility
+shim; update applications as follows.
+
+- **`Aggregate: Serialize + DeserializeOwned`.** Every aggregate must derive
+  `Serialize` and `Deserialize` (add `serde` with the `derive` feature if the
+  crate lacks it). Hand-written `to_snapshot`/`from_snapshot` that only call
+  `serde_json` can be deleted; the trait defaults do the same. Bump the new
+  `const SNAPSHOT_REVISION: u32` (default `1`) whenever `apply` or a field's
+  meaning changes.
+- **`None` now means "snapshot every 5 events".** `SnapshotPolicy::default()`
+  and `CommandBus::new` use `EveryNEvents(5)`. A policy of `None` passed to
+  `arc_stack::es_stack::apply_snapshot_policy`/`build`/`build_with_driver`,
+  `ArcAppBuilder::snapshot_policy(None)` (or no call at all), or
+  `arc_ffi::build_stack` keeps that default. It used to mean "disabled". An app
+  that copied the old `user_snapshot_policy()`, which returned `None` for
+  `USER_SNAPSHOT_INTERVAL_EVENTS <= 0`, silently switches from disabled to
+  every 5 events. Return `Some(SnapshotPolicy::Disabled)` to opt out, as the
+  current `crates/arc-app/src/main.rs` does.
+- **`USER_SNAPSHOT_INTERVAL_EVENTS`** now defaults to `5` (was `50`).
+  Use `EveryNEvents(1)` (or `USER_SNAPSHOT_INTERVAL_EVENTS=1`) for a snapshot
+  with every command. `0` or less disables snapshots only with the new
+  `main.rs` mapping above.
+- **Keeping 0.11.2's snapshots exactly.** In 0.11.2 a bus without a policy
+  wrote no snapshots, and an aggregate was snapshotted only when it overrode
+  `to_snapshot`. Pass `Some(SnapshotPolicy::Disabled)` (or call
+  `.with_snapshot_policy(SnapshotPolicy::Disabled)`) wherever you passed `None`
+  or built a `CommandBus::new` without a policy; set
+  `USER_SNAPSHOT_INTERVAL_EVENTS=50` to keep the old interval of the user
+  aggregate; and give an aggregate that never overrode `to_snapshot` a
+  `to_snapshot` that returns `None`.
+- **Stored format.** Snapshots are stored as `{"revision": R, "state": ...}`;
+  with `EVENT_INTEGRITY_KEY` set, SQLite and Postgres add `mac` and `key_id`.
+  Snapshots written by earlier versions do not match and are ignored once: the
+  next command replays the stream and rewrites the snapshot. No migration is
+  needed.
+- **Store implementers.** `EventStore` gains defaulted `append_request` and
+  `acknowledge_publications`. `save_snapshot` must not replace a stored snapshot
+  with a lower version (the bundled stores enforce this).
+
+### Event delivery timing and cursor publication (0.12.0)
+
+Default behaviour is unchanged: event handlers, projections and the publication
+acknowledgement still run before `dispatch` returns. Things to know:
+
+- **Opt-in background delivery.** `ARC_EVENT_DELIVERY=after_response` (or
+  `CommandBus::with_delivery(Delivery::AfterResponse)`) returns from `dispatch`
+  as soon as the event commits and runs the main event bus afterwards. See
+  [Command Bus → Delivery timing](command-bus.md#delivery-timing) for its
+  trade-offs (stale read models outside the before-response bus, redelivery
+  after a crash).
+- **Projections moved to a before-response bus.** `ArcAppBuilder` and
+  `arc_stack::es_stack::build`/`build_with_driver` now register the projection
+  engine with `CommandBus::with_before_response`; the main bus starts empty.
+  `CommandBus::event_bus()` therefore no longer reaches the projection engine;
+  use `before_response_bus()`, and relay with
+  `CommandBus::relay_pending_publications` so both buses are delivered.
+- **Publication markers retired.** `arc-es-sqlite` and `arc-es-postgres` no
+  longer write `event_publications` rows; pending events are found after a
+  per-type cursor (`event_publication_cursors`, `event_publication_acks`). Run
+  the SQLite migrations (`2026-12-06-000001_convert_publication_markers`
+  converts leftover markers); Postgres converts them on every
+  `initialize_schema` that finds some. A type's cursor is lowered below its
+  oldest marked event when needed, so no marked event is lost. During a rolling
+  upgrade from a marker-writing version, a marker an old node writes is
+  converted at the next start of a new node: start (or restart) one new node
+  after the last old node has stopped. The SQLite down migration rebuilds a
+  marker for every event still pending, so a downgrade keeps them.
+  Generated apps created before the cursor tables existed need the
+  `2026-12-05-000001` and `2026-12-06-000001` migrations copied in. They are
+  dated before 0.11.0's `2026-12-20-000001_create_projection_checkpoints`;
+  Diesel runs every migration not yet applied, whatever its date, so an app
+  already on 0.11 applies them with its next `make migrate`.
+- **Acknowledgements are buffered.** `acknowledge_publication(s)` no longer
+  writes; a background flush persists them every 250 ms (retried while it
+  fails). Call `flush_publication_cursor()` (or `CommandBus::flush_publications()`)
+  before a process stops. On Postgres the `WriteGuard` now runs once in each of
+  a flush's two transactions instead of once per acknowledgement: the first
+  writes the acknowledgements, the second moves the cursor and briefly takes
+  `LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE` with a 50 ms `lock_timeout`.
+  The second is always READ COMMITTED, so it never moves the cursor past an
+  append that committed while it waited; the acknowledgements stay committed
+  when the lock times out. `initialize_schema` builds
+  `idx_events_type_id` with `CREATE INDEX CONCURRENTLY`, after creating every
+  table, and runs its DDL one
+  process at a time (an advisory lock held by a connection of its own, so a
+  setup cut off by a startup timeout releases it). A start that waits for
+  another process's setup keeps waiting with no limit by default and logs a
+  warning every 30 seconds naming the session that holds the lock (pid,
+  `application_name`, state, how long, its query). Set
+  `ARC_SCHEMA_LOCK_TIMEOUT_SECS` to a whole number of seconds to make a longer
+  wait an error that names the holder; an invalid value fails setup before it
+  takes the lock. arc-laravel's migration waits under the same lock and variable. Code that builds `PostgresEventStore` itself can pass
+  `with_schema_lock_policy(SchemaLockPolicy::default().with_timeout(...))`.
+- **Every event after a type's cursor is published.** Under `EVENT_BUS=nats`,
+  events of a durably published type written by seeders, `migrate --seed` or
+  `arc console` are now relayed to NATS too.
+- **Grace window.** `pending_publications` skips events younger than 5 seconds
+  (`with_publication_grace(Duration::ZERO)` in tests).
+- **Store implementers.** `EventStore` gains a defaulted `flush_publications`.
 
 ### Projection checkpoints (0.11.0) — upgrade steps
 

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_BASE_DELAY","DEFAULT_BUDGET","DEFAULT_MAX_DELAY","DEFAULT_MAX_RETRIES","ENV_ATTEMPTS","ENV_BUDGET_MS","ENV_MAX_MS"],"struct":["RetryConfigError","RetryPolicy"]};

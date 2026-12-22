@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"derive":["Deserialize","Serialize"],"mod":["read_model_store","session"],"struct":["PostgresEventStore"],"trait":["Deserialize","Serialize","WriteGuard"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SCHEMA_LOCK_POLL_INTERVAL","DEFAULT_SCHEMA_LOCK_WARN_INTERVAL","SCHEMA_LOCK_TIMEOUT_ENV"],"derive":["Deserialize","Serialize"],"mod":["read_model_store","session"],"struct":["PostgresEventStore","SchemaLockPolicy"],"trait":["Deserialize","Serialize","WriteGuard"]};
