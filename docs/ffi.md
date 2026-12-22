@@ -82,6 +82,8 @@ CoreKey::postgres(namespace: String) -> Result<CoreKey, FfiError>
 
 `run`, `open` and `build_stack` are async. `build_stack` only delegates to
 `arc_stack::es_stack::build_with_driver`; it never creates another wiring recipe.
+`snapshot_policy: None` keeps the default, a snapshot every 5 events; pass
+`Some(SnapshotPolicy::Disabled)` to turn snapshots off.
 Only the driver is explicit: the SQLite event store still reads
 `EVENT_INTEGRITY_KEY` and `EVENT_INTEGRITY_KEY_ID` from the process environment.
 A native host that does not set them before `build_stack` stores unsigned events.
@@ -93,7 +95,7 @@ The initialization closure executes on the registry runtime:
 ```rust,ignore
 let key = CoreKey::sqlite_file(database_path)?; // filesystem work off the UI thread
 let core = CoreRegistry::process()?.open::<MyAggregate, _, _>(
-    key, "schema-v3-projectors-v2-snapshots-50".into(),
+    key, "schema-v3-projectors-v2-snapshots-every-5".into(),
     |key| async move {
         let path = key.sqlite_path().unwrap().to_str().unwrap();
         prepare_schema(path).await.map_err(|_| FfiError::SchemaInitializationFailed)?;

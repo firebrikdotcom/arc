@@ -58,6 +58,16 @@ jobs:
           --ignore RUSTSEC-2026-0559
           --ignore RUSTSEC-2026-0594
 
+      # arc-laravel and its e2e fixture app are outside the workspace and have their own
+      # lockfiles (Laravel for Rust's dependency graph, with no Actix Web or Tera), so they
+      # are audited separately. They need no exceptions today; add any as an explicit
+      # --ignore with its reason, as above.
+      - name: Run cargo audit (arc-laravel)
+        run: cargo audit --deny warnings -f crates/arc-laravel/Cargo.lock
+
+      - name: Run cargo audit (arc-laravel e2e app)
+        run: cargo audit --deny warnings -f crates/arc-laravel/tests/e2e-app/Cargo.lock
+
       - name: Upload audit results
         if: failure()
         uses: actions/upload-artifact@v4

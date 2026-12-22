@@ -23,6 +23,7 @@ arc-es-postgres = { path = "../arc-es-postgres", version = "0.11.2", optional = 
 tokio.workspace = true
 serial_test.workspace = true
 async-trait.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 diesel = { workspace = true, features = ["sqlite"] }

@@ -1,0 +1,29 @@
+[package]
+name = "arc-laravel-e2e-app"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+# A minimal Laravel for Rust application that uses arc-laravel, served over HTTP by
+# `scripts/test-arc-laravel-e2e.sh`. Not part of Arc's workspace or of arc-laravel's.
+[workspace]
+
+# Laravel for Rust discovers `#[listener]`s of the crate named `app`: keep that library name.
+[lib]
+name = "app"
+
+[features]
+# SQLite is always built in; the driver of the configured connection picks the backend.
+postgres = ["arc-laravel/postgres", "laravel-rust/database-postgres"]
+
+[dependencies]
+arc-core = { path = "../../../arc-core" }
+arc-laravel = { path = "../..", features = ["sqlite"] }
+laravel-rust = { version = "=0.2.0", features = ["database-sqlite"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tokio = { version = "1", features = ["macros", "time", "sync"] }

@@ -222,23 +222,40 @@ Queued envelopes produced before this canonical timestamp contract may fail full
 comparison on redelivery. Recover by replaying the persisted event from the authoritative store;
 do not loosen the comparison or edit the historical envelope.
 
-With `EVENT_BUS=nats`, the runtime opts into durable publication: each new event and its pending
-publication marker commit in the same SQLite/Postgres transaction. A committed command succeeds
-even if its immediate broker publication fails; the event remains queued. An aggregate-scoped relay
-runs immediately at startup and every second thereafter, retrying batches of up to 100 events.
-Each relay pass has a ten-second deadline, and shutdown cancels the relay without deleting pending
-entries. A marker is removed only after the broker acknowledges the original event ID. A crash
-between acknowledgement and marker removal can produce duplicates, so handlers must remain
-idempotent. Run migrations before starting an existing SQLite application; generated base migrations
-include the publication queue. Postgres initializes the queue with its event schema. Older events
-are not backfilled automatically because their publication status is unknown.
+With `EVENT_BUS=nats`, the runtime opts into durable publication: a committed event stays pending
+until the broker acknowledges it. The SQLite and Postgres stores find pending events after a
+per-aggregate-type cursor, so the append transaction writes nothing for publication beyond seeding
+a missing cursor once per type and process; delivered ids
+are buffered and persisted in batches by a background flush (see
+[Command Bus → Durable publication](command-bus.md#durable-publication)). A committed command
+succeeds even if its broker publication fails; the event remains pending. By default the publish
+runs before the command returns; `ARC_EVENT_DELIVERY=after_response` moves it to a background task
+(see [Delivery timing](command-bus.md#delivery-timing)). An aggregate-scoped relay runs
+immediately at startup and every second thereafter, retrying batches of up to 100 events that are
+older than the 5-second grace window. Each relay pass has a ten-second deadline, and shutdown
+cancels the relay without losing pending events. A crash between the broker acknowledgement and
+the persisted acknowledgement can produce duplicates, always with the original event ID, so
+handlers must remain idempotent. Run migrations before starting an existing SQLite application
+(`2026-12-06-000001_convert_publication_markers` carries markers left by earlier versions over to
+the cursor); generated base migrations include the cursor tables. Postgres creates them, and
+converts leftover markers, in `initialize_schema`.
+
+**The cursor publishes every event of its type after it, however it was written.** The event log
+is the source of truth, so once a type has a cursor, events appended without durable publication
+are published too: `make seed`, `migrate --seed`, `arc console` writes and any other
+`arc_stack::es_stack` write of that type reach NATS through the relay (after the grace window), and
+the cursor moves past them once delivered. Events from before the type's cursor existed are not
+backfilled: a type's cursor is created, just below its first durably published event, in the
+same transaction as that event (once per type in each process).
 
 Custom adapters can opt in with `CommandBus::with_durable_publication()` and schedule
-`arc_core::publication::relay_pending_publications`; unsupported stores fail at opt-in rather than
-silently losing recovery. Direct event-store writes without the durable append API are not queued.
+`CommandBus::relay_pending_publications` (or `arc_core::publication::relay_pending_publications`); unsupported stores fail at opt-in rather than
+silently losing recovery. Direct event-store writes without the durable append API are published
+too once their type has a cursor (see above).
 Manual recovery of historical events still means publishing the stored envelope, never redispatching
 the original command. Selecting NATS without compiling its feature now fails startup clearly.
-In `EVENT_BUS=inprocess` dev mode, projections are still driven synchronously in-process — see §6.
+In `EVENT_BUS=inprocess` dev mode, projections are still driven in-process before the command
+returns, whatever `ARC_EVENT_DELIVERY` says — see §6.
 
 ## 4. Idempotency expectations
 
@@ -320,7 +337,7 @@ it was dead-lettered; use it for operator correlation, not as a domain identifie
 You can build and test a handler end-to-end on your machine.
 
 **Option A — in-process (no Benthos, fastest inner loop).**
-Run the app with `EVENT_BUS=inprocess` (the default). Projections are driven synchronously in the
+Run the app with `EVENT_BUS=inprocess` (the default). Projections are driven before the response in the
 writer and are read-after-write consistent. Use this to develop aggregate/projection *logic*. Note:
 external handlers (HTTP/NATS) are **not** exercised in this mode — only in-process projections run.
 

@@ -17,6 +17,8 @@ members = [
     "crates/arc-cli",
     "crates/arc-app",
 ]
+# Built on its own (edition 2024, Rust 1.99, Laravel for Rust's sqlx); see its Cargo.toml.
+exclude = ["crates/arc-laravel"]
 
 [workspace.package]
 version = "0.11.2"

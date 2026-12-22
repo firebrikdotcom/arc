@@ -42,7 +42,7 @@ async fn signatures<A: Aggregate>(url: &str, regs: Vec<ProjectorReg>, policy: Op
     es_stack::build_with_driver(DatabaseDriver::Sqlite, url, regs, policy).await
 }
 fn main() { let _ = compatibility::<Dummy>; }
-#[derive(Default)] struct Dummy;
+#[derive(Default, serde::Serialize, serde::Deserialize)] struct Dummy;
 impl arc_core::aggregate::Aggregate for Dummy {
     type Command = Cmd;
     type Event = ();

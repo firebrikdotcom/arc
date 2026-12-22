@@ -67,6 +67,7 @@ use arc_core::{
     aggregate::Aggregate,
     event::{Event, NewEvent},
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -77,7 +78,9 @@ pub enum ${ENTITY_PASCAL}AggregateError {
     NotFound,
 }
 
-#[derive(Default)]
+// Serialize/Deserialize back the automatic snapshot (every 5 events by default). Bump
+// \`SNAPSHOT_REVISION\` when \`apply\` or these fields change meaning.
+#[derive(Default, Serialize, Deserialize)]
 pub struct ${ENTITY_PASCAL}Aggregate {
     pub id: Option<String>,
     pub version: i64,
@@ -132,5 +135,7 @@ echo "Created $TARGET_DIR"
 echo
 echo "Next steps:"
 echo "  1. Add 'pub mod $ENTITY_LOWER;' to crates/arc-app/src/domain/mod.rs"
-echo "  2. Register a CommandBus<${ENTITY_PASCAL}Aggregate> in commands/serve.rs"
+echo "  2. Register it in crates/arc-app/src/main.rs: .register_aggregate::<${ENTITY_PASCAL}Aggregate>()"
+echo "     and .register_projectors(...); projectors run before the response, so pages read"
+echo "     their own writes (ARC_EVENT_DELIVERY only moves other handlers after the response)"
 echo "  3. Add controller routes that dispatch ${ENTITY_PASCAL}Command"

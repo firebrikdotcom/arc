@@ -249,11 +249,13 @@ Controller
   ↓
 CommandBus::dispatch(command)
   ↓
-Load aggregate from EventStore
+Load aggregate from EventStore (latest snapshot + event tail)
   ↓
 Aggregate::handle(command) → validate → produce events
   ↓
-EventStore::append(events, expected_version)
+Fold events onto the aggregate → snapshot
+  ↓
+EventStore::append_request(events + snapshot, expected_version)
   ↓
 EventBus::publish(events)
   ↓
@@ -262,7 +264,8 @@ Projections update read models
 
 **Example**:
 ```rust
-// Aggregate
+// Aggregate (serializable: it is snapshotted every 5 events by default)
+#[derive(Default, Serialize, Deserialize)]
 pub struct UserAggregate {
     id: Option<String>,
     email: Option<String>,
@@ -406,6 +409,11 @@ pub trait EventStore: Send + Sync {
         &self,
         from_position: i64,
     ) -> Result<Vec<Event>, Box<dyn Error>>;
+
+    /// One command's write: events, whether they are published durably, and the
+    /// post-command snapshot. Default: append, then best-effort save_snapshot.
+    /// SQLite overrides it to commit everything in one transaction.
+    async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()>;
 }
 ```
 
@@ -635,10 +643,13 @@ engine.register(Box::new(projection));
 **Key Methods**:
 ```rust
 #[async_trait]
-pub trait Aggregate: Send + Sync + Default {
+pub trait Aggregate: Send + Sync + Default + Serialize + DeserializeOwned {
     type Command: Command;
     type Event;
     type Error: Error + Send + Sync + 'static;
+
+    /// Snapshot format revision; bump when `apply` or field meaning changes
+    const SNAPSHOT_REVISION: u32 = 1;
 
     /// Aggregate type name
     fn aggregate_type() -> &'static str;
@@ -660,6 +671,10 @@ pub trait Aggregate: Send + Sync + Default {
         }
         aggregate
     }
+
+    /// Snapshot hooks; default to serde_json
+    fn to_snapshot(&self) -> Option<serde_json::Value>;
+    fn from_snapshot(state: serde_json::Value) -> Option<Self>;
 }
 ```
 
@@ -669,16 +684,23 @@ pub trait Aggregate: Send + Sync + Default {
 - `from_events()` has default implementation (fold over events)
 - Aggregate state is private (not exposed outside)
 - `handle()` inspects `self` (current state) to make decisions
+- Aggregates derive `Serialize`/`Deserialize`; snapshots are automatic and
+  stored as `{"revision": SNAPSHOT_REVISION, "state": ...}`. A revision
+  mismatch or undecodable state falls back to full replay and the command
+  rewrites the snapshot
 
 ### CommandBus
 
 **Purpose**: Dispatch commands to aggregates, handle concurrency, persist events.
 
-**Key Methods**:
+**Key Methods** (simplified; the real `dispatch` also stamps audit metadata,
+supports durable publication, and loads from the latest snapshot plus the
+event tail):
 ```rust
 pub struct CommandBus<A: Aggregate> {
     event_store: Box<dyn EventStore>,
     event_bus: Box<dyn EventBus>,
+    snapshot_policy: SnapshotPolicy, // default EveryNEvents(5)
     _phantom: PhantomData<A>,
 }
 
@@ -691,17 +713,23 @@ impl<A: Aggregate> CommandBus<A> {
         let current_version = events.last().map(|e| e.sequence).unwrap_or(0);
 
         // 2. Reconstruct aggregate
-        let aggregate = A::from_events(events);
+        let mut aggregate = A::from_events(events);
 
         // 3. Handle command
         let new_events = aggregate.handle(command).await?;
 
-        // 4. Append events (with optimistic concurrency check)
+        // 4. Fold new events and snapshot the result
+        for event in &new_events {
+            aggregate.apply(event);
+        }
+        let snapshot = aggregate.to_snapshot().map(|state| /* envelope */ state);
+
+        // 5. Append events + snapshot (optimistic concurrency check)
         self.event_store
-            .append(aggregate_id, Some(current_version), new_events.clone())
+            .append_request(AppendRequest { events: new_events.clone(), snapshot, /* .. */ })
             .await?;
 
-        // 5. Publish events
+        // 6. Publish events
         self.event_bus.publish(new_events.clone()).await?;
 
         Ok(new_events)
@@ -710,7 +738,9 @@ impl<A: Aggregate> CommandBus<A> {
 ```
 
 **Design Decisions**:
-- `dispatch()` coordinates load → handle → append → publish
+- `dispatch()` coordinates load → handle → snapshot → append → publish
+- Snapshots are a load cache: `SnapshotPolicy::Disabled` replays every time
+  and produces identical results
 - Optimistic concurrency enforced (expected_version)
 - If concurrency conflict, caller must retry
 - Errors from `handle()` don't write events (validation failures are safe)

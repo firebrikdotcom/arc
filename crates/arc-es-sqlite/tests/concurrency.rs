@@ -489,7 +489,7 @@ async fn external_writer_exhausts_bounded_timeout_and_pools_recover() {
     );
     let elapsed = start.elapsed();
     assert!(
-        matches!(append, Err(EventStoreError::DatabaseError { ref message }) if message.contains("locked")),
+        matches!(append, Err(EventStoreError::Transient { ref message }) if message.contains("locked")),
         "{append:?}"
     );
     assert!(
@@ -565,7 +565,7 @@ async fn commit_failure_rolls_back_and_reuses_clean_connection_without_masking_e
     release_tx.send(()).unwrap();
     reader.join().unwrap();
     assert!(
-        matches!(outcome, Err(EventStoreError::DatabaseError { ref message }) if message.contains("locked")),
+        matches!(outcome, Err(EventStoreError::Transient { ref message }) if message.contains("locked")),
         "original commit error lost: {outcome:?}"
     );
     {
@@ -676,4 +676,95 @@ async fn writer_reservation_is_held_before_version_query() {
         1,
         "writer must be reserved before version read"
     );
+}
+
+/// One counter aggregate for the command bus retry test.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Tally {
+    version: i64,
+}
+
+#[derive(Debug, Clone)]
+struct Bump(String);
+
+impl arc_core::aggregate::Command for Bump {
+    fn aggregate_id(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("never")]
+struct Never;
+
+#[async_trait::async_trait]
+impl arc_core::aggregate::Aggregate for Tally {
+    type Command = Bump;
+    type Event = ();
+    type Error = Never;
+
+    fn aggregate_type() -> &'static str {
+        "Counter"
+    }
+
+    fn version(&self) -> i64 {
+        self.version
+    }
+
+    async fn handle(&self, command: Bump) -> Result<Vec<Event>, Never> {
+        let mut event = event(&command.0, self.version + 1);
+        event.audit = arc_core::audit::AuditMetadata::pending();
+        Ok(vec![event])
+    }
+
+    fn apply(&mut self, event: &Event) {
+        self.version = event.sequence;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_bus_retries_a_write_lock_held_past_the_busy_timeout() {
+    use arc_core::command_bus::CommandBus;
+    use arc_core::event_bus::InProcessEventBus;
+    use diesel::r2d2::{ConnectionManager, CustomizeConnection, Pool};
+
+    #[derive(Debug)]
+    struct ShortBusyTimeout;
+    impl CustomizeConnection<SqliteConnection, diesel::r2d2::Error> for ShortBusyTimeout {
+        fn on_acquire(&self, conn: &mut SqliteConnection) -> Result<(), diesel::r2d2::Error> {
+            conn.batch_execute("PRAGMA busy_timeout = 50")
+                .map_err(diesel::r2d2::Error::QueryError)
+        }
+    }
+
+    let db = Database::new();
+    let pool = Pool::builder()
+        .max_size(2)
+        .connection_customizer(Box::new(ShortBusyTimeout))
+        .build(ConnectionManager::<SqliteConnection>::new(db.url()))
+        .unwrap();
+    let store = SqliteEventStore::with_pool(pool);
+
+    // Without the bus, the held lock surfaces as a transient error.
+    let mut external = db.connect();
+    external.batch_execute("BEGIN IMMEDIATE").unwrap();
+    let error = store
+        .append("held", VersionCheck::New, vec![event("held", 1)])
+        .await
+        .unwrap_err();
+    assert!(error.is_transient(), "{error:?}");
+
+    // The bus waits it out: the lock is released after a few busy timeouts.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        external.batch_execute("ROLLBACK").unwrap();
+    });
+    let bus = CommandBus::<Tally>::new(Box::new(store.clone()), Box::new(InProcessEventBus::new()));
+    let events = bus
+        .dispatch(Bump("held".into()), CommandContext::system())
+        .await
+        .unwrap();
+    release.join().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(store.load("held").await.unwrap().len(), 1);
 }

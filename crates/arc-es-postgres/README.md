@@ -18,6 +18,11 @@ It is intended for production deployments and multi-process Arc applications.
   signatures. Historical JSONB normalization may already have invalidated some
   signatures; those events fail closed and must not be resealed.
 - Optional HMAC integrity-chain enforcement for persisted events.
+  With an integrity key, snapshots carry a `mac`/`key_id` bound to the event
+  signature at the snapshot version (`arc_core::integrity::seal_snapshot`); a
+  snapshot that does not verify loads as `None`, so the command bus replays.
+  Snapshots are saved after the append (the default `append_request`), not in
+  the same transaction.
 - Optional `WriteGuard`: an application check that runs inside every event-store
   write transaction (see [Write Guard](#write-guard)).
 
@@ -109,12 +114,13 @@ drivers out of its `Cargo.lock`.
 Semantics:
 
 - The guard runs once per write transaction: once per `append`, `append_to` or
-  `append_to_with_publication` call regardless of event count, once per
-  `acknowledge_publication`, and once per `save_snapshot`.
+  `append_to_with_publication` call regardless of event count, once per publication
+  flush (acknowledgements are buffered and flushed in the background, or by
+  `flush_publication_cursor`), and once per `save_snapshot`.
 - It is not called for empty batches or batches rejected by audit validation (no
   transaction is opened), for reads, or for `initialize_schema`.
   `PostgresReadModelStore` is not guarded.
-- It is the first statement after `BEGIN` on the write's own connection. Locks it takes are
+- It runs right after `BEGIN` and `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` on the write's own connection (every write transaction is READ COMMITTED whatever `default_transaction_isolation` says). Locks it takes are
   held until Arc commits or rolls back, and anything it writes commits or rolls back with
   the write.
 - On `Err` nothing is persisted and the guard's error is returned unchanged. A guard

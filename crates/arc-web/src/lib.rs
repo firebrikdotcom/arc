@@ -381,7 +381,9 @@ impl ArcAppBuilder {
         Ok(())
     }
 
-    /// Snapshot policy for the most recently registered aggregate.
+    /// Snapshot policy for the most recently registered aggregate. `None` keeps
+    /// the default (a snapshot every 5 events); use
+    /// `Some(SnapshotPolicy::Disabled)` to turn snapshots off.
     pub fn snapshot_policy(mut self, policy: Option<SnapshotPolicy>) -> Self {
         self.current_aggregate_mut().snapshot_policy = policy;
         self

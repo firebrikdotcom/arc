@@ -1,15 +1,17 @@
 use arc_core::aggregate::{Aggregate, Command};
 use arc_core::event::Event;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 // arc:domain-modules
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct AppAggregate {
     version: i64,
 }
 
+#[derive(Clone)]
 pub struct AppCommand {
     aggregate_id: String,
 }

@@ -105,6 +105,15 @@ pub enum EventStoreError {
     #[error("Database error: {message}")]
     DatabaseError { message: String },
 
+    /// A database error caused by a lost race with another writer, after which nothing was
+    /// written: SQLite `BUSY`/`LOCKED`, or PostgreSQL's serialization failure (40001),
+    /// deadlock (40P01) or lock timeout (55P03). Running the whole command again can succeed;
+    /// the [`CommandBus`](crate::command_bus::CommandBus) does so under its
+    /// [`RetryPolicy`](crate::retry::RetryPolicy). Displays like
+    /// [`DatabaseError`](Self::DatabaseError).
+    #[error("Database error: {message}")]
+    Transient { message: String },
+
     #[error("Serialization error: {message}")]
     SerializationError { message: String },
 
@@ -125,6 +134,21 @@ impl EventStoreError {
         EventStoreError::DatabaseError {
             message: message.into(),
         }
+    }
+
+    /// A [`Transient`](Self::Transient) error: a lost race after which nothing was written.
+    pub fn transient(message: impl Into<String>) -> Self {
+        EventStoreError::Transient {
+            message: message.into(),
+        }
+    }
+
+    /// Whether running the operation again can succeed: only [`Transient`](Self::Transient).
+    /// A [`ConcurrencyConflict`](Self::ConcurrencyConflict) is never transient: the command
+    /// was decided on a stale version and the caller must decide again.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(self, EventStoreError::Transient { .. })
     }
 
     pub fn serialization(message: impl Into<String>) -> Self {
@@ -193,6 +217,24 @@ pub enum ProjectionRead<'a> {
     AfterCheckpoints { projection: &'a str },
 }
 
+/// One command's write: its events, whether they are published durably, and the
+/// aggregate snapshot taken after folding those events.
+///
+/// Built by `CommandBus::dispatch` and handed to
+/// [`EventStore::append_request`]. `snapshot.version` equals the last event's
+/// sequence when present.
+#[derive(Debug, Clone)]
+pub struct AppendRequest<'a> {
+    pub aggregate_type: &'a str,
+    pub aggregate_id: &'a str,
+    pub version_check: VersionCheck,
+    pub events: Vec<Event>,
+    pub snapshot: Option<Snapshot>,
+    /// Publish the events durably: they stay pending until acknowledged
+    /// (see [`EventStore::append_to_with_publication`]).
+    pub queue_publication: bool,
+}
+
 /// Trait for event store implementations.
 ///
 /// `append` MUST invoke `validate_audit_batch` before persisting (HIPAA defense
@@ -204,7 +246,17 @@ pub trait EventStore: Send + Sync {
         false
     }
 
-    /// Append events and their publication markers in one transaction.
+    /// Whether the [`CommandBus`](crate::command_bus::CommandBus) may run a command again
+    /// after a transient error, asked before each retry. `true` by default. A store whose
+    /// appends can join a transaction its caller owns returns `false` while one is open:
+    /// running the command again alone would leave the rest of that transaction behind.
+    fn retry_allowed(&self) -> bool {
+        true
+    }
+
+    /// Append events that stay pending for publication until acknowledged. The events
+    /// must become pending atomically with their append (Arc's SQL stores find them
+    /// after a per-type cursor and write nothing extra in the append transaction).
     /// Optional: opting in against an unsupported custom store fails closed.
     async fn append_to_with_publication(
         &self,
@@ -228,10 +280,70 @@ pub trait EventStore: Send + Sync {
         Err(EventStoreError::Unsupported)
     }
 
-    /// Remove a publication marker only after the carrier acknowledges delivery.
+    /// Persist acknowledgements the store buffers in memory (cursor-based stores flush them
+    /// in batches in the background). Call it before a process stops. The default does
+    /// nothing.
+    async fn flush_publications(&self) -> EventStoreResult<()> {
+        Ok(())
+    }
+
+    /// Record that the carrier delivered an event. Call it only after delivery succeeded.
+    /// Stores may buffer it and persist it in a later batch; one lost in a crash only means
+    /// the event is delivered again.
     async fn acknowledge_publication(&self, event_id: uuid::Uuid) -> EventStoreResult<()> {
         let _ = event_id;
         Err(EventStoreError::Unsupported)
+    }
+
+    /// Acknowledge several deliveries. The default calls
+    /// [`acknowledge_publication`](Self::acknowledge_publication) for every id
+    /// and returns the first error after attempting all of them; stores
+    /// override it to record the batch at once.
+    async fn acknowledge_publications(&self, event_ids: &[uuid::Uuid]) -> EventStoreResult<()> {
+        let mut first_error = None;
+        for event_id in event_ids {
+            if let Err(error) = self.acknowledge_publication(*event_id).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Append one command's events and, when present, its snapshot.
+    ///
+    /// The default appends through [`append_to`](Self::append_to) or
+    /// [`append_to_with_publication`](Self::append_to_with_publication), then
+    /// saves the snapshot best-effort: a snapshot failure is logged and never
+    /// fails the append, because the event log stays authoritative. Stores that
+    /// can, override this to commit events and snapshot in one transaction.
+    async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
+        let AppendRequest {
+            aggregate_type,
+            aggregate_id,
+            version_check,
+            events,
+            snapshot,
+            queue_publication,
+        } = request;
+        if queue_publication {
+            self.append_to_with_publication(aggregate_type, aggregate_id, version_check, events)
+                .await?;
+        } else {
+            self.append_to(aggregate_type, aggregate_id, version_check, events)
+                .await?;
+        }
+        if let Some(snapshot) = snapshot {
+            match self.save_snapshot(&snapshot).await {
+                Ok(()) => {}
+                Err(EventStoreError::Unsupported) => {
+                    tracing::debug!(%aggregate_type, %aggregate_id, "store does not persist snapshots");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %aggregate_type, %aggregate_id, "snapshot write failed; next load replays");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Append events to the store for a specific aggregate.
@@ -338,7 +450,8 @@ pub trait EventStore: Send + Sync {
         self.get_version(aggregate_id).await
     }
 
-    /// Persist an aggregate snapshot (upsert by `aggregate_id`).
+    /// Persist an aggregate snapshot (upsert by `aggregate_type` + `aggregate_id`).
+    /// Implementations must not replace a stored snapshot with a lower version.
     ///
     /// Default returns `EventStoreError::Unsupported` so stores that have not
     /// implemented snapshotting compile unchanged and fail loudly if a caller
@@ -575,13 +688,17 @@ mod in_memory {
 
         async fn save_snapshot(&self, snapshot: &Snapshot) -> EventStoreResult<()> {
             let mut snapshots = self.snapshots.lock().await;
-            snapshots.insert(
-                (
-                    snapshot.aggregate_type.clone(),
-                    snapshot.aggregate_id.clone(),
-                ),
-                snapshot.clone(),
+            let key = (
+                snapshot.aggregate_type.clone(),
+                snapshot.aggregate_id.clone(),
             );
+            // Like the SQL stores: never replace a newer snapshot with an older one.
+            if snapshots
+                .get(&key)
+                .is_none_or(|stored| stored.version <= snapshot.version)
+            {
+                snapshots.insert(key, snapshot.clone());
+            }
             Ok(())
         }
 
@@ -773,8 +890,12 @@ mod tests {
             .unwrap();
         let newer = Snapshot::new("u1", "User", 9, json!({ "v": 9 }));
         store.save_snapshot(&newer).await.unwrap();
+        store
+            .save_snapshot(&Snapshot::new("u1", "User", 4, json!({ "v": 4 })))
+            .await
+            .unwrap();
         let loaded = store.load_snapshot("u1").await.unwrap().unwrap();
-        assert_eq!(loaded.version, 9);
+        assert_eq!(loaded.version, 9, "older snapshot never replaces newer");
         assert_eq!(loaded.state["v"], 9);
     }
 }

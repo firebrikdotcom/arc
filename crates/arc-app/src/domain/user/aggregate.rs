@@ -153,14 +153,6 @@ impl Aggregate for UserAggregate {
             _ => {}
         }
     }
-
-    fn to_snapshot(&self) -> Option<serde_json::Value> {
-        serde_json::to_value(self).ok()
-    }
-
-    fn from_snapshot(state: serde_json::Value) -> Option<Self> {
-        serde_json::from_value(state).ok()
-    }
 }
 
 #[cfg(test)]

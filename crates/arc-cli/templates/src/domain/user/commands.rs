@@ -1,6 +1,7 @@
 use arc_core::aggregate::Command;
 
 #[allow(dead_code)]
+#[derive(Clone)]
 pub enum UserCommand {
     Register {
         id: String,

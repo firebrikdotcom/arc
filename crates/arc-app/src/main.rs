@@ -67,9 +67,13 @@ pub(crate) fn user_projectors() -> Vec<ProjectorReg> {
     vec![ProjectorReg::new(UserProjector::new(), USERS_VIEW)]
 }
 
-/// The application's snapshot policy, if configured.
+/// The application's snapshot policy: `USER_SNAPSHOT_INTERVAL_EVENTS` (default
+/// 5, a snapshot every five events); values <= 0 disable snapshots.
 pub(crate) fn user_snapshot_policy() -> Option<SnapshotPolicy> {
-    helpers::config::user_snapshot_interval_events().map(SnapshotPolicy::EveryNEvents)
+    Some(
+        helpers::config::user_snapshot_interval_events()
+            .map_or(SnapshotPolicy::Disabled, SnapshotPolicy::EveryNEvents),
+    )
 }
 
 #[actix_web::main]

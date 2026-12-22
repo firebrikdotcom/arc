@@ -202,6 +202,7 @@ An aggregate is a consistency boundary. A real aggregate stores enough state to 
 The generated aggregate stores only `version`, so it has no business state and enforces no rules. It gives a new project one valid aggregate registration until you replace or supplement it with real domain aggregates.
 
 ```rust
+#[derive(Clone)]
 pub struct AppCommand {
     aggregate_id: String,
 }

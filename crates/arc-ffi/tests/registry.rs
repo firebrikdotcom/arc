@@ -169,7 +169,7 @@ async fn cancelled_opener_leaves_initializer_alive_for_other_waiters() {
     waiter.await.unwrap();
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Other;
 #[async_trait::async_trait]
 impl Aggregate for Other {

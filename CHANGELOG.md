@@ -1,5 +1,246 @@
 # Changelog
 
+## Unreleased
+
+Planned as 0.12.0, a breaking release: `CommandBus::dispatch` requires
+`A::Command: Clone`; `EventStoreError` has a new `Transient` variant; every
+`Aggregate` must be `Serialize + DeserializeOwned` (and gains a defaulted
+`SNAPSHOT_REVISION` constant); and snapshots are on by default, so a `None`
+snapshot policy (`apply_snapshot_policy`, `ArcAppBuilder::snapshot_policy`,
+`arc_ffi::build_stack`) now writes a snapshot every 5 events instead of none,
+with no compile error. See docs/upgrading.md.
+
+### Added
+
+- **`arc_laravel::transaction` retries a whole transaction on a busy database.** Under synced-write
+  disk pressure, commands dispatched inside the application's `db::transaction` (the "model row +
+  command in one transaction" pattern) failed with `SQLITE_BUSY` and were never retried, because a
+  savepoint cannot be retried. `arc_laravel::transaction(callback)`,
+  `transaction_with_policy(policy, callback)`, `LaravelEventStore::transaction` and
+  `LaravelCommandBus::transaction` run the closure in a transaction and, when it fails with a
+  retryable error, roll back, pause (jittered exponential backoff under the `ARC_BUSY_RETRY_*`
+  policy: retry cap and total budget) and run a fresh clone of the closure in a new transaction.
+  Never retried: concurrency conflicts, rejections, constraint violations, other errors and
+  anything after the commit (`AfterCommitError`). On SQLite each attempt takes the write lock as
+  its first statement, so a closure that reads before it writes cannot fail instantly with
+  `SQLITE_BUSY_SNAPSHOT`. Inside an open transaction the closure runs once, in a savepoint.
+  `is_retryable` now also accepts the database's raw busy error (SQLite `BUSY`/`LOCKED`,
+  PostgreSQL 40001/40P01/55P03) and rejects an `AfterCommitError`. `arc_core::retry::RetryPolicy`
+  gains `next_retry(retries, started)` for callers with a retry loop of their own. Documented in
+  docs/laravel.md and docs/configuration.md: `busy_timeout` per attempt versus the retry budget,
+  and that closures and handlers may run more than once. The e2e fixture's open route uses it.
+- **arc-laravel runs at most one background acknowledgement flush task**, which flushes again
+  when acknowledgements arrived while it waited for the database, so a busy SQLite file does not
+  pile up tasks (a load test of 8,800 events stayed at 54 MB RSS). A failed flush is retried up
+  to 5 times, and ids of a rolled-back append are not kept in memory.
+- arc-laravel delivery: `ArcEventDispatched` listeners and after-response Arc handlers see
+  standalone commands in commit order (the store reserves each command's place inside its
+  append transaction; `LaravelCommandBus::with_event_bus`, called by `command_bus`, with no
+  extra SQL). Background deliveries are registered with `arc_core::delivery`, so a relay stops
+  at an event still being delivered, and `arc_core::delivery::wait_for_deliveries()` and
+  `LaravelCommandBus::wait_for_deliveries()` wait for them. In group commit, a command whose
+  writer couldn't start during shutdown fails instead of running another caller's command, a
+  panic in a grouped command (or the shutdown cut-off) fails the batch, and a panic in a grouped
+  command's after-commit delivery (an `ArcEventCommitted` listener or a before-response Arc
+  handler) is reported like a failed delivery, leaving its events pending for the relay.
+  `save_snapshot` and the append path never replace a stored snapshot with an older one.
+- arc-laravel's PostgreSQL migration takes the schema advisory lock used by
+  `arc_es_postgres` `initialize_schema`, so a Laravel app and an Arc process setting
+  up one database at once take turns instead of deadlocking or racing to create
+  tables. Boot only warns about a partially created schema while another process
+  holds that lock. The migration honours `ARC_SCHEMA_LOCK_TIMEOUT_SECS` like
+  `initialize_schema`: no limit by default, a warning every 30 seconds naming the
+  holder, and past the limit a `migrate` error naming it. An invalid value fails
+  boot. `ArcConfig` gains `schema_lock_timeout_secs`. On SQLite the migration's
+  statements are `IF NOT EXISTS`, so a crash before the migrator records the
+  migration does not break the next run. Like `initialize_schema` since 0.11.2, it
+  looks each `events` index up in the catalog before creating it, so on a database
+  Arc already set up it takes no lock on `events`; while `idx_events_aggregate_build`
+  exists (an `initialize_schema` stream index rebuild cut off before its rename) it
+  leaves `idx_events_aggregate` to `initialize_schema`, which finishes the swap. It
+  also replaces the `(aggregate_id, sequence)` unique key of an `events` table older
+  than stream scoping (2026-07-30), as `initialize_schema` does, so appends'
+  `ON CONFLICT` target exists.
+- arc-laravel and projection checkpoints (ADR 0006): its migration does not create
+  `projection_checkpoints` (the read-model store owns it), its store refuses blank
+  stream identities like the built-in stores, and it keeps the default
+  `stream_for_projection`. An Arc process sharing the database applies Laravel
+  appends at its startup sync and periodic catch-up. See "Projections and
+  checkpoints" in docs/laravel.md.
+- arc-laravel's PostgreSQL cursor flush checks `pg_locks` before its `NOWAIT` table
+  lock and skips the move without a server error while appends hold `events`. A
+  probe that found `events` busy is reused for 100 ms, so a relay polling often does
+  not run it on every call.
+- **Documented: a relay is required.** An event committed by a request that was then dropped (a
+  client disconnect, a timeout) or by a process that crashed stays pending, and the publication
+  cursor stops below it; only `relay_pending_publications` delivers it. `tests/dropped_requests.rs`
+  shows this and the recovery, also after a restart; the e2e fixture now schedules a relay and
+  the e2e script checks that a dropped request's event is delivered and the cursor reaches the
+  head. Also documented, and applied in the fixture: mapping a rejected command to 422 and a
+  lost concurrency race to 409.
+- **Documented: retries need Tokio timers.** `RetryPolicy` pauses with `tokio::time::sleep`; a
+  host with its own runtime must enable the time driver (`enable_all()`) or use
+  `RetryPolicy::disabled()`. Added unit tests for `RetryPolicy::next_retry`.
+- **Documented: `#[listener]` discovery.** Laravel for Rust finds `#[listener]` functions only
+  in the crate named `app`; in a crate with another name the listener never fires. Use
+  `events.discover(env!("CARGO_CRATE_NAME"))` in `with_events`.
+- **Live end-to-end test of arc-laravel.** `scripts/test-arc-laravel-e2e.sh [sqlite|postgres|all]`
+  builds `crates/arc-laravel/tests/e2e-app`, a minimal Laravel for Rust application on
+  `ArcServiceProvider` and `LaravelCommandBus`, serves it over HTTP and checks it with curl on
+  SQLite and on PostgreSQL (throwaway `arc-test-*` container): a customers row and an Arc
+  command in one transaction, rollback of a rejected command, snapshots, concurrent commands,
+  the publication cursor, the after-response listener and a restart. The `arc-laravel` CI job
+  runs it, and formats and lints the fixture.
+- Automatic retry of transient database errors. A new
+  `EventStoreError::Transient` variant (with `EventStoreError::transient`,
+  `is_transient`, and `CommandBusError::is_transient`) marks a lost race after
+  which nothing was written: SQLite `BUSY`/`LOCKED` in `arc-es-sqlite`,
+  PostgreSQL `40001`/`40P01`/`55P03` in `arc-es-postgres` and `arc-laravel`.
+  `CommandBus::dispatch` runs such a command again, whole (reload, `handle`,
+  append), with jittered exponential backoff under a new
+  `arc_core::retry::RetryPolicy` (defaults: 5 retries, 10 ms base, 500 ms cap,
+  15 s budget; `with_retry_policy`, `RetryPolicy::disabled()`,
+  `RetryPolicy::from_env()`, `with_retry_guard`, `dispatch_once`, and a
+  defaulted `EventStore::retry_allowed` hook that `LaravelEventStore` answers
+  `false` inside an open Laravel transaction). The budget only stops new
+  retries; the last attempt can add up to the busy or lock timeout.
+  Concurrency conflicts and delivery failures are never retried, and events are
+  delivered once. `arc_stack::es_stack` and `arc-web` read
+  `ARC_BUSY_RETRY_ATTEMPTS`, `ARC_BUSY_RETRY_MAX_MS` and
+  `ARC_BUSY_RETRY_BUDGET_MS`; an invalid value stops startup. `arc-laravel`:
+  `LaravelCommandBus` retries outside any transaction (a failed group-commit
+  batch resubmits each command to a new batch) and never inside the caller's
+  `db::transaction`; `ArcConfig` reads the same variables (boot fails on an
+  invalid value) and passes them through `LaravelEventStore::with_retry_policy`;
+  `LaravelCommandBus::with_retry_policy`. See docs/command-bus.md.
+- `arc-laravel` (unreleased crate) supports PostgreSQL behind its new
+  `postgres` cargo feature (`sqlite` stays the default). The store, renamed
+  `LaravelEventStore` (`LaravelSqliteEventStore` remains as an alias), follows the
+  driver of the configured Laravel connection; boot refuses MySQL and MariaDB.
+  The migration creates `arc_es_postgres`'s exact schema (`IF NOT EXISTS`), so
+  both stores share one database. Appends take no lock and a unique violation
+  inside `db::transaction` rolls back only the append's savepoint; after-response
+  delivery is ordered per stream; the publication cursor moves only under a
+  short `NOWAIT`/50 ms table lock, with acknowledgements persisted first;
+  `40001`/`40P01`/`55P03` are retryable (`RETRYABLE_PREFIX`); separate-database
+  mode compares database, schema and server. New `any_connection()` and
+  `missing_tables_in()`; `scripts/test-arc-laravel-postgres.sh` runs the suite
+  against a PostgreSQL 17 container.
+- Event delivery timing (`arc_core::delivery`). `CommandBus::with_delivery`
+  chooses `Delivery::BeforeResponse` (the default, unchanged behaviour) or
+  `Delivery::AfterResponse`, where `dispatch` returns once the event commits
+  and a background task delivers to the event bus and acknowledges, one batch at
+  a time (one aggregate's events in commit order; batches of different
+  aggregates can run in a different order than they committed).
+  `CommandBus::with_before_response` adds a bus that always runs inline;
+  `wait_for_deliveries` (per bus and process-wide), `flush_publications` and
+  `relay_pending_publications` complete the API. `ArcAppBuilder` and
+  `arc_stack::es_stack` read `ARC_EVENT_DELIVERY` and keep projections before
+  the response.
+- `arc_core::delivery::track(ids)` returns an `InFlight` guard that registers a
+  delivery finishing after `EventBus::publish` returns, so
+  `delivery::is_in_flight`, the relay and `delivery::wait_for_deliveries` see it
+  until the guard drops.
+
+- `ARC_SCHEMA_LOCK_TIMEOUT_SECS` (or `PostgresEventStore::with_schema_lock_policy`)
+  optionally limits how long PostgreSQL schema setup waits for another process's
+  schema lock; a longer wait fails with an error naming the holder. Unset or `0`
+  keeps waiting with no limit.
+- `scripts/load-test-arc-laravel.sh [sqlite|postgres|all]` runs a release build of
+  the arc-laravel e2e app under concurrent HTTP load and audits the results: no lost
+  or duplicate events, contiguous streams, model rows matching events, snapshots,
+  the publication cursor and listener delivery.
+- Documentation: retrying SQLite application transactions with
+  `db::transaction_with_attempts`, and when to use `arc_laravel::transaction`
+  instead.
+
+### Changed
+
+- **Breaking:** `CommandBus::dispatch` and `LaravelCommandBus::dispatch`
+  require `A::Command: Clone` (to run a command again), and `EventStoreError`
+  has a new `Transient` variant (exhaustive matches need an arm). Busy SQLite
+  errors from `arc-es-sqlite` and PostgreSQL `40001`/`40P01`/`55P03` errors are
+  now `Transient` instead of `DatabaseError` (the message and `Display` are
+  unchanged). `handle` may run more than once per dispatch: keep it free of side
+  effects. See docs/upgrading.md.
+- `arc-laravel`: `BUSY_PREFIX`/`RETRYABLE_PREFIX` errors are
+  `EventStoreError::Transient` (`is_busy` and `is_retryable` still recognise
+  them), and a standalone append makes one attempt instead of three, so store
+  and bus retries don't multiply.
+- Durable publication in `arc-es-sqlite` and `arc-es-postgres` uses a per-type
+  cursor plus batched acknowledgements instead of per-event marker rows: only a
+  type's first durable append in a process writes (it seeds the cursor in the
+  same transaction), and a background flush (every 250 ms, retried on failure,
+  50 ms lock timeout on Postgres) persists acknowledgements. Every event after a
+  type's cursor is published, including seeder and console writes. `pending_publications` applies a
+  5-second grace window. On Postgres a flush writes the acknowledgements in a
+  transaction of its own, then moves the cursor in a second one under the
+  `events` lock (a lock timeout skips only the move, which the next flush
+  retries); the cursor move and the marker conversion are always READ COMMITTED.
+  Leftover markers are converted by the `2026-12-06-000001_convert_publication_markers`
+  SQLite migration and by Postgres `initialize_schema`; a type that already has a
+  cursor gets it lowered below its oldest marked event, so an event marked by an
+  older node during a rolling upgrade is still published, and the SQLite down
+  migration rebuilds a marker for every pending event. See docs/upgrading.md.
+
+- **Breaking:** snapshots are on by default. `SnapshotPolicy::default()` and
+  `CommandBus::new` use `SnapshotPolicy::EveryNEvents(5)`: the bus writes a
+  snapshot once five events have accumulated since the last one. In 0.11.2 the
+  bus default was `SnapshotPolicy::Disabled`, so a `None` policy
+  (`arc_stack::es_stack::apply_snapshot_policy`/`build`/`build_with_driver`,
+  `ArcAppBuilder::snapshot_policy`, or no call, and `arc_ffi::build_stack`) wrote
+  no snapshots; it now writes one every 5 events, silently. `Aggregate` requires
+  `Serialize + DeserializeOwned`, and `to_snapshot`/`from_snapshot` now default to
+  `serde_json` (in 0.11.2 they returned `None`, which opted an aggregate out). The
+  new `Aggregate::SNAPSHOT_REVISION` (default `1`) is stored with each snapshot as
+  `{"revision": R, "state": ...}`; a snapshot written by 0.11.2 is ignored once
+  (full replay) and rewritten. `USER_SNAPSHOT_INTERVAL_EVENTS` defaults to `5`
+  (was `50`). To keep 0.11.2's behaviour exactly, pass
+  `Some(SnapshotPolicy::Disabled)` wherever you passed `None` or built a bare
+  `CommandBus::new`, set `USER_SNAPSHOT_INTERVAL_EVENTS=50`, and give an aggregate
+  that did not override `to_snapshot` one that returns `None`. See
+  docs/upgrading.md.
+
+- PostgreSQL schema setup waiting for another process's schema lock (the
+  advisory lock 0.11.2 introduced) now names the holder in its warning every 30
+  seconds (pid, application name, state, duration and query).
+- `arc_es_postgres` `initialize_schema` also builds the relay's
+  `idx_events_type_id` with `CREATE INDEX CONCURRENTLY` when it is missing or
+  INVALID, under the same schema lock, after creating every table (`snapshots`
+  and the publication tables included) and after the 0.11.2 stream index check,
+  so a process starting during a long build lacks at most an index. A valid
+  index is left alone, as `idx_events_aggregate` is.
+
+### Fixed
+
+- `arc-es-postgres`: two concurrent appends to the same aggregate could both
+  pass the version check; the loser's insert then hit the stream's unique
+  `(aggregate_type, aggregate_id, sequence)` key and returned a database error
+  that command retry loops did not retry. That violation now returns
+  `EventStoreError::ConcurrencyConflict`, with `actual` re-read from the
+  committed stream. Other unique violations (such as a duplicate `event_id`)
+  still return a database error.
+- On PostgreSQL, an append that loses a race (`arc_es_postgres`, and arc-laravel)
+  uses `INSERT ... ON CONFLICT (aggregate_type, aggregate_id, sequence) DO
+  NOTHING`. The loser still gets `ConcurrencyConflict` and the whole append still
+  rolls back, but the server no longer logs a unique-violation error per lost race.
+  Under hot-stream contention those errors filled the server's log pipe and stalled
+  every connection for seconds.
+- `arc_es_postgres` runs every write transaction it opens itself (appends,
+  acknowledgements and guarded snapshot saves) as READ COMMITTED, whatever
+  `default_transaction_isolation` says. Under a REPEATABLE READ or SERIALIZABLE
+  default, a lost race came back as an error (and logged an ERROR) instead of
+  `ConcurrencyConflict`. arc-laravel's own append, flush and group-commit
+  transactions do the same; application transactions, `db::transaction` and
+  `arc_laravel::transaction` alike, keep the database's isolation, where the lost
+  race is a retryable `40001` (`RETRYABLE_PREFIX`) that `arc_laravel::transaction`
+  retries into a conflict or a success.
+- `arc_es_postgres` `initialize_schema`'s upgrade of the `(aggregate_id,
+  sequence)` unique key of an `events` table older than stream scoping
+  (2026-07-30) looks only at the `events` table the search path resolves, so a
+  second `events` table in another schema no longer makes it fail or leave that
+  table without a unique stream key.
+
 ## 0.11.2 - 2026-12-21
 
 ### Fixed

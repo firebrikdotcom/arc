@@ -27,9 +27,11 @@ use sha2::Sha256;
 use std::fmt;
 use thiserror::Error;
 
+use crate::audit::AuditMetadata;
 use crate::event::Event;
 #[cfg(test)]
 use crate::event::NewEvent;
+use crate::snapshot::Snapshot;
 
 /// 32-byte HMAC-SHA256 output, hex-encoded for storage.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,9 @@ pub enum IntegrityError {
         expected: i64,
         sequence: i64,
     },
+
+    #[error("snapshot state must be a JSON object to carry an integrity MAC (aggregate_id: {aggregate_id})")]
+    SnapshotStateNotObject { aggregate_id: String },
 }
 
 /// Result reported by [`IntegrityChain::verify_chain`].
@@ -94,6 +99,134 @@ pub trait IntegrityChain: Send + Sync {
     /// event's signature matches the chained recomputation, else `Broken`
     /// with the first failure.
     fn verify_chain(&self, events: &[(Event, EventSignature)]) -> IntegrityResult;
+
+    /// MAC a snapshot so it cannot bypass the event chain.
+    ///
+    /// Covers `(aggregate_type, aggregate_id, version, state, event_signature)`,
+    /// where `event_signature` is the stored integrity signature of the event at
+    /// `version`. `state` must exclude the `mac`/`key_id` members. The default
+    /// reuses [`sign_event`](Self::sign_event) over a domain-separated record
+    /// (`event_type = SNAPSHOT_MAC_DOMAIN`, nil event id, timestamp 0) whose
+    /// payload is `state` with object keys sorted, so the MAC does not depend on
+    /// JSON key order.
+    fn sign_snapshot(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        version: i64,
+        state: &serde_json::Value,
+        event_signature: &EventSignature,
+    ) -> Result<EventSignature, IntegrityError> {
+        let material = Event {
+            event_id: uuid::Uuid::nil(),
+            aggregate_type: aggregate_type.to_string(),
+            aggregate_id: aggregate_id.to_string(),
+            sequence: version,
+            event_type: SNAPSHOT_MAC_DOMAIN.to_string(),
+            payload: sorted_keys(state),
+            audit: AuditMetadata::pending(),
+            timestamp: 0,
+        };
+        self.sign_event(event_signature, &material)
+    }
+}
+
+/// Event type that domain-separates snapshot MACs from event signatures.
+pub const SNAPSHOT_MAC_DOMAIN: &str = "arc.snapshot.v1";
+/// Snapshot-state member holding the hex MAC added by [`seal_snapshot`].
+pub const SNAPSHOT_MAC_FIELD: &str = "mac";
+/// Snapshot-state member naming the key that produced the MAC.
+pub const SNAPSHOT_KEY_ID_FIELD: &str = "key_id";
+
+/// Add `mac` and `key_id` members to a snapshot's state object.
+///
+/// `event_signature` must be the stored integrity signature of the event at
+/// `snapshot.version` in the same stream. Fails when `state` is not a JSON
+/// object (the command bus always writes an object envelope).
+pub fn seal_snapshot(
+    chain: &dyn IntegrityChain,
+    key_id: &str,
+    snapshot: &Snapshot,
+    event_signature: &EventSignature,
+) -> Result<Snapshot, IntegrityError> {
+    let mut state = snapshot.state.clone();
+    let Some(object) = state.as_object_mut() else {
+        return Err(IntegrityError::SnapshotStateNotObject {
+            aggregate_id: snapshot.aggregate_id.clone(),
+        });
+    };
+    object.remove(SNAPSHOT_MAC_FIELD);
+    object.remove(SNAPSHOT_KEY_ID_FIELD);
+    let mac = chain.sign_snapshot(
+        &snapshot.aggregate_type,
+        &snapshot.aggregate_id,
+        snapshot.version,
+        &state,
+        event_signature,
+    )?;
+    if let Some(object) = state.as_object_mut() {
+        object.insert(SNAPSHOT_MAC_FIELD.into(), mac.0.into());
+        object.insert(SNAPSHOT_KEY_ID_FIELD.into(), key_id.into());
+    }
+    Ok(Snapshot {
+        state,
+        ..snapshot.clone()
+    })
+}
+
+/// Verify a snapshot sealed by [`seal_snapshot`] and strip its `mac`/`key_id`.
+///
+/// Returns `None` when the MAC is missing, malformed, or does not match, so the
+/// caller replays the (verified) event stream instead.
+pub fn open_sealed_snapshot(
+    chain: &dyn IntegrityChain,
+    snapshot: Snapshot,
+    event_signature: &EventSignature,
+) -> Option<Snapshot> {
+    let mut snapshot = snapshot;
+    let object = snapshot.state.as_object_mut()?;
+    let claimed = object.remove(SNAPSHOT_MAC_FIELD)?;
+    let claimed = claimed.as_str()?.to_string();
+    object.remove(SNAPSHOT_KEY_ID_FIELD);
+    let expected = chain
+        .sign_snapshot(
+            &snapshot.aggregate_type,
+            &snapshot.aggregate_id,
+            snapshot.version,
+            &snapshot.state,
+            event_signature,
+        )
+        .ok()?;
+    constant_time_eq(expected.as_str().as_bytes(), claimed.as_bytes()).then_some(snapshot)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// Rebuild a JSON value with object keys inserted in sorted order, so its
+/// serialization is canonical whether or not serde_json preserves order.
+fn sorted_keys(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), sorted_keys(&map[key]));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sorted_keys).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// Canonical byte representation of an event for signing. Stable across
@@ -242,6 +375,73 @@ mod tests {
             payload,
         })
         .with_audit(AuditMetadata::test_default())
+    }
+
+    #[test]
+    fn test_sealed_snapshot_round_trips_and_detects_tampering() {
+        let chain = HmacSha256Chain::new(key()).unwrap();
+        let sig = EventSignature("ab".repeat(32));
+        let snap = Snapshot::new(
+            "agg-1",
+            "User",
+            4,
+            json!({"revision": 1, "state": {"b": 2, "a": 1}}),
+        );
+        let sealed = seal_snapshot(&chain, "k1", &snap, &sig).unwrap();
+        assert_eq!(sealed.state[SNAPSHOT_KEY_ID_FIELD], "k1");
+        assert_eq!(
+            sealed.state[SNAPSHOT_MAC_FIELD].as_str().map(str::len),
+            Some(64)
+        );
+
+        let opened = open_sealed_snapshot(&chain, sealed.clone(), &sig).expect("valid MAC");
+        assert_eq!(opened.state, snap.state);
+
+        let mut tampered = sealed.clone();
+        tampered.state["state"]["a"] = json!(99);
+        assert!(open_sealed_snapshot(&chain, tampered, &sig).is_none());
+
+        let mut moved = sealed.clone();
+        moved.version = 5;
+        assert!(open_sealed_snapshot(&chain, moved, &sig).is_none());
+
+        let other_sig = EventSignature("cd".repeat(32));
+        assert!(open_sealed_snapshot(&chain, sealed, &other_sig).is_none());
+        assert!(
+            open_sealed_snapshot(&chain, snap.clone(), &sig).is_none(),
+            "unsealed"
+        );
+
+        let scalar = Snapshot::new("agg-1", "User", 4, json!(7));
+        assert!(matches!(
+            seal_snapshot(&chain, "k1", &scalar, &sig),
+            Err(IntegrityError::SnapshotStateNotObject { .. })
+        ));
+    }
+
+    #[test]
+    fn test_snapshot_mac_ignores_key_order() {
+        let chain = HmacSha256Chain::new(key()).unwrap();
+        let sig = EventSignature::genesis();
+        let a = chain
+            .sign_snapshot(
+                "User",
+                "u",
+                1,
+                &json!({"x": 1, "y": {"b": 1, "a": 2}}),
+                &sig,
+            )
+            .unwrap();
+        let b = chain
+            .sign_snapshot(
+                "User",
+                "u",
+                1,
+                &json!({"y": {"a": 2, "b": 1}, "x": 1}),
+                &sig,
+            )
+            .unwrap();
+        assert_eq!(a, b);
     }
 
     #[test]

@@ -26,6 +26,7 @@ uniffi = { version = "=0.32.2", default-features = false, optional = true }
 arc-core = { path = "../arc-core", version = "0.11.2", features = ["test-utils"] }
 tokio = { version = "1", features = ["macros"] }
 async-trait.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 tempfile = "3"

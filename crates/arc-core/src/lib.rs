@@ -21,6 +21,7 @@ pub mod access_log;
 pub mod aggregate;
 pub mod audit;
 pub mod command_bus;
+pub mod delivery;
 pub mod event;
 pub mod event_bus;
 pub mod event_store;
@@ -28,6 +29,7 @@ pub mod integrity;
 pub mod projection;
 pub mod publication;
 pub mod read_model_store;
+pub mod retry;
 pub mod session;
 pub mod snapshot;
 

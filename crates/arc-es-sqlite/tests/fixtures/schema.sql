@@ -57,6 +57,9 @@ CREATE UNIQUE INDEX idx_users_view_email
     ON users_view(json_extract(data, '$.email'));
 
 CREATE TABLE IF NOT EXISTS event_publications (event_id TEXT NOT NULL PRIMARY KEY REFERENCES events(event_id));
+CREATE TABLE IF NOT EXISTS event_publication_cursors (aggregate_type TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_events_type_id ON events(aggregate_type, id);
+CREATE TABLE IF NOT EXISTS event_publication_acks (id INTEGER PRIMARY KEY);
 
 CREATE TABLE projection_checkpoints (
     projection     TEXT   NOT NULL,

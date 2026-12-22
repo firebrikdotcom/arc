@@ -1,0 +1,770 @@
+# Arc on Laravel for Rust
+
+`arc-laravel` runs Arc's event store and event bus on a [Laravel for Rust](https://laravel.com/rust)
+application's SQLite or PostgreSQL connection. Arc events and Laravel models live in the same
+database and can commit or roll back together in one `db::transaction`.
+
+The crate targets `laravel-rust` **0.2.0** exactly (what `laravel new --rust` generates with the
+Laravel installer 0.5.1). Laravel for Rust is in beta and changes weekly, so the pin is exact.
+
+## The developer choice: CRUD or event sourcing
+
+Each operation in your application is one of two kinds:
+
+- **CRUD**: you write a Laravel model (`create!`, `update!`). The row is the truth.
+- **Event sourcing**: you dispatch an Arc command (`commands.dispatch(...)`). The aggregate's
+  `handle` checks the business rules before anything is saved, so an invalid command never
+  becomes an event. The events are the truth.
+
+Both kinds can run in one `db::transaction`: the model row, the events and the aggregate's
+snapshot commit together, or none of them does.
+
+**One direction only.** Arc events reach Laravel listeners (as `ArcEventDispatched` after the
+response, or `ArcEventCommitted` before it), but
+Laravel events are not saved in Arc and reach only Laravel listeners. Put each reaction in one
+kind of listener — an Arc `EventHandler` or a Laravel `#[listener]` — or it runs twice.
+
+## Install
+
+```toml
+# Cargo.toml of your Laravel app
+[dependencies]
+arc-core = "0.9"
+arc-laravel = { git = "https://github.com/firebrikdotcom/arc" }  # not yet on crates.io
+```
+
+`arc-laravel` enables `laravel-rust`'s `database-sqlite` feature (its default `sqlite`
+feature). For PostgreSQL, enable `postgres` (`features = ["postgres"]`, or
+`default-features = false, features = ["postgres"]` for PostgreSQL only); see
+[PostgreSQL](#postgresql). Your app keeps its own features.
+
+## Wire it up
+
+```rust
+// src/app.rs
+use arc_core::command_bus::CommandBus;
+use arc_laravel::{ArcLaravelEventBus, ArcServiceProvider, LaravelEventStore};
+use laravel::container::Container;
+
+use crate::domain::Account; // your arc_core::aggregate::Aggregate
+
+pub fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .with_migrations(migrations())
+        .with_providers(|providers| {
+            providers.add(ArcServiceProvider);
+        })
+        .with_services(|services| {
+            services.singleton(async |app: Container| {
+                let store = app.resolve::<LaravelEventStore>().await?;
+                let bus = app.resolve::<ArcLaravelEventBus>().await?;
+                Ok(arc_laravel::command_bus::<Account>(&store, &bus)?)
+            });
+        })
+        // ...
+}
+```
+
+`ArcServiceProvider`:
+
+- **config** reads `ArcConfig` from the environment:
+
+  | Variable | Meaning |
+  |---|---|
+  | `ARC_DB_CONNECTION` | Laravel connection with Arc's tables. Unset: the default connection. Without `ARC_SEPARATE_DATABASE` it must be the default connection (the one `db::transaction` uses), or boot fails. |
+  | `ARC_SEPARATE_DATABASE` | `true` keeps Arc's tables in a database of their own on `ARC_DB_CONNECTION` (see [Separate database](#separate-database)). Default `false`. |
+  | `ARC_EVENT_DELIVERY` | When the provider's bus runs Arc handlers and `ArcEventDispatched` listeners: `after_response` (default; in the background, after the command returns) or `before_response` (inline after the commit). `ArcEventCommitted` listeners always run before the response. See [Reacting to events](#reacting-to-events). |
+  | `ARC_GROUP_COMMIT_MAX_COMMANDS` | Standalone commands (outside any transaction) per shared transaction. Default `1` (off); `0` or above `1000` fails boot. Recommended on SQLite under many writers. On PostgreSQL leave it off unless hot-stream contention dominates: there it roughly matches throughput with lower tail latency, but spread workloads get about 2.5x fewer requests a second and higher latency. See [Group commit](#group-commit). |
+  | `ARC_GROUP_COMMIT_MAX_WAIT_MS` | With group commit on, how long the first queued command waits for others. Default `2`; above `1000` fails boot. |
+  | `ARC_BUSY_RETRY_ATTEMPTS` | How many times a command that failed because the database was busy runs again, outside any transaction (see [Busy databases](#busy-databases)). `0..=20`, default `5`; `0` turns it off. Out of range fails boot. |
+  | `ARC_BUSY_RETRY_MAX_MS` | Longest pause between two attempts, in milliseconds (`10..=10000`, default `500`). Pauses start at 10 ms and double, with jitter. |
+  | `ARC_BUSY_RETRY_BUDGET_MS` | No retry starts a pause ending later than this many milliseconds after the first attempt (`1..=600000`, default `15000`); the last attempt can add up to the database's busy or lock timeout. |
+  | `ARC_PUBLICATION_GRACE_MS` | How old an event must be before the relay sees it as pending, so it doesn't redeliver events still being delivered after their commit (after-response delivery included). Default `5000`; `0` turns the window off (tests). |
+  | `ARC_PUBLICATION_ACK_FLUSH_MS` | How long a delivery acknowledgement may stay only in memory before a background flush persists it, batched, in a transaction of its own. Default `250`. Must be below a non-zero grace window, or boot fails. |
+  | `ARC_EVENT_INTEGRITY_KEY` | HMAC key (at least 32 bytes, raw) that signs events and is verified on every load. Falls back to `EVENT_INTEGRITY_KEY`. Both unset: no signing. |
+  | `ARC_EVENT_INTEGRITY_KEY_ID` | Stored with each signature. Falls back to `EVENT_INTEGRITY_KEY_ID`, then `default`. |
+  | `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` | The variables Arc's own stack reads. Used only when the `ARC_` variable is unset, so an Arc process and a Laravel app sharing one file sign with the same key. |
+
+- **register** adds Arc's migration (`events`, `snapshots`, `event_publications`,
+  `event_publication_cursors`, `event_publication_acks`) to `migrate`, and binds `LaravelEventStore` and
+  `ArcLaravelEventBus` as singletons.
+- **boot** fails on a key shorter than 32 bytes, an unknown `ARC_EVENT_DELIVERY`, an out-of-range
+  `ARC_BUSY_RETRY_*` setting, a connection that isn't SQLite or PostgreSQL (or whose cargo feature is off), a database
+  that has only some of Arc's tables, or an inconsistent connection choice (see
+  [Separate database](#separate-database)). A database with none of Arc's tables only logs a
+  warning, so `migrate` can still run.
+
+Run `laravel migrate` (or `cargo run -- migrate`) to create the tables.
+
+`arc_laravel::command_bus` builds `CommandBus::new(store, bus).with_durable_publication()` and
+wraps it in a `LaravelCommandBus<A>`, which derefs to the `CommandBus` and adds the optional
+[group commit](#group-commit). Durable publication is the mode to use: delivery runs after the commit, and an event counts as
+delivered only once delivery succeeded (see [Publication cursor](#publication-cursor)).
+
+### Snapshots
+
+The command bus snapshots the aggregate once 5 events accumulated since its last snapshot
+(Arc's default `SnapshotPolicy::EveryNEvents(5)`; chain `.with_snapshot_policy(..)` on the
+command bus to change it), and the store writes that snapshot in the append's own transaction (`EventStore::append_request`): a snapshot never exists without
+its events, a failed snapshot write fails the command, and a rollback discards both. The next
+command loads the snapshot and the events after it instead of replaying the whole stream.
+
+Aggregates must derive `Serialize` and `Deserialize`. Snapshots are stored as
+`{"revision": R, "state": ...}` and used only when `R` equals the aggregate's
+`SNAPSHOT_REVISION`: **bump `SNAPSHOT_REVISION` whenever `apply` or the aggregate's fields
+change meaning**, so old snapshots are ignored (replayed) and rewritten. With an integrity key,
+each snapshot also carries a MAC over the signature of the event at its version; a snapshot that
+is unsigned or doesn't verify is ignored and the stream is replayed.
+
+## A handler: model and command in one transaction
+
+```rust
+use arc_core::command_bus::CommandContext;
+use arc_laravel::LaravelCommandBus;
+use laravel::container::Inject;
+use laravel::model::create;
+use laravel::prelude::*;
+
+use crate::domain::{Account, AccountCommand};
+use crate::models::Widget;
+
+/// `POST /api/accounts/{id}`
+pub async fn open_account(
+    commands: Inject<LaravelCommandBus<Account>>,
+    Params(id): Params<String>,
+) -> laravel::Result<String> {
+    // Like `db::transaction`, and run again, whole, when the database was busy.
+    arc_laravel::transaction(async |_| {
+        create!(Widget { name: &id }).await?;                       // CRUD
+        commands
+            .dispatch(AccountCommand::Open { id: id.clone() },      // event sourcing
+                      CommandContext::for_actor("api"))
+            .await?;
+        Ok(format!("opened {id}"))
+    })
+    .await
+}
+```
+
+If `handle` rejects the command, or anything after it fails, the transaction rolls back: no
+widget, no events, no snapshot, and no handler or listener runs. (This handler is
+the crate's `tests/handler.rs`.) `arc_laravel::transaction` is `db::transaction` plus a retry
+of the whole closure on a busy database: see [Busy databases](#busy-databases). The closure
+must be `Clone`, as for `db::transaction_with_attempts` (a closure that only borrows is).
+
+### Busy databases
+
+When the database is busy (SQLite `BUSY`/`LOCKED` after the connection's busy timeout, or
+PostgreSQL `40001`, `40P01` or `55P03`), the store returns `EventStoreError::Transient` (its
+message starts with `BUSY_PREFIX` or `RETRYABLE_PREFIX`). Nothing was written.
+
+- **Outside a transaction** `LaravelCommandBus::dispatch` runs the whole command again (reload,
+  `handle`, append) with jittered exponential backoff, under the store's retry policy
+  (`ARC_BUSY_RETRY_*`, or `.with_retry_policy(RetryPolicy::..)` on the bus). A grouped command
+  whose batch failed this way is resubmitted to a new batch. `handle` can therefore run more
+  than once for one dispatch: keep it free of side effects and put them in listeners and
+  handlers. Events are delivered once, after the attempt that committed. The aggregate's
+  command type must be `Clone`; `dispatch_once` runs a single attempt without it.
+- **Inside your transaction** the command runs once: a savepoint cannot be retried, and
+  retrying the command alone would leave the rest of your transaction behind. Retry the whole
+  transaction with `arc_laravel::transaction` (below).
+
+### One transaction, retried: `arc_laravel::transaction`
+
+Use it instead of `db::transaction` for "model row + command in one transaction":
+
+```rust
+let widget = arc_laravel::transaction(async |_| {
+    let widget = create!(Widget { name: &id }).await?;
+    commands.dispatch(AccountCommand::Open { id: id.clone() }, ctx.clone()).await?;
+    Ok(widget)
+})
+.await?;
+```
+
+Also `arc_laravel::transaction_with_policy(policy, ..)`, `LaravelEventStore::transaction(..)`
+and `LaravelCommandBus::transaction(..)` (the bus's own policy). The free function resolves the
+`LaravelEventStore` the provider registered, so it runs on the store's connection and under its
+policy from `ARC_BUSY_RETRY_*` (`ARC_BUSY_RETRY_ATTEMPTS=0` turns it off).
+
+- **What it retries.** A failure that `arc_laravel::is_retryable` accepts: an Arc error that was
+  transient (above), or the database's own raw error of the same kind: SQLite `BUSY`/`LOCKED`
+  (also `SQLITE_BUSY_SNAPSHOT`), PostgreSQL `40001`, `40P01`, `55P03`. So a plain model write
+  that met a lock is retried too. Laravel rolls the transaction back, the helper waits (jittered
+  exponential backoff, at most `ARC_BUSY_RETRY_ATTEMPTS` retries, within the budget) and runs a
+  fresh clone of the closure in a new transaction.
+- **What it never retries.** A `ConcurrencyConflict`, a domain rejection, a constraint
+  violation, any other error, and anything after the commit: an `AfterCommitError` is
+  returned as it is, the data is committed.
+- **SQLite takes the write lock first.** Each attempt begins with a write-locking statement, so
+  a closure that reads before it writes cannot fail at once with `SQLITE_BUSY_SNAPSHOT` after
+  another connection committed in between. The wait for a rival writer happens once, at the
+  start, under the busy timeout. PostgreSQL needs nothing like it.
+- **Only the outermost transaction retries.** Called inside an open transaction (any of the
+  helper, `db::transaction`, a handler running in one) it runs the closure once, in a
+  savepoint, and returns the error for the outer call to handle.
+- **The closure may run more than once**, and so may `handle`: keep side effects other than
+  database writes out of it (or in `db::after_commit`, which runs only for the attempt that
+  committed, or in listeners).
+- Each retry is logged like the bus's (`warn` for the first, `debug` after), and an exhausted
+  policy logs one `error` with the attempts and elapsed time.
+
+For a loop of your own, `arc_laravel::is_retryable(&error)` is the test:
+
+```rust
+let mut attempts = 0;
+loop {
+    match db::transaction(async |_| { /* models + commands.dispatch(..) */ Ok(()) }).await {
+        Err(error) if arc_laravel::is_retryable(&error) && attempts < 3 => attempts += 1,
+        result => break result,
+    }
+}
+```
+
+#### Plain `db::transaction_with_attempts` on SQLite
+
+`laravel::db::transaction_with_attempts(attempts, closure)` is Laravel's own retry, and it is
+enough when the closure holds **only model writes** (no Arc command inside):
+
+```rust
+use laravel::db;
+
+// Up to 3 runs in total: the first and at most 2 retries.
+db::transaction_with_attempts(3, async |tx| {
+    db::query!(tx, "UPDATE widgets SET stock = stock - 1 WHERE id = {id}")
+        .update()
+        .await?;
+    Ok(())
+})
+.await?;
+```
+
+- **`attempts` counts the first run** and must be at least 1 (`0` is an error). The closure must
+  be `Clone`: each run gets a fresh clone, so state captured by value is not carried over.
+- **What it retries**: a raw SQLite `BUSY`/`LOCKED` (any extended code) that reaches Laravel as a
+  database error, and PostgreSQL `40001`/`40P01`. Constraint violations, lost connections and
+  your closure's own errors are never retried. Each failed run rolls back and drops its
+  `db::after_commit` work; the next run starts at once, **with no pause** between runs.
+- **Only the outermost transaction retries.** Inside an open transaction it runs once, in a
+  savepoint.
+- **It cannot retry an Arc command.** A busy database reaches Laravel inside Arc's
+  `CommandBusError`/`EventStoreError::Transient`, which Laravel does not recognise, and the
+  command bus itself never retries inside your transaction (a savepoint cannot be retried, and
+  retrying only the command would leave the rest of your transaction behind). Use
+  `arc_laravel::transaction` as soon as the closure dispatches a command.
+- **The closure re-runs entirely.** Keep everything that is not a database write out of it (HTTP
+  calls, mail, queue pushes, file writes), or register it with `db::after_commit`, which runs
+  only for the run that committed. Arc appends, snapshots and model writes of a failed run
+  roll back together, so database effects are never doubled. Read inputs inside the closure, not
+  before it, so a retry sees the committed state. Make the closure's writes depend on that state
+  (`stock = stock - 1`, an insert guarded by a unique key), not on a value read earlier.
+- **Choosing `attempts`.** `3` to `5` is plenty. Each run waits up to the connection's
+  `busy_timeout` (Laravel's default 5000 ms) for the lock before it fails with `BUSY`, so the
+  worst case is about `attempts` times the timeout, and more attempts only queue writers behind
+  a stalled disk. With a `busy_timeout` of zero every run fails at once and an immediate re-run
+  mostly fails again. In WAL mode readers never block the writer, so contention is
+  writer against writer.
+- **PostgreSQL** has no busy timeout: the same call retries serialization failures and
+  deadlocks (`40001`, `40P01`), again without a pause and not `55P03` lock timeouts.
+
+Prefer `arc_laravel::transaction` for any transaction that touches Arc, or when you want
+jittered backoff, a time budget and the write lock taken first (it also retries raw busy errors,
+`55P03`, and Arc errors that wrap a busy database); see above.
+
+#### Under disk pressure or heavy write load
+
+`busy_timeout` (Laravel's default 5000 ms is the recommended floor; set it in the connection URL
+as `?busy_timeout=..`) is how long one attempt waits for the lock. The retry budget
+(`ARC_BUSY_RETRY_BUDGET_MS`, 15 s) bounds the whole operation, so the worst-case latency is
+about the budget plus one busy wait. When fsyncs stall for longer than that (a saturated disk),
+raise the budget or shed load; retrying more only queues more writers behind the same stalled
+disk. See [Configuration](configuration.md#retrying-busy-databases).
+
+The store itself no longer retries a standalone append (one attempt instead of three), so
+retries don't multiply. Each retry is logged (`warn` for the first, `debug` after), and a
+command that runs out of retries logs one `error` with its attempts and elapsed time.
+
+### Mapping expected failures to HTTP
+
+A command that an aggregate rejects, and a lost optimistic-concurrency race, are expected
+outcomes, not server errors. Left alone they become a generic 500. Map them where the request
+ends, from the public error types (the e2e fixture's `http::domain_error`):
+
+```rust
+use arc_core::command_bus::CommandBusError;
+use arc_core::event_store::EventStoreError;
+
+fn domain_error(error: laravel::Error) -> laravel::Error {
+    match error.downcast_ref::<CommandBusError>() {
+        // `handle` rejected the command: the client sent something the aggregate refuses.
+        Some(CommandBusError::HandleFailed { message, .. }) => laravel::abort_with(422, message.clone()),
+        // Another writer won the race on this aggregate: the client can retry.
+        Some(CommandBusError::AppendFailed { source: EventStoreError::ConcurrencyConflict { .. }, .. }) => {
+            laravel::abort_with(409, "the account changed, try again")
+        }
+        // Everything else, including a busy database that ran out of retries
+        // (`arc_laravel::is_retryable`), stays a 500.
+        _ => error,
+    }
+}
+```
+
+Apply it to the result of `arc_laravel::transaction(..)` or of `dispatch(..)`
+(`.map_err(domain_error)`, converting a `CommandBusError` with `.into()` first). A conflict is
+never retried by Arc: whether to retry, and how often, is the client's decision.
+
+## Reacting to events
+
+After the outermost transaction commits, `ArcLaravelEventBus` delivers the events in two parts,
+and each listener or handler picks its timing:
+
+| Timing | Laravel listeners | Arc `EventHandler`s | Command returns |
+|---|---|---|---|
+| **After the response** (default) | `Event<ArcEventDispatched>` | the inner bus: `ArcLaravelEventBus::new(inner)` | right after the commit; a background task delivers |
+| **Before the response** | `Event<ArcEventCommitted>` | `.with_before_response(bus)` | once these finished |
+
+```rust
+use arc_laravel::{ArcEventCommitted, ArcEventDispatched};
+use laravel::event::{Event, listener};
+
+/// After the response: emails, search indexes, anything the response doesn't need.
+#[listener]
+pub async fn send_welcome(event: Event<ArcEventDispatched>) -> laravel::Result<()> {
+    if event.event.event_type == "AccountOpened" {
+        // the event is committed; queries here see it
+    }
+    Ok(())
+}
+
+/// Before the response: a read model the next page shows.
+#[listener]
+pub async fn project_balance(event: Event<ArcEventCommitted>) -> laravel::Result<()> {
+    Ok(())
+}
+```
+
+> **`#[listener]` discovery.** Laravel for Rust finds `#[listener]` functions only in the
+> library crate named `app` (the application's `[lib] name = "app"`, or a package named `app`).
+> In a crate with any other name the listener compiles but is silently never registered, so it
+> never fires. Opt in from the application with
+> `Application::configure().with_events(|events, _| { events.discover(env!("CARGO_CRATE_NAME")); })`
+> (a package's service provider can call `discover` the same way). Discovery sees only the
+> crate's compiled modules, and each crate is discovered once. A listener registered by hand,
+> `events.listen(function)` in the same hook, needs no discovery. Check with a test that
+> dispatches an event and asserts the listener ran (this crate's `tests/listener.rs` does).
+
+The provider's bus has no Arc handlers. To add some, replace it in `with_services`:
+
+```rust
+use std::sync::Arc;
+use arc_core::event_bus::{EventBus, InProcessEventBus};
+
+let mut after = InProcessEventBus::new();
+after.subscribe(Box::new(SearchIndexer)).await?;       // subscribe before wrapping
+let mut before = InProcessEventBus::new();
+before.subscribe(Box::new(BalanceProjector)).await?;
+services.instance(
+    ArcLaravelEventBus::new(Arc::new(after))           // after the response
+        .with_before_response(Arc::new(before)),       // before the response
+);
+```
+
+Order after a commit: before-response Arc handlers, `ArcEventCommitted` listeners, then (in the
+background) the inner bus's handlers and `ArcEventDispatched` listeners. Background batches run
+one at a time, in commit order, so an aggregate's events arrive in sequence; a slow
+after-response listener delays the batches behind it, not the response. A standalone command
+takes its place in that order inside its own append transaction, while it holds SQLite's write
+lock, so two concurrent commands are delivered in the order they committed even when the
+second one returns first. A command bus built by hand gets this with
+`LaravelCommandBus::with_event_bus(&bus)` (`arc_laravel::command_bus` calls it). Background
+delivery runs in a `laravel::task::background` task with the committing task's Laravel context,
+and graceful shutdown waits for it. `ARC_EVENT_DELIVERY=before_response` (or
+`.with_delivery(Delivery::BeforeResponse)`) runs the after-response part inline too, as before
+this option existed; concurrent commands then deliver inline and concurrently, with no order
+between commands.
+
+A rollback runs neither part. Outside a transaction, delivery starts right away. If a
+before-response listener or handler fails after a commit, `db::transaction` returns
+`laravel::db::AfterCommitError`: the data is committed, so do not retry the transaction, and
+the after-response part doesn't run. An after-response failure is reported to Laravel's error
+handler; the command already succeeded. Either way the event is acknowledged only once both
+parts succeeded, so a failed event stays pending; schedule a relay:
+
+```rust
+arc_core::publication::relay_pending_publications(&*store, &*bus, "Account", 100).await?;
+```
+
+**A relay is required, not optional.** An event is committed before it is delivered. If the
+request is dropped between the two (the client disconnected, a timeout fired, the task was
+cancelled) or the process dies, its delivery never happens and nothing retries it by itself: the
+event stays pending **forever**, and because the publication cursor only moves past events
+that were all acknowledged, it stops at the first such event and never advances beyond it, even
+though later events are delivered normally. (`tests/dropped_requests.rs` shows both, and the
+relay and a restart recovering it.) Schedule a relay in every application:
+
+```rust
+// Once per aggregate type; scheduled with Application::configure().with_schedule(..):
+//     schedule.call(relay).every_five_seconds();
+async fn relay(
+    store: Inject<LaravelEventStore>,
+    bus: Inject<ArcLaravelEventBus>,
+) -> laravel::Result<()> {
+    let delivered = arc_core::publication::relay_pending_publications(&*store, &*bus, "Account", 100)
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    if delivered > 0 {
+        store.flush_publication_cursor().await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    }
+    Ok(())
+}
+```
+
+`schedule:work` starts a run every minute, and a run executes the sub-minute tasks for the rest of
+its minute, so the relay runs every few seconds from the first minute boundary; a relay that
+runs less often only delays recovery. It delivers events older than `ARC_PUBLICATION_GRACE_MS`.
+`tests/e2e-app` does this (`http::relay`), and `scripts/test-arc-laravel-e2e.sh` drops a request
+after its commit and checks that the relay delivers the event and the cursor reaches the head.
+
+A relay stops at an event whose delivery is still queued or running in this process and returns
+the count it actually delivered: these deliveries are registered with `arc_core::delivery`, so
+`arc_core::delivery::is_in_flight` reports them. Keep `ARC_PUBLICATION_GRACE_MS` longer than your slowest after-response delivery, or
+another process's relay may deliver it a second time.
+
+**Memory under load.** After-response deliveries wait in memory, one task per committed batch,
+until the lane reaches them (they run one batch at a time, in commit order), so a listener slower
+than the commit rate makes the queue, and the process, grow until it catches up; nothing bounds
+the queue, so keep after-response listeners short and queue slow work as a job. The background
+acknowledgement flush is bounded: there is at most one flush task at a time, however many
+acknowledgements arrive while a flush waits for a busy database (it used to spawn one
+per acknowledgement, which a load test measured at about 40 MB of parked tasks per 30 s of
+SQLite contention). A process that peaked keeps its memory: the allocator rarely returns it.
+
+In tests, wait for the after-response work before asserting on it:
+
+```rust
+commands.dispatch(command, context).await?;
+arc_laravel::wait_for_deliveries().await;   // listeners and handlers ran; acks are in memory
+store.flush_publication_cursor().await?;    // optional: persist the acks now
+```
+
+`commands.wait_for_deliveries()` (on `LaravelCommandBus`) and
+`arc_core::delivery::wait_for_deliveries()` wait for the same work; each waits for every
+delivery of the process, not only one bus's. Don't call any of them inside a transaction that
+dispatched commands, or from a listener or handler: it would wait for itself.
+
+## Group commit
+
+Off by default. Under many concurrent writers, each standalone command pays for its own
+`COMMIT` (an fsync) while the others wait for SQLite's write lock. Group commit shares one.
+
+**SQLite or PostgreSQL.** Recommended on SQLite, whose single writer serializes commands
+anyway. On PostgreSQL leave it off unless contention on a few hot streams dominates: there
+transactions commit concurrently, and group commit funnels every standalone command through one
+writer task. Under hot-stream contention it roughly matches the throughput with a lower tail
+latency, because it runs the commands on one aggregate one after another instead of letting
+all but one fail. For writes spread over many streams it is slower. In a load test (local
+release build, 64 connections, 60 s; indicative figures, the group-commit runs on a partly
+loaded host):
+
+| PostgreSQL workload | Group commit off | Group commit on |
+|---|---|---|
+| Spread over many streams | 2940 req/s, p99 43 ms | 1169 req/s, p99 255 ms |
+| Contended hot streams | 1546 req/s, p99 136 ms | 1560 req/s, p99 78 ms |
+
+To turn it on:
+
+```sh
+ARC_GROUP_COMMIT_MAX_COMMANDS=32   # commands per transaction (1 = off)
+ARC_GROUP_COMMIT_MAX_WAIT_MS=2     # how long the first one waits for company
+```
+
+or `store.with_group_commit(GroupCommit::new(32, Duration::from_millis(2))?)` before building
+the command buses. A command dispatched through `LaravelCommandBus::dispatch` **outside any
+transaction** is queued. One writer task per store takes up to `MAX_COMMANDS` queued commands
+(starting once that many are queued, or `MAX_WAIT_MS` after the first), opens one transaction,
+and runs each command (load, handle, append, snapshot) in a savepoint of its own, in its
+caller's Laravel context, one after another, so commands on the same aggregate see each
+other's writes. Then it commits once, runs the batch's after-commit work in commit order
+(each command's before-response delivery; after-response batches join the lane in that order),
+and hands every caller its own result.
+
+- A command that fails (a business rule, a version conflict, an integrity error) rolls back its
+  savepoint alone and gets its own error; the others commit.
+- If the `COMMIT` fails, every command of the batch fails with that error
+  (`CommandBusError::AppendFailed`; transient, and so retried in a new batch, when the database
+  was busy), even the ones that succeeded in their savepoint.
+- A grouped command's failed before-response delivery doesn't fail it (or the batch): it is
+  reported, and its events stay pending for the relay, as for a standalone command.
+- If a command panics before the commit (in its aggregate, or in a handler of core's
+  `CommandBus::with_before_response`, which runs inside the command's savepoint), the batch's
+  transaction is abandoned: every command of that batch gets an error ("the group-commit
+  writer stopped before the command finished") and nothing of the batch is committed. Commands
+  queued behind it go to a new writer; only when none can start (the application is shutting
+  down, or the shutdown cut-off ended the batch) do they fail too ("stopped before the command
+  ran").
+- A panic after the commit (in a before-response Arc handler of `ArcLaravelEventBus` or an
+  `ArcEventCommitted` listener) undoes nothing: the batch stays committed and every caller gets
+  its result. The panic is reported like a failed delivery: the panicking command's events stay
+  pending for the relay, and the other commands' deliveries and acknowledgements run as usual.
+- Every grouped command waits up to `MAX_WAIT_MS` more, even at low traffic. It pays off only
+  when many commands are written at once; a quiet app only gets slower.
+- Commands inside a `db::transaction` are not grouped (they commit with the transaction), so
+  it brings nothing to handlers that wrap commands in one.
+
+## Publication cursor
+
+The store tracks delivery with one row per aggregate type in `event_publication_cursors`
+instead of one marker row per event: every event of that type whose `events.id` is above the
+row's `last_event_id`, and that has no row in `event_publication_acks`, is pending. The
+command's transaction writes only the events and the snapshot: no marker and no
+acknowledgement. The cursor row is written once per type per process, by the first published
+append, inside its transaction.
+
+An acknowledgement goes to memory first. A flush writes the pending acknowledgements to
+`event_publication_acks` (one batched statement per type), moves the cursor over the
+contiguous run of acknowledged events after it (whichever process acknowledged them), and
+deletes the acknowledgements it passed. Flushes run in short transactions of their own:
+
+- in a background task (`laravel::task::background`, which graceful shutdown waits for) once
+  the oldest unpersisted acknowledgement is `ARC_PUBLICATION_ACK_FLUSH_MS` (250 ms) old, so a
+  busy process commits at most one flush per interval for all its acknowledgements. A
+  background flush that fails (SQLite busy past its timeout) is retried after the flush
+  interval (at least 10 ms), up to 5 attempts, then left to the next acknowledgement or relay
+  pass;
+- at the start of `pending_publications`, and on `store.flush_publication_cursor()`.
+
+A process's flushes run one at a time, so each acknowledgement is written once.
+
+This is safe on SQLite because an append holds the database's write lock from its first
+statement until the outermost commit, so ids commit in order, and a rollback (savepoint or
+whole transaction) gives its ids back to the next insert: no undelivered event can hide below
+a committed id. PostgreSQL commits ids out of order; see [PostgreSQL](#postgresql) for how the
+cursor stays safe there.
+
+What to expect:
+
+- **Never skipped, rarely repeated.** The cursor never passes an undelivered event. If B is
+  delivered and an earlier A is not, the cursor stays below A, B's acknowledgement stays in
+  `event_publication_acks`, and the relay delivers only A. Acknowledgements not yet persisted
+  live in memory for at most the flush interval; a crash in that window means those events are
+  delivered again. Make handlers idempotent on `event.event_id`.
+- **Several processes on one file** (a web server and a queue worker, replicas) see each
+  other's acknowledgements once they are persisted, which happens within the flush interval,
+  before the grace window ends. Another process's relay can still redeliver an event whose
+  delivery is held up longer than the grace window, for example in an application transaction
+  that stays open longer than `ARC_PUBLICATION_GRACE_MS`.
+- **The cursor starts at the first published append** of a type, just below it, so existing
+  history is not replayed: that append's own transaction seeds it (`INSERT OR IGNORE`), so a
+  crash right after the commit still leaves the event pending. A cursor that already exists is
+  kept: SQLite commits in id order under its single writer, so it is below this event. From then
+  on every event of that type is pending until delivered, including events written with plain
+  `append_to` or by `arc-es-sqlite` on the same file. The next flush recreates a cursor row that
+  a database reset removed, just below the earliest event this process published and hasn't
+  seen delivered.
+- **Each type has its own cursor**; a stuck type doesn't hold back the others.
+- **Grace window.** `pending_publications` stops at the first event younger than
+  `ARC_PUBLICATION_GRACE_MS` (5 s by default, by its audit timestamp, which is taken when the
+  command is dispatched), so a relay doesn't redeliver events whose after-commit delivery is
+  still running. An event stamped in the future (clock skew) doesn't hold back later events.
+- `event_publications` (per-event markers) is retired and kept only for schema parity:
+  `arc-es-sqlite` uses the same cursor and acknowledgement tables, so its events on the same
+  file are pending under the same cursor.
+
+## PostgreSQL
+
+Enable the `postgres` feature and point the application's default connection at PostgreSQL;
+the store follows the connection's driver, so nothing else changes:
+
+```toml
+arc-laravel = { git = "https://github.com/firebrikdotcom/arc", features = ["postgres"] }
+```
+
+`migrate` creates the same tables, columns, defaults, constraints and indexes that
+`arc_es_postgres::PostgresEventStore::initialize_schema` creates (`events.payload` is `json`,
+which keeps the JSON text as written; `snapshots.state` is `jsonb`), so one database is read and
+written by both stores. Every statement is `IF NOT EXISTS`, so the migration also runs on a
+database Arc's own store initialized. Like `initialize_schema`, it looks each `events` index up
+in the catalog before creating it, so on a database that already has them it takes no lock on
+`events` and does not wait for open write transactions. It does not reshape an
+`idx_events_aggregate` left in the `(aggregate_id, sequence)` shape of databases created before
+Arc 0.6: `initialize_schema` rebuilds that one concurrently (see
+[PostgreSQL setup](postgres-setup.md)). Nor does it create `idx_events_aggregate` while
+`idx_events_aggregate_build` exists (an `initialize_schema` rebuild cut off between its drop and
+its rename): the next `initialize_schema` finishes that swap.
+
+**Starting together.** The migration and `initialize_schema` take the same session advisory
+lock, so a Laravel app and an Arc process can start on one database at the same time: each
+waits for the other's schema setup instead of
+deadlocking with its `CREATE INDEX CONCURRENTLY` or racing it to create the tables. The
+migration therefore runs outside the migrator's transaction, so it can take the lock first; its
+statements still run in one transaction of their own. An application that boots while another
+process is still creating Arc's tables logs a warning instead of failing the partially-migrated
+check. The wait has no limit by default and logs a warning every 30 seconds naming the session
+that holds the lock; `ARC_SCHEMA_LOCK_TIMEOUT_SECS` (whole seconds; unset, empty or 0 for no
+limit) makes a longer wait fail `migrate` with an error naming that session, and a value that is
+not a whole number fails boot. See
+[Configuration](configuration.md#schema-setup-lock-wait-postgresql).
+
+**Index on a large table.** When `idx_events_type_id` is missing, the migration builds it
+inside its transaction, which blocks appends while it builds. On a large existing `events`
+table, create it first, without blocking: `CREATE INDEX CONCURRENTLY IF NOT EXISTS
+idx_events_type_id ON events(aggregate_type, id)` (as Arc's store does); the migration then
+skips it.
+
+How it differs from SQLite:
+
+- **Appends take no lock.** The `UNIQUE (aggregate_type, aggregate_id, sequence)` constraint
+  decides between two appends at one version: the loser waits for the winner's commit and gets
+  `ConcurrencyConflict` with the actual version (a duplicate `event_id` is a database error, not
+  a conflict). The insert uses `ON CONFLICT (aggregate_type, aggregate_id, sequence) DO
+  NOTHING`, so a lost race logs no error on the server. Inside `db::transaction` the append is
+  a savepoint; the store rolls it back (with any earlier events of the batch) and reads the
+  stream head afterwards, and your transaction goes on. Concurrent commands on one aggregate inside application transactions
+  are optimistic: all but one get a conflict, where SQLite's single writer serializes them.
+- **Delivery order is per stream.** Transactions commit concurrently, so after-response
+  delivery (`ArcEventDispatched`, the inner Arc bus) follows the order commits completed: a
+  standalone command takes its place right after its commit, a command inside your transaction
+  once that transaction commits. Each stream (aggregate) is delivered in order, because an
+  append at its next version can only commit after the previous one did. Events of different
+  streams committed at nearly the same time can be delivered in either order. A long
+  application transaction doesn't hold back other requests' deliveries.
+- **The cursor moves only when no append is in flight.** `BIGSERIAL` ids commit out of order,
+  so a flush persists acknowledgements first (no lock), then moves cursors in a short
+  transaction holding `SHARE ROW EXCLUSIVE` on `events`, taken with `NOWAIT`. After three
+  misses in a row it waits up to 50 ms (`lock_timeout`, local to that transaction; appends
+  queue behind it for that long at most). The move reads only after it holds the lock, so it
+  is safe under any `default_transaction_isolation`. A miss only skips the move: acknowledged events are
+  already left out of `pending_publications`, so the cursor only compacts
+  `event_publication_acks`. Under constant load that table grows until a move succeeds; a
+  warning is logged every 20 misses in a row. A flush inside your transaction persists
+  acknowledgements only, without the lock (it would hold every append until you commit).
+- **Seeding** a type's cursor keeps the lower of the existing and the new value (`LEAST`), so
+  another process's uncommitted lower id stays pending.
+- **Reads** go to the writer, never a read replica, so a replica never serves a stale stream
+  head; they take no lock.
+- **Isolation.** The transactions the store opens itself (a standalone append, the cursor
+  flush, a group commit) are READ COMMITTED whatever `default_transaction_isolation` says
+  (their first statement), so a lost race is a `ConcurrencyConflict`. Your own transactions,
+  `db::transaction` and `arc_laravel::transaction`, keep the database's isolation: under
+  REPEATABLE READ or SERIALIZABLE, a writer that committed the same version after your
+  transaction's snapshot makes the append fail with PostgreSQL's serialization failure
+  (`40001`), reported as a retryable `EventStoreError::Transient` (`RETRYABLE_PREFIX`;
+  `is_busy` and `is_retryable` recognise it), not as a conflict. `arc_laravel::transaction`
+  retries it: the next attempt's snapshot sees the other writer's events, so the outcome is a
+  conflict or, when the command reloads the aggregate, a success. With `db::transaction`, run
+  the whole transaction again yourself.
+- **Retryable errors.** `40001`, `40P01` and `55P03` come back as
+  `EventStoreError::Transient` starting with `RETRYABLE_PREFIX`; `is_busy` and
+  `is_retryable` recognise them as they recognise SQLite's `BUSY`, and `LaravelCommandBus`
+  retries them outside a transaction (see [Busy databases](#busy-databases)).
+
+Run the PostgreSQL tests with `scripts/test-arc-laravel-postgres.sh` from the repository root:
+it starts a throwaway `postgres:17-alpine` container, sets `ARC_LARAVEL_PG_URL` and runs
+`cargo test --features postgres -- --skip ::sqlite` in `crates/arc-laravel` (plain
+`cargo test` covers the SQLite variants). Without the variable the PostgreSQL runs are
+skipped.
+
+`scripts/test-arc-laravel-e2e.sh` runs the live end-to-end test: the fixture application in
+`crates/arc-laravel/tests/e2e-app` served over HTTP on SQLite and PostgreSQL (see the crate's
+README). It is the reference for wiring `ArcServiceProvider`, a `LaravelCommandBus` singleton and
+an `ArcEventDispatched` listener into an application.
+
+## Separate database
+
+By default Arc's tables live in the application's database, so events, snapshot and models
+commit in one transaction. Setting `ARC_SEPARATE_DATABASE=true` with `ARC_DB_CONNECTION=<name>`
+keeps them in a database of their own (`LaravelEventStore::separate(name)`):
+
+```dotenv
+ARC_DB_CONNECTION=arc
+ARC_SEPARATE_DATABASE=true
+```
+
+Boot fails when the flag is set without `ARC_DB_CONNECTION`, when that connection opens the
+application's own database (on SQLite the same file, checked with `PRAGMA database_list`; on
+PostgreSQL the same `current_database()`, `current_schema()`, server address and port), and
+when `ARC_DB_CONNECTION`
+names a connection other than the default without the flag. Run
+`migrate --database=<name>` to create Arc's tables there (it also records your application's
+migrations in that file; Arc ignores those tables).
+
+The trade-offs:
+
+- **No atomicity.** An append commits on its own connection right away, even inside
+  `db::transaction` (where a busy database fails the command once, without a retry). If your transaction then rolls back, the events stay
+  committed while your model writes are gone.
+- **Events are visible before your commit.** Other processes can load them while your
+  transaction is still open.
+- **No ordering across the two files.** Nothing orders an event relative to model rows.
+- Delivery still waits for your transaction: `ArcLaravelEventBus` delivers after it commits.
+  After a rollback, the events stay pending and the relay delivers them later.
+- Reads don't take the write lock, since they never join your transaction.
+
+Dispatch commands outside application transactions in this mode, and treat models that follow
+events as projections rebuilt from them (a listener or handler), not as rows written next to
+the command.
+
+## Shared file with `arc-es-sqlite`
+
+Create the schema from one side: run Laravel's `migrate` (this crate's migration) or Arc's
+Diesel migrations. The Diesel migrations fail on a file whose tables this crate's migration
+created; the migration, whose statements are all `IF NOT EXISTS`, changes nothing on a file the
+Diesel migrations created.
+
+The migration creates the exact schema Arc's Diesel migrations end with, and rows use the same
+encoding and integrity chain. `arc_es_sqlite::SqliteEventStore` can read and append to a file
+that `LaravelEventStore` writes, and the reverse (the crate's `tests/parity.rs` checks
+both, and compares the schemas).
+
+## Projections and checkpoints
+
+This crate has no read-model store and no projection engine; its migration creates the event
+store's tables only, not `projection_checkpoints`, which belongs to the read-model store
+([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Two ways to keep Arc read
+models over events a Laravel app appends:
+
+- **An Arc process on the same database** (`arc serve` with `arc-es-sqlite` or
+  `arc-es-postgres`): its startup sync and its periodic catch-up
+  (`ARC_PROJECTIONS_CATCH_UP_SECS`, default 60 s) read past each aggregate's checkpoint and
+  apply the Laravel app's events. Its in-process bus never sees them, so they reach its read
+  models at the next pass, not before the Laravel request returns. On SQLite the file needs
+  Arc's `2026-12-20-000001_create_projection_checkpoints` migration (create the schema from
+  Arc's Diesel migrations, or add that table with a Laravel migration of your own); on
+  PostgreSQL `PostgresReadModelStore::initialize_schema` creates it.
+- **A `ProjectionEngine` in the Laravel app**, reading through `LaravelEventStore`, with a
+  checkpointing read-model store (`SqliteReadModelStore` on the shared file, or
+  `PostgresReadModelStore`), run inside a Laravel context. `LaravelEventStore` keeps the
+  trait's default `stream_for_projection`, which reads every event and filters by type in
+  memory: the result is correct (the engine re-checks each event against its checkpoint), but
+  every sync or catch-up pass reads the whole log.
+
+A projection's name is its checkpoint identity. `arc serve` refuses two registrations sharing
+one, but it cannot see an engine in another process: give every engine on one database its
+own projection names. `tests/parity.rs` covers both ways on SQLite.
+
+## Caveats
+
+- The store and the bus need a Laravel context (a request, a command, a listener or
+  `Application::scope`); Laravel's `db` helpers panic outside one.
+- Use the same connection for the store and your transactions (or opt into a
+  [separate database](#separate-database)). A store built with `on_connection` on another
+  connection refuses to read or append inside a transaction open on the default one
+  (`EventStoreError::Other` with `arc_laravel::OTHER_CONNECTION`), because its writes would
+  commit even if your transaction rolls back. Outside a transaction it works normally.
+- Delivery runs with the committing task's Laravel context (after-response delivery in a
+  background task). An inner bus that spawns tasks (the async lane of `TwoLaneEventBus`) runs them without it; those handlers must not
+  call Laravel.
+- A before-response listener (`ArcEventCommitted`) or Arc handler that fails after the commit
+  stops the after-commit work registered after it in that transaction, and `db::transaction`
+  returns `AfterCommitError` although the data is committed. (After-response failures are only
+  reported; the command already returned.) The default error rendering turns that into a 500; a client
+  that retries the request runs the command again. Report listener errors yourself, or map
+  `AfterCommitError` to a success response.
+- Delivery is at least once. The relay redelivers events that have no persisted
+  acknowledgement (after a failed delivery, a crash within the ack flush interval, or a
+  delivery held up past the grace window), to inner Arc handlers and Laravel listeners alike,
+  so both must be idempotent (key on `event.event_id`).
+- After-commit work is in memory: if the process stops between commit and delivery, the
+  events stay pending and the relay delivers them later.
+- Out of scope for now: audit middleware, a read-model store of its own (see
+  [Projections and checkpoints](#projections-and-checkpoints)), MySQL and MariaDB.
