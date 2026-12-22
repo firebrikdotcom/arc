@@ -6,8 +6,45 @@
   <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1" />
   <meta name="description" content="Arc - A composable, event-sourced Rust web framework">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <link rel="icon" href="imgs/arc-logo.png" type="image/png">
   <link rel="stylesheet" href="//cdn.jsdelivr.net/npm/docsify@4/lib/themes/vue.css">
+  <!-- Dark mode: follows the system setting. The html prefix outranks styles that plugins inject later. -->
+  <style media="(prefers-color-scheme: dark)">
+    html { color-scheme: dark; }
+    html body, html .sidebar, html .sidebar-toggle { background-color: #171816; color: #d6d7d1; }
+    html .sidebar { border-right-color: #353733; }
+    html .sidebar ul li a { color: #b9bbb5; }
+    html .anchor span { color: #f1f1ed; }
+    html .sidebar ul li a:hover, html .sidebar ul li.active > a { color: var(--theme-color, #42b983); }
+    html .github-corner svg { color: #171816; }
+    html .markdown-section h1, html .markdown-section h2, html .markdown-section h3,
+    html .markdown-section h4, html .markdown-section h5, html .markdown-section strong { color: #f1f1ed; }
+    html .markdown-section h6, html .markdown-section em, html .markdown-section blockquote { color: #a3a69f; }
+    html .markdown-section hr { border-bottom-color: #353733; }
+    html .markdown-section td, html .markdown-section th, html .markdown-section tr { border-color: #40423e; }
+    html .markdown-section tr:nth-child(2n), html .markdown-section p.tip,
+    html .markdown-section code, html .markdown-section pre { background-color: #20211f; }
+    html .markdown-section p.tip code { background-color: #2b2d2a; }
+    html .markdown-section code { color: #ff9d5c; }
+    html .markdown-section pre > code, html .token.punctuation { color: #d6d7d1; }
+    html .markdown-section pre::after { color: #8d908a; }
+    html .token.comment, html .token.prolog, html .token.doctype, html .token.cdata { color: #969991; }
+    html .token.keyword, html .token.function { color: #ff9d5c; }
+    html .token.boolean, html .token.number, html .token.property { color: #e0b05c; }
+    html .token.tag, html .token.attr-name, html .token.variable, html .token.selector { color: #7db7ea; }
+    html .token.operator, html .token.entity, html .token.url { background: none; color: #7cc7dc; }
+    html .search { border-bottom-color: #353733; }
+    html .search input { background-color: #20211f; border-color: #40423e; color: #f1f1ed; }
+    html .search .matching-post { border-bottom-color: #353733; }
+    html .search .clear-button .icon-clear, html .search .clear-button svg circle { fill: #8d908a; }
+    html .search h2, html .search p { color: #b9bbb5; }
+    html .docsify-pagination-container { border-top-color: #353733; }
+    /* _coverpage.md sets its light background inline. */
+    html section.cover { background: #20211f !important; color: #d6d7d1; }
+    html section.cover img { filter: invert(1); }
+    html section.cover .cover-main > p:last-child a:last-child { color: #111210; }
+  </style>
 </head>
 <body>
   <div id="app"></div>
