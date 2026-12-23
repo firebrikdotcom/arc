@@ -5,7 +5,7 @@
 //! design number is typed here. `tests/token_parity.rs` compares those tokens with the
 //! stylesheet (the `:root` variables, the type ramp, the fixed sizes, the fluid `clamp()`
 //! helpers and the padding, margin and gap of the classes listed there). It runs with
-//! `cargo test` in this crate only: no CI job runs it yet. Rules that hold everywhere:
+//! `cargo test` here and in the `arc-workbench-rune` CI job. Rules that hold everywhere:
 //!
 //! - every corner is square (no radius anywhere);
 //! - Rune borders take no layout space, so padding is the CSS padding plus the border width;

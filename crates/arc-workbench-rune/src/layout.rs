@@ -232,7 +232,7 @@ pub fn focused_shadow(bp: Breakpoint) -> f32 {
 /// bordered panel with the hard 5 pt shadow (3 pt when narrow) and a build mark below.
 pub fn focused_shell(ui: &Ui, brand: El, panel_children: Vec<El>, build_mark: El) -> El {
     let p = ui.p;
-    let width = size::FOCUSED_MAX_W.min(ui.width - size::FOCUSED_GUTTER);
+    let width = size::FOCUSED_MAX_W.min((ui.width - size::FOCUSED_GUTTER).max(0.0));
     let offset = focused_shadow(ui.bp);
     let panel = col()
         .key("focused-panel")
@@ -269,6 +269,24 @@ pub fn focused_shell(ui: &Ui, brand: El, panel_children: Vec<El>, build_mark: El
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime, text};
+
+    /// Below the 32 pt gutter the panel width used to go negative; it now clamps to zero.
+    #[test]
+    fn focused_shell_survives_a_window_narrower_than_its_gutter() {
+        let mut rt = Runtime::new(
+            (),
+            |_: &(), cx| {
+                let ui = Ui::frame(cx);
+                focused_shell(&ui, text("Arc"), vec![text("Panel")], text("build"))
+            },
+            (10.0, 10.0),
+            Env::default(),
+        )
+        .strict_keys(true);
+        rt.frame(0.0);
+        assert!(rt.duplicate_keys().is_empty());
+    }
 
     #[test]
     fn narrow_focused_panel_uses_the_small_shadow() {

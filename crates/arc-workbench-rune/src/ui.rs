@@ -2,7 +2,7 @@
 
 use rune::{Color, Cx, El, Shadow, TextCase, TextStyle, text};
 
-use crate::tokens::{Breakpoint, Palette};
+use crate::tokens::{Breakpoint, Palette, size};
 
 /// What a component needs to know about the frame: the palette and the window size (the web
 /// design's media queries and `vw`/`vh` clamps are computed from it).
@@ -19,6 +19,15 @@ impl Ui {
     pub fn new<S: 'static>(cx: &Cx<S>) -> Self {
         let (w, h) = cx.window_size();
         Self::sized(w, h)
+    }
+
+    /// [`Ui::new`] plus the Workbench defaults Rune keeps per frame: the keyboard focus ring
+    /// (`:focus-visible { outline: 3px solid var(--primary); outline-offset: 3px }`). Call it
+    /// once at the top of the root view on every run, in place of [`Ui::new`].
+    pub fn frame<S: 'static>(cx: &mut Cx<S>) -> Self {
+        let ui = Self::new(cx);
+        cx.focus_ring(size::FOCUS_RING, size::FOCUS_OFFSET, ui.p.primary);
+        ui
     }
 
     /// A context for an explicit size (tests, previews).

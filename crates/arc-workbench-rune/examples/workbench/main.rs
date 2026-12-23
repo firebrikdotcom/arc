@@ -15,7 +15,6 @@ pub mod backend;
 pub mod model;
 pub mod screens;
 
-use arc_workbench_rune::tokens::size;
 use arc_workbench_rune::{FAMILIES, FONTS, Ui};
 use rune::{AppSpec, Cx, El, col};
 
@@ -104,9 +103,7 @@ pub fn spec() -> AppSpec<App> {
 
 /// The whole window.
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    let ui = Ui::new(cx);
-    // `:focus-visible { outline: 3px solid var(--primary); outline-offset: 3px }`.
-    cx.focus_ring(size::FOCUS_RING, size::FOCUS_OFFSET, ui.p.primary);
+    let ui = Ui::frame(cx);
     let page = match s.screen {
         Screen::SignIn => screens::signin::view(s, &ui),
         Screen::Dashboard => screens::shell(s, &ui, screens::dashboard::view(&ui)),

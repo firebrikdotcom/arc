@@ -27,7 +27,7 @@
 //! minimum), rules the desktop does not mirror (`.rail__signout`, `.skip-link`, transitions,
 //! `prefers-reduced-motion`), colours other than those roles, and layout properties other than
 //! the counts above (display, alignment, `grid-template` in other bands). Set `ARC_STYLES_CSS` to check another stylesheet. The tests run with `cargo test`
-//! in this crate; no CI job runs them yet.
+//! in this crate and in the `arc-workbench-rune` CI job.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -35,8 +35,15 @@ The web design system stays canonical: `crates/arc-cli/templates/public/styles.c
 `workbench.js`. Change a token there first, then mirror it in
 `crates/arc-workbench-rune/src/tokens.rs`; `tests/token_parity.rs` parses the stylesheet and
 fails when a guarded value drifts (its module doc lists exactly what is compared;
-`ARC_STYLES_CSS` points it at another copy). It runs only with `cargo test` here: no CI job
-runs it yet. 1 CSS px is 1 Rune point and 1 rem is 16 points.
+`ARC_STYLES_CSS` points it at another copy). It runs with `cargo test` here and in the
+`arc-workbench-rune` CI job. 1 CSS px is 1 Rune point and 1 rem is 16 points.
+
+## Using the library
+
+Set `fonts: FONTS` and `families: FAMILIES` on the `AppSpec`, and start the root view with
+`let ui = Ui::frame(cx);`. It returns the frame context and sets the Workbench keyboard focus
+ring (3 pt `--primary`, 3 pt offset), which Rune keeps per frame, so call it on every run.
+`examples/workbench/main.rs` shows both. See [docs/desktop-rune.md](../../docs/desktop-rune.md).
 
 ## Commands
 

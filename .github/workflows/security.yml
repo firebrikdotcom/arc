@@ -68,6 +68,11 @@ jobs:
       - name: Run cargo audit (arc-laravel e2e app)
         run: cargo audit --deny warnings -f crates/arc-laravel/tests/e2e-app/Cargo.lock
 
+      # arc-workbench-rune is outside the workspace with its own lockfile (the Rune UI
+      # framework's dependency graph), so it is audited separately too. No exceptions today.
+      - name: Run cargo audit (arc-workbench-rune)
+        run: cargo audit --deny warnings -f crates/arc-workbench-rune/Cargo.lock
+
       - name: Upload audit results
         if: failure()
         uses: actions/upload-artifact@v4

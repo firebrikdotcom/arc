@@ -14,7 +14,9 @@
 //! - [`data`]: the plain structs those builders render.
 //!
 //! ```ignore
-//! let ui = arc_workbench_rune::Ui::new(cx);
+//! // At the top of the root view; also sets the Workbench focus ring. Give the AppSpec
+//! // `fonts: FONTS` and `families: FAMILIES`.
+//! let ui = arc_workbench_rune::Ui::frame(cx);
 //! arc_workbench_rune::components::button(&ui, "save", "Save profile", Variant::Primary, |s: &mut App| s.save());
 //! ```
 

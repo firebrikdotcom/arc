@@ -6,7 +6,7 @@ This is a preview. The crate is a library of tokens, components and shells. A sa
 
 ## Layout
 
-`crates/arc-workbench-rune` is its own Cargo workspace under `crates/`; the root workspace excludes it, so Rune is never part of the main build, CI or the server image.
+`crates/arc-workbench-rune` is its own Cargo workspace under `crates/`; the root workspace excludes it, so Rune is never part of the main workspace build or the server image. The separate `arc-workbench-rune` CI job builds, lints and tests it, and the Security workflow audits its lockfile.
 
 | Path | Purpose |
 |---|---|
@@ -29,9 +29,24 @@ The web stylesheet stays canonical: `crates/arc-cli/templates/public/styles.css`
 - The breakpoints match the stylesheet: above 850 pt the rail sits beside the content and collapses to 72 pt; at 850 pt and below it stacks above the topbar; at 520 pt and below metrics become one column and the page head stacks.
 - The collapsed rail is remembered under the key `rail` with the values `collapsed` and `expanded`, the same values the web stores in `arc:rail`.
 
-To change the design, edit `styles.css` first, then mirror the change in `tokens.rs`. `token_parity.rs` reads the stylesheet and fails when one of these differs from it: the `:root` variables (both directions), the alert backgrounds, button hover and shadows, the workbench grid sizes and breakpoints, the type ramp (size, weight, caps tracking, `h1` and `.lede` line height and tracking, uppercase classes), the fixed control sizes, the `clamp()` arguments of the fluid helpers, all four sides of padding, margin and border width for the component classes in its `box_table` plus their gaps, the colour role of the main surfaces (stylesheet side only), and the metric and compact rail-nav column counts and compact topbar height. Not guarded: values with no stylesheet counterpart (such as the desktop toast), rules the desktop does not mirror (`.rail__signout`, `.skip-link`, transitions), other colours, and other layout properties such as alignment and display. Set `ARC_STYLES_CSS=/path/to/styles.css` to check another copy; self-checks prove that a changed `.button` font size or one-sided `.button` padding fails, and that the review's mutations (field border, rail background and padding, compact topbar height and nav columns, glyph and badge sizes) are caught. The guard runs only with `cargo test` in this crate: no CI job runs it yet, so run it locally after any change to either side.
+To change the design, edit `styles.css` first, then mirror the change in `tokens.rs`. `token_parity.rs` reads the stylesheet and fails when one of these differs from it: the `:root` variables (both directions), the alert backgrounds, button hover and shadows, the workbench grid sizes and breakpoints, the type ramp (size, weight, caps tracking, `h1` and `.lede` line height and tracking, uppercase classes), the fixed control sizes, the `clamp()` arguments of the fluid helpers, all four sides of padding, margin and border width for the component classes in its `box_table` plus their gaps, the colour role of the main surfaces (stylesheet side only), and the metric and compact rail-nav column counts and compact topbar height. Not guarded: values with no stylesheet counterpart (such as the desktop toast), rules the desktop does not mirror (`.rail__signout`, `.skip-link`, transitions), other colours, and other layout properties such as alignment and display. Set `ARC_STYLES_CSS=/path/to/styles.css` to check another copy; self-checks prove that a changed `.button` font size or one-sided `.button` padding fails, and that the review's mutations (field border, rail background and padding, compact topbar height and nav columns, glyph and badge sizes) are caught. The guard runs with `cargo test` in this crate and in the `arc-workbench-rune` CI job, which also checks formatting, Clippy and the locked build, so a `styles.css` change that is not mirrored in `tokens.rs` fails CI.
 
 Known difference: IBM Plex Mono is bundled in Regular and Medium only, so bold mono labels render slightly lighter than in a browser.
+
+## Using the library
+
+Give the app the bundled fonts and families, and start the root view with `Ui::frame`, which returns the frame context and sets the Workbench keyboard focus ring (3 pt `--primary` outline, 3 pt offset). Rune keeps that ring per frame, so call it on every run of the view:
+
+```rust
+AppSpec { fonts: arc_workbench_rune::FONTS, families: arc_workbench_rune::FAMILIES, ..AppSpec::new("App", (1280.0, 800.0), App::new, view) }
+
+fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let ui = arc_workbench_rune::Ui::frame(cx);
+    // build the screen from `ui` and the components / layout modules
+}
+```
+
+Without `Ui::frame` the app draws the system focus ring instead of the Workbench one.
 
 ## Run, snapshot and test
 
