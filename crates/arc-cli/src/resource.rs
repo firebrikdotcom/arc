@@ -1157,12 +1157,16 @@ fn android_safe_path(root: &Path, relative: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Create a directory that only the current user can open.
+/// Create a directory that, on Unix, only the current user can open.
+#[cfg(unix)]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
 }
 
 /// Stage bytes before changing the tree; rename each file and restore originals on
