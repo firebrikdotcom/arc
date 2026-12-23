@@ -31,9 +31,9 @@ struct Names {
     view: String,
 }
 
-struct GeneratedFile {
-    relative: PathBuf,
-    contents: String,
+pub(crate) struct GeneratedFile {
+    pub(crate) relative: PathBuf,
+    pub(crate) contents: String,
 }
 
 pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String> {
@@ -1115,7 +1115,7 @@ fn create_android_resource(
         relative: crate::android::MANIFEST_PATH.into(),
         contents: serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())? + "\n",
     });
-    atomic_android_write(root, &writes)?;
+    atomic_write(root, &writes)?;
     Ok(CreatedResource {
         type_name: names.type_name.clone(),
         files: created,
@@ -1157,9 +1157,18 @@ fn android_safe_path(root: &Path, relative: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Create a directory that only the current user can open.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 /// Stage bytes before changing the tree; rename each file and restore originals on
-/// any failure. Only newly created directories are removed during rollback.
-fn atomic_android_write(root: &Path, writes: &[GeneratedFile]) -> Result<(), String> {
+/// any failure. Only newly created directories are removed during rollback. A replaced file
+/// keeps its permissions: it may hold secrets (`.env`).
+pub(crate) fn atomic_write(root: &Path, writes: &[GeneratedFile]) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let mut backups = Vec::new();
@@ -1188,12 +1197,19 @@ fn atomic_android_write(root: &Path, writes: &[GeneratedFile]) -> Result<(), Str
         std::process::id(),
         NONCE.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    create_private_dir(&stage).map_err(|e| e.to_string())?;
     let mut directories = Vec::new();
     let mut installed = 0;
     let result: Result<(), String> = (|| {
         for (index, file) in writes.iter().enumerate() {
-            fs::write(stage.join(index.to_string()), &file.contents).map_err(|e| e.to_string())?;
+            let staged = stage.join(index.to_string());
+            fs::write(&staged, &file.contents).map_err(|e| e.to_string())?;
+            let (path, original) = &backups[index];
+            if original.is_some() {
+                fs::metadata(path)
+                    .and_then(|metadata| fs::set_permissions(&staged, metadata.permissions()))
+                    .map_err(|e| format!("could not stage {}: {e}", path.display()))?;
+            }
         }
         for (index, (path, _)) in backups.iter().enumerate() {
             let mut missing = Vec::new();
@@ -1216,7 +1232,14 @@ fn atomic_android_write(root: &Path, writes: &[GeneratedFile]) -> Result<(), Str
         let mut rollback_errors = Vec::new();
         for (path, original) in backups[..installed].iter().rev() {
             let restored = match original {
-                Some(bytes) => fs::write(path, bytes),
+                // By a rename, like the install: the file itself may be read-only.
+                Some(bytes) => {
+                    let staged = stage.join("restored");
+                    fs::write(&staged, bytes)
+                        .and_then(|()| fs::metadata(path))
+                        .and_then(|now| fs::set_permissions(&staged, now.permissions()))
+                        .and_then(|()| fs::rename(&staged, path))
+                }
                 None => fs::remove_file(path),
             };
             if let Err(e) = restored {
@@ -1229,6 +1252,9 @@ fn atomic_android_write(root: &Path, writes: &[GeneratedFile]) -> Result<(), Str
             }
         }
         let _ = fs::remove_dir_all(&stage);
+        if rollback_errors.is_empty() {
+            return Err(format!("{error}; every file was restored"));
+        }
         return Err(format!(
             "{error}; rollback errors: {}",
             rollback_errors.join(", ")
@@ -1841,9 +1867,10 @@ mod tests {
         let root = temp_root();
         fs::create_dir_all(root.join("locked")).unwrap();
         fs::write(root.join("existing"), "original").unwrap();
+        fs::set_permissions(root.join("existing"), fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
         let before = tree(&root);
-        let result = atomic_android_write(
+        let result = atomic_write(
             &root,
             &[
                 GeneratedFile {
@@ -1863,6 +1890,8 @@ mod tests {
         fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(result.is_err());
         assert_eq!(before, tree(&root));
+        let restored = fs::metadata(root.join("existing")).unwrap().permissions();
+        assert_eq!(restored.mode() & 0o777, 0o444);
         fs::remove_dir_all(root).unwrap();
     }
 }
