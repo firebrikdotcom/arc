@@ -77,7 +77,8 @@ pub struct EsStores {
 /// `Arc<dyn ReadModelStore>`.
 ///
 /// Reads the `EVENT_INTEGRITY_*` settings and `ARC_EVENTS_APPEND_ONLY` from the process
-/// environment, and installs or removes the append-only trigger on `events` to match the latter.
+/// environment. The latter installs (`true`) or removes (`false`) the append-only trigger on
+/// `events`; unset, the trigger stays as it is.
 pub async fn build_stores(
     driver: DatabaseDriver,
     database_url: &str,
@@ -182,7 +183,8 @@ pub async fn build<A: Aggregate>(
 /// Only the driver is explicit. The SQLite and Postgres event stores still read
 /// `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` and `EVENT_INTEGRITY_SIGN_ACTOR`
 /// from the process environment; when they are unset, events are stored unsigned. They
-/// read `ARC_EVENTS_APPEND_ONLY` the same way; when it is unset, the append-only trigger is removed.
+/// read `ARC_EVENTS_APPEND_ONLY` the same way; when it is unset, the append-only
+/// trigger stays as it is.
 pub async fn build_with_driver<A: Aggregate>(
     driver: DatabaseDriver,
     database_url: &str,

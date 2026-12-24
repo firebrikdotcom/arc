@@ -431,10 +431,7 @@ async fn initialize_locked(
     if valid != Some(true) {
         rebuild_publication_index(conn).await?;
     }
-    if let Some(on) = append_only {
-        append_only::apply(conn, on, policy).await?;
-    }
-    Ok(())
+    append_only::apply(conn, append_only, policy).await
 }
 
 /// How long (50 ms) a flush waits for its `LOCK TABLE events` before giving up. A constant
@@ -1346,17 +1343,19 @@ impl PostgresEventStore {
         self
     }
 
-    /// Whether [`Self::initialize_schema`] installs (`true`) or removes (`false`) the trigger that
-    /// refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`. Without this call it leaves the
-    /// database as it is. `arc-stack` calls it with `ARC_EVENTS_APPEND_ONLY`. Appends,
+    /// Whether [`Self::initialize_schema`] installs or repairs (`true`) or removes (`false`) the
+    /// trigger that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`. With `None`, or without
+    /// this call, it leaves the database as it is, and logs a trigger that is there. `arc-stack`
+    /// calls it with `ARC_EVENTS_APPEND_ONLY`, `None` when that is not set. Appends,
     /// acknowledgements and snapshots work either way. Guide: `docs/append-only-events.md`.
     ///
     /// Only a change needs a lock on `events`. It waits for open transactions on the table in short
-    /// attempts, so appends go on meanwhile, up to the limit of the
+    /// attempts (a little longer than the server's `deadlock_timeout`, at most 10 s), so appends go
+    /// on in between, up to the limit of the
     /// [schema lock policy](Self::with_schema_lock_policy). The role needs the `TRIGGER` right on
     /// `events` to install it and must own the table to remove it; otherwise setup fails.
-    pub fn with_append_only(mut self, on: bool) -> Self {
-        self.append_only = Some(on);
+    pub fn with_append_only(mut self, on: impl Into<Option<bool>>) -> Self {
+        self.append_only = on.into();
         self
     }
 

@@ -17,9 +17,10 @@ EVENT_BUS=inprocess
 # ARC_BUSY_RETRY_ATTEMPTS=5
 # ARC_BUSY_RETRY_MAX_MS=500
 # ARC_BUSY_RETRY_BUDGET_MS=15000
-# Make the database refuse UPDATE and DELETE on the events table (off by default). Use the
-# same value for every process. See Arc append-only-events.md.
-# ARC_EVENTS_APPEND_ONLY=false
+# true makes the database refuse UPDATE and DELETE on the events table (off by default). To
+# turn it off again, set false: deleting the line leaves it on. Use the same value for every
+# process. See Arc append-only-events.md.
+# ARC_EVENTS_APPEND_ONLY=true
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24

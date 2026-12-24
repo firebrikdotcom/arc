@@ -1,11 +1,15 @@
 //! The append-only trigger on `events`, on a live Postgres (`ARC_POSTGRES_TEST_DATABASE_URL`);
 //! the tests skip when it is not set. Serial: the schema lock is one for the whole database, so
 //! starts of tests side by side would wait for each other.
+use arc_core::access_log::AccessLogPrivacy;
 use arc_core::audit::AuditMetadata;
 use arc_core::event::{Event, NewEvent};
 use arc_core::event_store::{AppendRequest, EventStore, EventStoreError, VersionCheck};
 use arc_core::snapshot::Snapshot;
-use arc_es_postgres::{PostgresEventStore, SchemaLockPolicy};
+use arc_es_postgres::{
+    PostgresAccessLogger, PostgresEventStore, PostgresReadModelStore, PostgresSessionStore,
+    SchemaLockPolicy,
+};
 use serial_test::serial;
 use sqlx_core::{query_scalar::query_scalar, raw_sql::raw_sql, sql_str::AssertSqlSafe};
 use sqlx_postgres::PgPool;
@@ -52,8 +56,8 @@ impl Pg {
         store.with_publication_grace(Duration::ZERO)
     }
 
-    /// What a server does at its start with the setting on or off.
-    async fn start(&self, on: bool) -> PostgresEventStore {
+    /// What a server does at its start with the setting on, off or (`None`) not set.
+    async fn start(&self, on: impl Into<Option<bool>>) -> PostgresEventStore {
         let store = self.store().await.with_append_only(on);
         store.initialize_schema().await.unwrap();
         store
@@ -175,6 +179,32 @@ async fn append_only_is_off_by_default() {
     db.start(true).await;
     store.initialize_schema().await.unwrap();
     assert_eq!(db.triggers().await, 1);
+}
+
+/// Not set means: never install, never remove. So one process that has it on is enough, whatever
+/// the order of the starts.
+#[tokio::test]
+#[serial]
+async fn an_unset_setting_leaves_the_trigger_as_it_is() {
+    let Some(db) = Pg::new().await else { return };
+    for (setting, triggers) in [
+        (None, 0),
+        (Some(true), 1),
+        (None, 1),
+        (Some(true), 1),
+        (Some(false), 0),
+        (None, 0),
+    ] {
+        db.start(setting).await;
+        let state = (db.triggers().await, db.functions().await);
+        assert_eq!(state, (triggers, triggers), "{setting:?}");
+    }
+    // It repairs nothing either.
+    db.start(true).await;
+    db.exec("ALTER TABLE events DISABLE TRIGGER arc_events_append_only")
+        .await;
+    db.start(None).await;
+    assert_eq!((db.triggers().await, db.functions().await), (0, 1));
 }
 
 #[tokio::test]
@@ -381,8 +411,9 @@ async fn concurrent_starts_install_one_trigger() {
 #[serial]
 async fn matching_state_takes_no_table_lock() {
     let Some(db) = Pg::new().await else { return };
-    for on in [false, true] {
-        append(&db.start(on).await, if on { "b" } else { "a" }, 1).await;
+    // Off, on, and not set while the trigger is there.
+    for (n, on) in [Some(false), Some(true), None].into_iter().enumerate() {
+        append(&db.start(on).await, &format!("a{n}"), 1).await;
         // The strongest lock that an append takes, and one stronger than any reader's.
         for lock in ["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] {
             let mut writer = db.admin.begin().await.unwrap();
@@ -393,7 +424,7 @@ async fn matching_state_takes_no_table_lock() {
                 .unwrap();
             let start = tokio::time::timeout(Duration::from_secs(5), db.start(on)).await;
             writer.rollback().await.unwrap();
-            assert!(start.is_ok(), "on={on}: the start waited behind {lock}");
+            assert!(start.is_ok(), "{on:?}: the start waited behind {lock}");
         }
     }
 }
@@ -419,6 +450,11 @@ async fn a_change_waits_for_open_writers_and_lets_appends_through() {
         .to_string();
     assert!(error.contains("ARC_EVENTS_APPEND_ONLY=true"), "{error}");
     assert!(error.contains("lock on events"), "{error}");
+    assert!(
+        error.contains("query \"LOCK TABLE events IN ROW"),
+        "{error}"
+    );
+    assert!(error.contains("such as VACUUM"), "{error}");
 
     let store = db.store().await.with_append_only(true);
     let start = tokio::spawn(async move { store.initialize_schema().await });
@@ -439,6 +475,107 @@ async fn a_change_waits_for_open_writers_and_lets_appends_through() {
     db.refused("DELETE FROM events").await;
 }
 
+/// Postgres cancels an autovacuum that blocks a start only after `deadlock_timeout`, so one attempt
+/// has to last longer than that, whatever the server's value is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_attempt_outlasts_the_servers_deadlock_timeout() {
+    let Some(db) = Pg::new().await else { return };
+    db.start(false).await;
+    let mut writer = db.admin.begin().await.unwrap();
+    raw_sql("LOCK TABLE events IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let store = PostgresEventStore::new(&db.url("%20-cdeadlock_timeout%3D2500ms"))
+        .await
+        .unwrap()
+        .with_append_only(true)
+        .with_schema_lock_policy(
+            // Over after the first attempt.
+            SchemaLockPolicy::default().with_timeout(Some(Duration::from_millis(1))),
+        );
+    let started = Instant::now();
+    store.initialize_schema().await.unwrap_err();
+    let waited = started.elapsed();
+    writer.rollback().await.unwrap();
+    assert!(waited > Duration::from_millis(2900), "{waited:?}");
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+}
+
+/// The same with a real autovacuum, made slow enough to run for minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+#[ignore = "waits for the server's next autovacuum, up to autovacuum_naptime (1 minute)"]
+async fn a_start_does_not_wait_for_an_autovacuum() {
+    let Some(db) = Pg::new().await else { return };
+    db.start(false).await;
+    for on in [true, false] {
+        db.exec(
+            "ALTER TABLE events SET (autovacuum_vacuum_threshold = 1, \
+             autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_cost_delay = 100, \
+             autovacuum_vacuum_cost_limit = 1, autovacuum_analyze_threshold = 1000000000); \
+             INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, \
+             payload, \"timestamp\") SELECT gen_random_uuid(), 'Old', gen_random_uuid(), 1, 'E', \
+             '{}', 0 FROM generate_series(1, 20000)",
+        )
+        .await;
+        if on {
+            db.exec("DELETE FROM events").await;
+        } else {
+            // Dead rows without a DELETE, which the trigger refuses.
+            let mut tx = db.admin.begin().await.unwrap();
+            raw_sql(
+                "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, \
+                 event_type, payload, \"timestamp\") SELECT gen_random_uuid(), 'Old', \
+                 gen_random_uuid(), 1, 'E', '{}', 0 FROM generate_series(1, 20000)",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.rollback().await.unwrap();
+        }
+        let workers = "pg_locks l JOIN pg_stat_activity a USING (pid) \
+                       WHERE l.relation = 'events'::regclass \
+                       AND a.backend_type = 'autovacuum worker'";
+        let waiting = Instant::now();
+        while db.count(workers).await == 0 {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(150),
+                "no autovacuum"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let start = tokio::time::timeout(Duration::from_secs(15), db.start(on)).await;
+        assert!(
+            start.is_ok(),
+            "on={on}: the start waited for the autovacuum"
+        );
+        assert_eq!(db.triggers().await, i64::from(on));
+    }
+}
+
+/// A routine of that name that Arc did not create, and cannot replace.
+#[tokio::test]
+#[serial]
+async fn another_function_with_the_name_gets_a_clear_error() {
+    let Some(db) = Pg::new().await else { return };
+    for other in [
+        "FUNCTION arc_events_append_only() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "PROCEDURE arc_events_append_only() LANGUAGE sql AS 'SELECT 1'",
+    ] {
+        db.exec(&format!("CREATE {other}")).await;
+        let store = db.store().await.with_append_only(true);
+        let error = store.initialize_schema().await.unwrap_err().to_string();
+        assert!(error.contains("ARC_EVENTS_APPEND_ONLY=true"), "{error}");
+        assert!(error.contains("rename it (ALTER ROUTINE"), "{error}");
+        db.exec("ALTER ROUTINE arc_events_append_only() RENAME TO mine; DROP ROUTINE mine")
+            .await;
+    }
+    db.start(true).await;
+    assert_eq!(db.triggers().await, 1);
+}
+
 /// A role that may use the tables but not change them: starting fails and says why.
 #[tokio::test]
 #[serial]
@@ -453,7 +590,7 @@ async fn a_role_without_rights_gets_a_clear_error() {
          GRANT USAGE ON ALL SEQUENCES IN SCHEMA \"{schema}\" TO {role}"
     ))
     .await;
-    let start = async |on: bool| {
+    let start = async |on: Option<bool>| {
         let store = PostgresEventStore::new(&db.url(&format!("%20-crole%3D{role}")))
             .await
             .unwrap()
@@ -462,11 +599,12 @@ async fn a_role_without_rights_gets_a_clear_error() {
         store.pool().close().await;
         result.map_err(|error| error.to_string())
     };
-    let install = start(true).await;
-    let nothing_to_remove = start(false).await;
+    let install = start(Some(true)).await;
+    let nothing_to_remove = start(Some(false)).await;
     db.start(true).await;
-    let already_there = start(true).await;
-    let remove = start(false).await;
+    let already_there = start(Some(true)).await;
+    let remove = start(Some(false)).await;
+    let unset = start(None).await;
     let left = db.triggers().await;
     db.exec(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
         .await;
@@ -480,7 +618,124 @@ async fn a_role_without_rights_gets_a_clear_error() {
     assert!(remove.contains("Only the owner"), "{remove}");
     nothing_to_remove.unwrap();
     already_there.unwrap();
+    unset.unwrap();
     assert_eq!(left, 1);
+}
+
+/// The guide's steps for an app role that does not own `events`, with its own SQL.
+#[tokio::test]
+#[serial]
+async fn the_documented_app_role_works_and_cannot_change_events() {
+    let guide = include_str!("../../../docs/append-only-events.md");
+    let section = guide.split("\n## A role that does not own").nth(1).unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    let blocks: Vec<_> = section
+        .split("```sql")
+        .skip(1)
+        .map(|block| block.split("```").next().unwrap())
+        .collect();
+    let [create_role, hand_over, maintain, check] = blocks[..] else {
+        panic!("{} SQL blocks", blocks.len());
+    };
+    let Some(db) = Pg::new().await else { return };
+    let version: i32 = query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let (owner, app) = (format!("arc_owner_{id}"), format!("arc_app_{id}"));
+    let adapt = |sql: &str| {
+        sql.replace("arc_owner", &owner)
+            .replace("arc_app", &app)
+            .replace("public", &format!("\"{}\"", db.schema))
+    };
+    let url = |role: &str| db.url(&format!("%20-crole%3D{role}"));
+    let start = async |role: &str, on: Option<bool>| {
+        let store = PostgresEventStore::new(&url(role)).await.unwrap();
+        let store = store
+            .with_publication_grace(Duration::ZERO)
+            .with_append_only(on);
+        store.initialize_schema().await.map(|()| store)
+    };
+    let other_tables = async |role: &str| {
+        let url = url(role);
+        let views = PostgresReadModelStore::new(&url).await.unwrap();
+        views.initialize_schema().await.unwrap();
+        let sessions = PostgresSessionStore::new(&url).await.unwrap();
+        sessions.initialize_schema().await.unwrap();
+        let log = PostgresAccessLogger::with_pool(
+            PgPool::connect(&url).await.unwrap(),
+            AccessLogPrivacy::default(),
+        );
+        log.initialize_schema().await.unwrap();
+    };
+
+    db.exec(&format!("CREATE ROLE {owner} LOGIN")).await;
+    db.exec(&adapt(create_role)).await;
+    let owned = start(&owner, Some(true)).await.unwrap();
+    other_tables(&owner).await;
+    run(owned.pool(), &adapt(hand_over)).await;
+
+    let mut sequence = 0;
+    let mut work = async |store: &PostgresEventStore| {
+        sequence += 1;
+        let request = request("a", sequence, true);
+        let event_id = request.events[0].event_id;
+        store.append_request(request).await.unwrap();
+        store.acknowledge_publications(&[event_id]).await.unwrap();
+        store.flush_publication_cursor().await
+    };
+    // Without the UPDATE right, the cursor cannot move.
+    db.exec(&format!("REVOKE UPDATE ON events FROM {app}"))
+        .await;
+    let store = start(&app, Some(true)).await.unwrap();
+    let error = work(&store).await.unwrap_err().to_string();
+    assert!(error.contains("permission denied"), "{error}");
+
+    let mut grants = vec![hand_over.to_string()];
+    if version >= 170_000 {
+        grants.push(format!("{hand_over}; {maintain}"));
+    }
+    for grant in grants {
+        run(
+            owned.pool(),
+            &format!("REVOKE ALL ON events FROM {app}; {}", adapt(&grant)),
+        )
+        .await;
+        for on in [Some(true), None] {
+            let store = start(&app, on).await.unwrap();
+            other_tables(&app).await;
+            work(&store).await.unwrap();
+            assert_eq!(db.count("event_publication_acks").await, 0);
+            for sql in check.split(';').filter(|sql| !sql.trim().is_empty()) {
+                let error = raw_sql(AssertSqlSafe(sql.to_string()))
+                    .execute(store.pool())
+                    .await
+                    .expect_err(sql);
+                let error = error.to_string();
+                assert!(
+                    error.contains(REFUSED)
+                        || error.contains("permission denied for table events")
+                        || error.contains("must be owner of table events"),
+                    "{sql}: {error}"
+                );
+            }
+        }
+        assert!(start(&app, Some(false)).await.is_err());
+
+        // An upgrade that changes `events` and adds a table: the owner's work.
+        db.exec("DROP INDEX idx_events_type_id; DROP TABLE snapshots")
+            .await;
+        assert!(start(&app, Some(true)).await.is_err());
+        let owned = start(&owner, Some(true)).await.unwrap();
+        other_tables(&owner).await;
+        run(owned.pool(), &adapt(hand_over)).await;
+    }
+    assert_eq!((db.triggers().await, db.functions().await), (1, 1));
+    db.exec(&format!(
+        "DROP OWNED BY {app}, {owner}; DROP ROLE {app}, {owner}"
+    ))
+    .await;
 }
 
 /// The first schema of the search path that exists, like `"$user", public`. Another `events` in
@@ -549,16 +804,30 @@ impl tracing::Subscriber for Log {
 
 #[tokio::test]
 #[serial]
-async fn only_a_change_is_logged() {
+async fn changes_and_a_trigger_that_stays_are_logged() {
     let Some(db) = Pg::new().await else { return };
     // For the whole process: the tests beside this one would switch off a local one.
     tracing::subscriber::set_global_default(Log).unwrap();
     for (on, expected) in [
-        (false, None),
-        (true, Some("INFO ARC_EVENTS_APPEND_ONLY is on: installed")),
-        (true, None),
-        (false, Some("WARN ARC_EVENTS_APPEND_ONLY is off: removed")),
-        (false, None),
+        (None, None),
+        (Some(false), None),
+        (
+            Some(true),
+            Some("INFO ARC_EVENTS_APPEND_ONLY is true: installed"),
+        ),
+        (Some(true), None),
+        (
+            None,
+            Some("INFO ARC_EVENTS_APPEND_ONLY is not set, and the trigger"),
+        ),
+        // Once in a process: a server sets its stores up for every aggregate type.
+        (None, None),
+        (
+            Some(false),
+            Some("WARN ARC_EVENTS_APPEND_ONLY is false: removed"),
+        ),
+        (Some(false), None),
+        (None, None),
     ] {
         db.start(on).await;
         let lines = LINES.take();
@@ -583,12 +852,14 @@ async fn the_documented_sql_matches() {
     let Some(db) = Pg::new().await else { return };
     db.start(false).await;
     db.exec(sql).await;
+    // `events` also has the internal triggers of the foreign keys to it.
     let versions = "pg_proc p JOIN pg_trigger t ON t.tgfoid = p.oid \
-                    WHERE t.tgrelid = 'events'::regclass \
+                    WHERE t.tgrelid = 'events'::regclass AND t.tgname = 'arc_events_append_only' \
                     AND p.xmin::text || '/' || t.xmin::text = ";
     let state: String = query_scalar(
         "SELECT p.xmin::text || '/' || t.xmin::text FROM pg_proc p \
-         JOIN pg_trigger t ON t.tgfoid = p.oid WHERE t.tgrelid = 'events'::regclass",
+         JOIN pg_trigger t ON t.tgfoid = p.oid WHERE t.tgrelid = 'events'::regclass \
+         AND t.tgname = 'arc_events_append_only'",
     )
     .fetch_one(&db.admin)
     .await

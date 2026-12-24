@@ -374,18 +374,23 @@ pub(crate) fn event_integrity() -> io::Result<Option<(Vec<u8>, String, bool)>> {
     }
 }
 
-/// Whether the database refuses `UPDATE` and `DELETE` on `events`: `ARC_EVENTS_APPEND_ONLY`,
-/// `false` when unset. Building the stores installs or removes the trigger to match. Guide:
-/// `docs/append-only-events.md`.
+/// Whether the database refuses `UPDATE` and `DELETE` on `events`: `ARC_EVENTS_APPEND_ONLY`.
+/// Building the stores installs or repairs the trigger for `true` and removes it for `false`.
+/// `None`, when the variable is unset or empty, leaves the database as it is: it never installs
+/// the trigger, and does not turn off one that is there. Guide: `docs/append-only-events.md`.
 ///
 /// # Errors
 ///
 /// A value other than `true`, `false`, `1` or `0`.
-pub fn events_append_only() -> io::Result<bool> {
+pub fn events_append_only() -> io::Result<Option<bool>> {
     const NAME: &str = "ARC_EVENTS_APPEND_ONLY";
     let value = env::var_os(NAME).map(|value| value.to_string_lossy().into_owned());
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
     // The same values as every other on/off setting of the event store.
-    parse_sign_actor(NAME, value.as_deref())
+    parse_sign_actor(NAME, Some(&value))
+        .map(Some)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 

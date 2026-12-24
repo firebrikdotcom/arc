@@ -29,7 +29,8 @@ impl Drop for Setting {
 }
 
 /// One start after another on the same database, as an operator changes the setting: each start
-/// appends an event, and `run` (a statement from outside Arc) is refused only while it is on.
+/// appends an event, and `run` (a statement from outside Arc) is refused only while the trigger
+/// is there.
 async fn follows_the_setting(
     driver: DatabaseDriver,
     url: &str,
@@ -39,9 +40,13 @@ async fn follows_the_setting(
         (None, false),
         (Some("true"), true),
         (Some("1"), true),
+        // Deleting the line does not turn it off.
+        (None, true),
         (Some("false"), false),
-        (Some("true"), true),
         (None, false),
+        (Some("true"), true),
+        (Some(""), true),
+        (Some("0"), false),
     ];
     for (n, (value, on)) in starts.into_iter().enumerate() {
         let _setting = Setting::new(value);
@@ -91,13 +96,18 @@ async fn a_wrong_value_refuses_to_start(driver: DatabaseDriver, url: &str) {
 
 #[test]
 #[serial]
-fn append_only_defaults_to_off() {
-    let _setting = Setting::new(None);
-    assert!(!events_append_only().unwrap());
-    let _setting = Setting::new(Some(" "));
-    assert!(!events_append_only().unwrap());
-    let _setting = Setting::new(Some("TRUE"));
-    assert!(events_append_only().unwrap());
+fn append_only_unset_is_not_false() {
+    for (value, expected) in [
+        (None, None),
+        (Some(" "), None),
+        (Some("TRUE"), Some(true)),
+        (Some("1"), Some(true)),
+        (Some("False"), Some(false)),
+        (Some("0"), Some(false)),
+    ] {
+        let _setting = Setting::new(value);
+        assert_eq!(events_append_only().unwrap(), expected, "{value:?}");
+    }
 }
 
 #[cfg(feature = "sqlite")]

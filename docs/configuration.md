@@ -15,7 +15,7 @@ EVENT_BUS=inprocess
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
-RUST_LOG=my_app=info,arc_web=info,actix_web=info
+RUST_LOG=my_app=info,arc_web=info,arc_es=info,actix_web=info
 ```
 
 The `generate-me` placeholders appear only in `.env.example`; `make setup` replaces them in `.env`.
@@ -208,10 +208,11 @@ Off by default. Makes the database refuse to change or delete a saved event. See
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ARC_EVENTS_APPEND_ONLY` | `false` | `true` refuses `UPDATE` and `DELETE` on `events` (and `TRUNCATE` on PostgreSQL) with a trigger; `false` removes the trigger at the next start |
+| `ARC_EVENTS_APPEND_ONLY` | not set | `true` installs a trigger at start that refuses `UPDATE` and `DELETE` on `events` (and `TRUNCATE` on PostgreSQL); `false` removes it at start; not set or empty changes nothing |
 
-Give every process of the application the same value: the last one that starts decides. Another value
-than `true`, `false`, `1` or `0` stops startup.
+Deleting the line does **not** turn it off: the trigger stays until a process starts with `false`. Give
+every process of the application the same value: between `true` and `false`, the last one that starts
+decides. Another value than `true`, `false`, `1` or `0` stops startup.
 
 ## Access log
 

@@ -79,8 +79,8 @@ DROP TRIGGER IF EXISTS arc_events_no_delete;
 ```
 
 On PostgreSQL, `initialize_schema()` puts `ALTER TABLE events DISABLE TRIGGER arc_events_append_only` and
-`ENABLE TRIGGER` around such a statement, in one transaction, when the trigger exists. The next start puts
-the SQLite triggers back. Statements that change the table itself (`ALTER`, `DROP`) need nothing.
+`ENABLE TRIGGER` around such a statement, in one transaction, when the trigger exists. The next start with
+the setting on puts the SQLite triggers back. Statements that change the table itself (`ALTER`, `DROP`) need nothing.
 `crates/arc-stack/tests/migration_rules.rs` checks the SQLite files.
 
 ## HTTP error mapping
