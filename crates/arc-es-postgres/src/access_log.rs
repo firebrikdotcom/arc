@@ -220,7 +220,9 @@ impl PostgresAccessLogger {
     }
 
     /// Build a logger from an existing pool. Its acquire timeout takes the
-    /// place of `busy_timeout`; the logger sets no `statement_timeout`.
+    /// place of `busy_timeout`. Set a `statement_timeout` on the pool's
+    /// connections yourself, as [`open`](Self::open) does: without one, a
+    /// search that times out here keeps running in Postgres.
     pub fn with_pool(pool: PgPool, privacy: AccessLogPrivacy) -> Self {
         let options = pool.options();
         let limited = (options.get_max_connections() / 2).max(1);
@@ -254,14 +256,7 @@ impl PostgresAccessLogger {
         self.run(PREPARE, Slot::Any, limit, |conn| {
             Box::pin(async move {
                 let mut tx = conn.begin().await?;
-                // Several servers can start together and wait for each other here.
-                sqlx::query("SET LOCAL statement_timeout = '30s'")
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                    .bind(SCHEMA_LOCK)
-                    .execute(&mut *tx)
-                    .await?;
+                lock_schema(&mut tx).await?;
                 let exists: bool = sqlx::query_scalar(SCHEMA_EXISTS)
                     .fetch_one(&mut *tx)
                     .await?;
@@ -368,6 +363,24 @@ impl PostgresAccessLogger {
             timeout: self.timeout,
         })
     }
+}
+
+/// Take the lock that lets one server at a time create the table. Several
+/// servers can start together and wait for each other here.
+async fn lock_schema(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    // A server cut off while it holds the lock must not keep the others from
+    // starting until TCP gives up, so Postgres ends its idle transaction.
+    sqlx::raw_sql(
+        "SET LOCAL statement_timeout = '30s'; \
+         SET LOCAL idle_in_transaction_session_timeout = '3s'",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SCHEMA_LOCK)
+        .execute(conn)
+        .await
+        .map(drop)
 }
 
 /// What [`read_row`] needs.
@@ -725,6 +738,24 @@ mod tests {
 
     /// A server that starts must not wait for, or hold up, writers of the
     /// others: the DDL is skipped when the table is complete.
+    #[tokio::test]
+    async fn a_server_cut_off_during_startup_does_not_stop_the_others() {
+        let Some(test) = Isolated::new().await else {
+            return;
+        };
+        let cut_off = PostgresAccessLogger::open(&test.url, AccessLogPrivacy::default(), TIMEOUT)
+            .await
+            .unwrap();
+        let mut tx = cut_off.pool.begin().await.unwrap();
+        lock_schema(&mut tx).await.unwrap();
+        // The first server says nothing more, and its connection stays open.
+        tokio::time::timeout(Duration::from_secs(10), test.logger())
+            .await
+            .expect("a second server starts although the first one holds the lock");
+        drop(tx);
+        test.finish().await;
+    }
+
     #[tokio::test]
     async fn initialization_does_not_block_behind_writers() {
         let Some(test) = Isolated::new().await else {
