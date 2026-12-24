@@ -186,6 +186,16 @@ adds a short wait to the commits that overlap it, so raise `ARC_PROJECTIONS_CATC
 the log is large enough that a pass takes a noticeable share of the interval. PostgreSQL reads
 never block writers.
 
+## Sign the actor
+
+## Append-only events table
+
+## Access log
+
+## Forgettable payloads
+
+## Block changes to your own roles
+
 ## Projection names
 
 A projection's name (`Projector::name()`) is its checkpoint identity. `arc serve` fails at

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Duplicate events
+
+### Several aggregates in one transaction
+
+### Signing the actor
+
+### Append-only events table
+
+### Access log in PostgreSQL
+
+### Forgettable payloads
+
+### Android and offline work
+
+### Roles for reading and changing
+
+### Role history
+
 ## 0.13.0 - 2026-12-22
 
 A breaking release for `arc-laravel` apps: `arc-laravel` now requires Laravel for Rust 0.4.0

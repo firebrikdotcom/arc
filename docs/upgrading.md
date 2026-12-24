@@ -80,6 +80,26 @@ generated file is stale — the message names the offending path. Re-generate or
 revert the edit rather than working around it; hand-edits to Arc-owned files
 void the upgrade promise.
 
+## To the next release
+
+### Duplicate events
+
+### Several aggregates in one transaction
+
+### Signing the actor
+
+### Append-only events table
+
+### Access log in PostgreSQL
+
+### Forgettable payloads
+
+### Android and offline work
+
+### Roles for reading and changing
+
+### Role history
+
 ## Compatibility notes
 
 The `arc-web::helpers::es_stack` and related public config paths remain
