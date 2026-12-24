@@ -37,6 +37,7 @@
   * [Idle Timeout](idle-timeout.md)
   * [Session Revocation](session-revocation.md)
   * [Integrity Chain](integrity-chain.md)
+  * [Append-only Events](append-only-events.md)
 
 * Operations
   * [Postgres Setup](postgres-setup.md)

@@ -17,12 +17,16 @@ EVENT_BUS=inprocess
 # ARC_BUSY_RETRY_ATTEMPTS=5
 # ARC_BUSY_RETRY_MAX_MS=500
 # ARC_BUSY_RETRY_BUDGET_MS=15000
+# true makes the database refuse UPDATE and DELETE on the events table (off by default). To
+# turn it off again, set false: deleting the line leaves it on. Use the same value for every
+# process. See Arc append-only-events.md.
+# ARC_EVENTS_APPEND_ONLY=true
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
 # With arc-auth-db: true refuses an administrator's change to their own roles.
 # AUTH_BLOCK_OWN_ROLE_CHANGE=false
-RUST_LOG={{crate-name}}=info,arc_web=info,actix_web=info
+RUST_LOG={{crate-name}}=info,arc_web=info,arc_es=info,actix_web=info
 
 # Optional log of who read sensitive data, for handlers that call the access logger:
 # off (noop) by default. See Arc access-logging.md for the drivers and their limits.

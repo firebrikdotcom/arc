@@ -6,6 +6,11 @@ invalidates every downstream signature — the chain is tamper-evident.
 
 §164.312(c)(1) Integrity Controls.
 
+The signature **detects** a change when the event is read. It does not stop the
+change. To make the database refuse it, turn on `ARC_EVENTS_APPEND_ONLY`: see
+[Append-only events table](append-only-events.md), which also
+[compares the two](append-only-events.md#this-setting-or-integrity_signature).
+
 ## Algorithm
 
 ```
@@ -169,6 +174,8 @@ events append and load without signature enforcement.
 Existing databases need a backfill before enabling enforcement. The signature
 columns are nullable so the migration can land without rewriting historical
 events, but an enabled store intentionally rejects unsigned historical rows.
+If `ARC_EVENTS_APPEND_ONLY` is on, the database refuses the backfill: follow
+[Change events on purpose](append-only-events.md#change-events-on-purpose).
 A backfill that signs them with the actor covers the `actor_id` that the row has
 at that moment, such as `legacy-pre-hipaa`.
 

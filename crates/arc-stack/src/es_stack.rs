@@ -75,6 +75,10 @@ pub struct EsStores {
 /// Construct the event store and read-model store for the selected driver.
 /// Domain code never sees the concrete type — only `Box<dyn EventStore>` and
 /// `Arc<dyn ReadModelStore>`.
+///
+/// Reads the `EVENT_INTEGRITY_*` settings and `ARC_EVENTS_APPEND_ONLY` from the process
+/// environment. The latter installs (`true`) or removes (`false`) the append-only trigger on
+/// `events`; unset, the trigger stays as it is.
 pub async fn build_stores(
     driver: DatabaseDriver,
     database_url: &str,
@@ -102,16 +106,17 @@ async fn build_sqlite_stores(database_url: &str) -> Result<EsStores, Box<dyn std
 async fn build_sqlite_event_store(
     database_url: &str,
 ) -> Result<SqliteEventStore, Box<dyn std::error::Error>> {
-    match config::event_integrity()? {
+    let append_only = config::events_append_only()?;
+    let event_store = match config::event_integrity()? {
         Some((key, key_id, sign_actor)) => {
-            Ok(
-                SqliteEventStore::new_with_integrity_key(database_url, key, key_id)
-                    .await?
-                    .with_actor_signing(sign_actor)?,
-            )
+            SqliteEventStore::new_with_integrity_key(database_url, key, key_id)
+                .await?
+                .with_actor_signing(sign_actor)?
         }
-        None => Ok(SqliteEventStore::new(database_url).await?),
-    }
+        None => SqliteEventStore::new(database_url).await?,
+    };
+    event_store.apply_append_only(append_only).await?;
+    Ok(event_store)
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -123,6 +128,7 @@ async fn build_sqlite_stores(_database_url: &str) -> Result<EsStores, Box<dyn st
 async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn std::error::Error>> {
     use arc_es_postgres::{PostgresEventStore, PostgresReadModelStore};
 
+    let append_only = config::events_append_only()?;
     let event_store = match config::event_integrity()? {
         Some((key, key_id, sign_actor)) => {
             PostgresEventStore::new_with_integrity_key(database_url, key, key_id)
@@ -130,7 +136,8 @@ async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn s
                 .with_actor_signing(sign_actor)?
         }
         None => PostgresEventStore::new(database_url).await?,
-    };
+    }
+    .with_append_only(append_only);
     event_store.initialize_schema().await?;
 
     let read_model_store_impl = PostgresReadModelStore::new(database_url).await?;
@@ -175,7 +182,9 @@ pub async fn build<A: Aggregate>(
 ///
 /// Only the driver is explicit. The SQLite and Postgres event stores still read
 /// `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` and `EVENT_INTEGRITY_SIGN_ACTOR`
-/// from the process environment; when they are unset, events are stored unsigned.
+/// from the process environment; when they are unset, events are stored unsigned. They
+/// read `ARC_EVENTS_APPEND_ONLY` the same way; when it is unset, the append-only
+/// trigger stays as it is.
 pub async fn build_with_driver<A: Aggregate>(
     driver: DatabaseDriver,
     database_url: &str,

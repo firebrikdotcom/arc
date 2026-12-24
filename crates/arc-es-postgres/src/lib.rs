@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub use arc_core::{Deserialize, Serialize};
 
 pub mod access_log;
+mod append_only;
 pub mod read_model_store;
 mod schema_lock;
 pub mod session;
@@ -395,7 +396,13 @@ async fn ensure_aggregate_index(conn: &mut sqlx::PgConnection) -> EventStoreResu
 }
 
 /// The DDL of [`PostgresEventStore::initialize_schema`], under [`EVENTS_SCHEMA_LOCK`].
-async fn initialize_locked(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+/// `append_only` goes last: everything before it is DDL on `events` or touches other tables, which
+/// a trigger from an earlier start does not refuse.
+async fn initialize_locked(
+    conn: &mut sqlx::PgConnection,
+    append_only: Option<bool>,
+    policy: SchemaLockPolicy,
+) -> EventStoreResult<()> {
     sqlx::raw_sql(EVENTS_SCHEMA)
         .execute(&mut *conn)
         .await
@@ -424,7 +431,7 @@ async fn initialize_locked(conn: &mut sqlx::PgConnection) -> EventStoreResult<()
     if valid != Some(true) {
         rebuild_publication_index(conn).await?;
     }
-    Ok(())
+    append_only::apply(conn, append_only, policy).await
 }
 
 /// How long (50 ms) a flush waits for its `LOCK TABLE events` before giving up. A constant
@@ -904,6 +911,9 @@ pub struct PostgresEventStore {
     /// How [`Self::initialize_schema`] waits for the schema lock; `None` reads
     /// [`SCHEMA_LOCK_TIMEOUT_ENV`] when setup starts.
     schema_lock: Option<SchemaLockPolicy>,
+    /// Whether [`Self::initialize_schema`] installs or removes the append-only trigger; `None`
+    /// leaves the database as it is.
+    append_only: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -1320,6 +1330,7 @@ impl PostgresEventStore {
             grace: DEFAULT_PUBLICATION_GRACE,
             ack_flush: DEFAULT_ACK_FLUSH_INTERVAL,
             schema_lock: None,
+            append_only: None,
         }
     }
 
@@ -1329,6 +1340,22 @@ impl PostgresEventStore {
     /// limit, warning every 30 s with the session that holds the lock.
     pub fn with_schema_lock_policy(mut self, policy: SchemaLockPolicy) -> Self {
         self.schema_lock = Some(policy);
+        self
+    }
+
+    /// Whether [`Self::initialize_schema`] installs or repairs (`true`) or removes (`false`) the
+    /// trigger that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`. With `None`, or without
+    /// this call, it leaves the database as it is, and logs a trigger that is there. `arc-stack`
+    /// calls it with `ARC_EVENTS_APPEND_ONLY`, `None` when that is not set. Appends,
+    /// acknowledgements and snapshots work either way. Guide: `docs/append-only-events.md`.
+    ///
+    /// Only a change needs a lock on `events`. It waits for open transactions on the table in short
+    /// attempts (a little longer than the server's `deadlock_timeout`, at most 10 s), so appends go
+    /// on in between, up to the limit of the
+    /// [schema lock policy](Self::with_schema_lock_policy). The role needs the `TRIGGER` right on
+    /// `events` to install it and must own the table to remove it; otherwise setup fails.
+    pub fn with_append_only(mut self, on: impl Into<Option<bool>>) -> Self {
+        self.append_only = on.into();
         self
     }
 
@@ -1616,7 +1643,8 @@ impl PostgresEventStore {
     /// # Errors
     ///
     /// A database error, an invalid `ARC_SCHEMA_LOCK_TIMEOUT_SECS` (when no policy was set),
-    /// or a wait past the limit.
+    /// a wait past the limit, or an append-only trigger that this role may not change
+    /// ([`Self::with_append_only`]).
     pub async fn initialize_schema(&self) -> EventStoreResult<()> {
         let policy = match self.schema_lock {
             Some(policy) => policy,
@@ -1631,7 +1659,7 @@ impl PostgresEventStore {
         let mut conn = self.pool.acquire().await.map_err(db_error)?.detach();
         let initialized = async {
             schema_lock::acquire(&mut conn, EVENTS_SCHEMA_LOCK, policy).await?;
-            initialize_locked(&mut conn).await
+            initialize_locked(&mut conn, self.append_only, policy).await
         }
         .await;
         release_schema_lock(conn).await;

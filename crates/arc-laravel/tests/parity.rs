@@ -335,6 +335,54 @@ backend_tests! {
     }
 }
 
+backend_tests! {
+    /// An Arc process with `ARC_EVENTS_APPEND_ONLY` on shares the database.
+    #[tokio::test]
+    async fn appends_with_append_only_trigger() {
+        use arc_core::event_store::{EventStore, EventStoreError, VersionCheck};
+
+        let db = TestDb::new();
+        let app = db.configure().create();
+        migrate(&app).await;
+        if is_postgres() {
+            let arc = arc_es_postgres::PostgresEventStore::new(&db.url()).await.unwrap();
+            arc.with_append_only(true).initialize_schema().await.unwrap();
+        } else {
+            let arc = arc_es_sqlite::SqliteEventStore::new(&db.file()).await.unwrap();
+            arc.apply_append_only(true).await.unwrap();
+        }
+        // Laravel's migration of a database that has the trigger.
+        migrate(&app).await;
+        let store = app.resolve::<arc_laravel::LaravelEventStore>().await;
+        app.scope(async || {
+            let store: &dyn EventStore = &*store;
+            let event = |n| stamped_event("Account", "a", n, "Deposited", serde_json::json!({ "n": n }));
+            let first = event(1);
+            store
+                .append_to_with_publication("Account", "a", VersionCheck::New, vec![first.clone()])
+                .await
+                .unwrap();
+            store
+                .append_to_with_publication("Account", "a", VersionCheck::Expected(1), vec![event(2)])
+                .await
+                .unwrap();
+            let error = store
+                .append_to("Account", "a", VersionCheck::New, vec![first.clone()])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, EventStoreError::DuplicateEvent { .. }), "{error:?}");
+            store.acknowledge_publication(first.event_id).await.unwrap();
+            store.flush_publications().await.unwrap();
+            for sql in ["UPDATE events SET actor_id = 'x'", "DELETE FROM events"] {
+                let error = app_db().query(q(sql)).statement().await.unwrap_err();
+                assert!(error.to_string().contains("ARC_EVENTS_APPEND_ONLY"), "{error}");
+            }
+            assert_eq!(store.load_stream("Account", "a").await.unwrap().len(), 2);
+        })
+        .await;
+    }
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn diesel_writes_load_and_verify_through_the_laravel_store() {
