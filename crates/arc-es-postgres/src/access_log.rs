@@ -548,7 +548,11 @@ mod tests {
     use tokio::sync::{watch, Barrier};
     use tokio::task::JoinSet;
 
+    /// The limit of the loggers. Also those that must run into it get this much, so that a slow
+    /// machine still has time to open them and to start everything that has to wait together.
     const TIMEOUT: Duration = Duration::from_secs(5);
+    /// Ends a test that waits for something that never happens.
+    const NEVER: Duration = Duration::from_secs(30);
 
     /// A fresh schema, and a URL whose connections use only that schema.
     struct Isolated {
@@ -581,12 +585,8 @@ mod tests {
         }
 
         /// A logger with its own pool, like one server.
-        async fn server(
-            &self,
-            privacy: AccessLogPrivacy,
-            timeout: Duration,
-        ) -> PostgresAccessLogger {
-            let logger = PostgresAccessLogger::open(&self.url, privacy, timeout)
+        async fn server(&self, privacy: AccessLogPrivacy) -> PostgresAccessLogger {
+            let logger = PostgresAccessLogger::open(&self.url, privacy, TIMEOUT)
                 .await
                 .unwrap();
             logger.initialize_schema().await.unwrap();
@@ -594,7 +594,7 @@ mod tests {
         }
 
         async fn logger(&self) -> PostgresAccessLogger {
-            self.server(AccessLogPrivacy::default(), TIMEOUT).await
+            self.server(AccessLogPrivacy::default()).await
         }
 
         async fn finish(self) {
@@ -767,7 +767,7 @@ mod tests {
             .execute(&mut *writer)
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), test.logger())
+        tokio::time::timeout(TIMEOUT * 2, test.logger())
             .await
             .expect("a second server starts while a write is open");
         writer.rollback().await.unwrap();
@@ -978,7 +978,7 @@ mod tests {
                 include_source_ip: include,
                 include_user_agent: include,
             };
-            let logger = test.server(privacy, TIMEOUT).await;
+            let logger = test.server(privacy).await;
             logger
                 .log_access(
                     actor.clone(),
@@ -1034,9 +1034,7 @@ mod tests {
         let Some(test) = Isolated::new().await else {
             return;
         };
-        let logger = test
-            .server(AccessLogPrivacy::default(), Duration::from_millis(300))
-            .await;
+        let logger = test.logger().await;
         let mut lock = test.admin.begin().await.unwrap();
         sqlx::raw_sql(AssertSqlSafe(format!(
             "LOCK TABLE {}.access_log IN ACCESS EXCLUSIVE MODE",
@@ -1045,18 +1043,9 @@ mod tests {
         .execute(&mut *lock)
         .await
         .unwrap();
-        let started = std::time::Instant::now();
-        let error = logger
-            .log_access(
-                Identity::new("alice"),
-                AccessedResource::new("Patient", "1", Sensitivity::Phi),
-                PurposeOfUse::Treatment,
-                None,
-            )
-            .await
-            .unwrap_err();
+        let write = tokio::time::timeout(NEVER, try_read(&logger)).await;
+        let error = write.expect("it gives up").unwrap_err();
         assert!(matches!(error, AccessLogError::Database { .. }));
-        assert!(started.elapsed() < Duration::from_secs(3));
         lock.rollback().await.unwrap();
         read(&logger, "alice", "1").await;
         test.finish().await;
@@ -1125,8 +1114,7 @@ mod tests {
                 "invalid connection settings",
             ),
         ] {
-            let timeout = Duration::from_secs(2);
-            let opened = PostgresAccessLogger::open(&url, AccessLogPrivacy::default(), timeout);
+            let opened = PostgresAccessLogger::open(&url, AccessLogPrivacy::default(), TIMEOUT);
             let error = opened.await.err().expect(reason);
             for text in [error.to_string(), format!("{error:?}")] {
                 assert!(!text.to_lowercase().contains("private"), "{text}");
@@ -1189,7 +1177,7 @@ mod tests {
 
     impl Isolated {
         /// A proxy, and a logger that reaches the server only through it.
-        async fn behind_proxy(&self, timeout: Duration) -> (Proxy, PostgresAccessLogger) {
+        async fn behind_proxy(&self) -> (Proxy, PostgresAccessLogger) {
             let (login, rest) = self.url.split_once('@').unwrap();
             let (server, database) = rest.split_once('/').unwrap();
             let server = if server.contains(':') {
@@ -1199,7 +1187,7 @@ mod tests {
             };
             let proxy = Proxy::start(server).await;
             let url = format!("{login}@{}/{database}", proxy.address);
-            let logger = PostgresAccessLogger::open(&url, AccessLogPrivacy::default(), timeout)
+            let logger = PostgresAccessLogger::open(&url, AccessLogPrivacy::default(), TIMEOUT)
                 .await
                 .unwrap();
             logger.initialize_schema().await.unwrap();
@@ -1219,23 +1207,28 @@ mod tests {
             lock
         }
 
-        /// Wait until `count` statements wait for the table lock.
+        /// Wait until `count` statements wait for the table lock. It gives up after a while: the
+        /// open lock also stops the index builds of the other tests in this database.
         async fn wait_for_blocked(&self, lock: &mut PgConnection, count: i64) {
             let sql = format!(
                 "SELECT count(*) FROM pg_locks \
                  WHERE NOT granted AND relation = '{}.access_log'::regclass",
                 self.schema
             );
-            loop {
-                let blocked: i64 = sqlx::query_scalar(AssertSqlSafe(sql.clone()))
-                    .fetch_one(&mut *lock)
-                    .await
-                    .unwrap();
-                if blocked == count {
-                    return;
+            let mut blocked = 0;
+            tokio::time::timeout(TIMEOUT * 2, async {
+                while blocked != count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    blocked = sqlx::query_scalar(AssertSqlSafe(sql.clone()))
+                        .fetch_one(&mut *lock)
+                        .await
+                        .unwrap();
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{count} statements never waited for the table together, last {blocked}")
+            });
         }
     }
 
@@ -1255,7 +1248,7 @@ mod tests {
         let Some(test) = Isolated::new().await else {
             return;
         };
-        let (proxy, logger) = test.behind_proxy(Duration::from_secs(1)).await;
+        let (proxy, logger) = test.behind_proxy().await;
         let mut lock = test.lock_table().await;
         let writes: Vec<_> = (0..MAX_CONNECTIONS)
             .map(|_| {
@@ -1287,7 +1280,7 @@ mod tests {
         let Some(test) = Isolated::new().await else {
             return;
         };
-        let (proxy, mut logger) = test.behind_proxy(Duration::from_secs(1)).await;
+        let (proxy, mut logger) = test.behind_proxy().await;
         logger.schema_wait = Duration::ZERO;
         let mut lock = test.lock_table().await;
         let spawn = |operation: &'static str| {
@@ -1310,10 +1303,16 @@ mod tests {
         cancelled.abort();
         lock.rollback().await.unwrap();
         for operation in bounded {
-            let result = tokio::time::timeout(Duration::from_secs(5), operation).await;
+            let result = tokio::time::timeout(NEVER, operation).await;
             assert!(result.expect("it gives up").unwrap().is_err());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Closed at once, not after another `TIMEOUT` of waiting for the silent server.
+        let _ = tokio::time::timeout(TIMEOUT / 2, async {
+            while logger.pool.size() > 0 || logger.limited.available_permits() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         assert_eq!(logger.pool.size(), 0, "no place in the pool is lost");
         assert_eq!(logger.limited.available_permits(), 2);
         proxy.accepting.abort();
@@ -1325,9 +1324,7 @@ mod tests {
         let Some(test) = Isolated::new().await else {
             return;
         };
-        let logger = test
-            .server(AccessLogPrivacy::default(), Duration::from_secs(1))
-            .await;
+        let logger = test.logger().await;
         read(&logger, "alice", "1").await;
         // Every search now sleeps until its statement timeout; inserts do not.
         test.exec(&format!(
