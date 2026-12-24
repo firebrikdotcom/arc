@@ -22,6 +22,10 @@ Arc is a beta Rust framework for event-sourced applications with separate web
 and native UI adapters. Web UIs are for web deployments; Android uses the FFI
 adapter.
 
+Arc on Android stores events only in a database on the device. Arc does not sync them
+with a server or another device.
+To send offline work to a server, see [Sending offline work](docs/offline-queue.md).
+
 It uses Actix Web, Tera, SQLite or Postgres, NATS JetStream, and Benthos. Browser routes use cookie sessions; API routes use JWT bearer authentication.
 
 Version **0.13.0** is published across all fourteen Arc crates, plus `arc-laravel`; see the
@@ -50,7 +54,8 @@ show package metadata, not quality certification. Arc is licensed under
 
 For a native Android project, see [Your first Android app](docs/android.md).
 The guide documents the verified CLI, toolchain requirements, emulator flow,
-and safe in-place deployment.
+and safe in-place deployment. The app's data stays on the device: Arc does not sync it
+([Sending offline work](docs/offline-queue.md)).
 
 You do not need to clone this repository. Install the generator and create a minimal application:
 
@@ -163,9 +168,9 @@ Run `make help` for the complete command list.
 
 - `arc-core`: aggregates, commands, events, projections, sessions, audit, and integrity primitives
 - `arc-stack`: headless event-sourced stack assembly shared by adapters
-- `arc-ffi`: async native adapter runtime and shared core registry (UniFFI)
+- `arc-ffi`: async native adapter runtime and shared core registry (UniFFI); no device sync
 - `arc-es-sqlite`: SQLite event, read-model, snapshot, and session stores
-- `arc-es-postgres`: Postgres event, read-model, and snapshot stores
+- `arc-es-postgres`: Postgres event, read-model, and snapshot stores, and the shared access log
 - `arc-es-nats`: NATS JetStream event publisher
 - `arc-web`: reusable Actix runtime and framework helpers
 - `arc-web-cli`: the published package that installs the `arc new` application and resource generator
@@ -187,6 +192,7 @@ work ships in 0.9.0, published to crates.io. See
 - [Project structure](docs/project-structure.md)
 - [Testing](docs/testing.md)
 - [Event handlers](docs/event-handlers.md)
+- [Sending offline work](docs/offline-queue.md)
 - [Upgrading](docs/upgrading.md)
 - [Publishing crates](docs/publishing-crates.md)
 

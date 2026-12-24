@@ -29,6 +29,10 @@ It is intended for production deployments and multi-process Arc applications.
 - Optional `WriteGuard`: an application check that runs inside every event-store
   write transaction (see [Write Guard](#write-guard)).
 
+- `PostgresAccessLogger`: who read sensitive data, in one `access_log` table shared by every
+  server, with search by record, person and date and `purge_before` for old entries. arc-web
+  selects it with `ACCESS_LOG_DRIVER=postgres`. It has its own pool of at most four connections.
+
 ## Example
 
 ```rust

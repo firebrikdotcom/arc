@@ -210,12 +210,15 @@ async fn deposit(
   A timeout or a cancelled request around `dispatch` or `transaction` leaves the same doubt,
   without an error that says so.
   Events saved this way were not delivered. With [durable publication](#durable-publication) the
-  relay delivers them. Without it nobody does, also not when the resend answers `DuplicateEvent`,
-  so read models miss them until `ProjectionEngine::sync_all` runs.
+  relay delivers them. Without it, other event handlers never see them, and read models miss them
+  until the next catch-up: `arc serve` runs one
+  [every 60 seconds](configuration.md#periodic-projection-catch-up), other hosts call
+  `ProjectionEngine::sync_all`. A resend that answers `DuplicateEvent` delivers nothing.
 - **After `PublishFailed`** the events are saved and only their delivery failed. Do not send
   the command again with a new id.
 
 Arc does not store request ids or first answers of its own; the event is the record.
+For work done offline on a device and sent later, see [Sending offline work](offline-queue.md).
 `arc-web`'s `AppError` answers a `DuplicateEvent` with 409 and
 `{"error":"DuplicateEvent","message":"This event id is already used.","event_id":"..."}`,
 and a `CommitUnknown` with 500 and `"error":"CommitUnknown"`.

@@ -27,10 +27,12 @@ use uuid::Uuid;
 // Re-export for convenience, matching arc-es-sqlite.
 pub use arc_core::{Deserialize, Serialize};
 
+pub mod access_log;
 pub mod read_model_store;
 mod schema_lock;
 pub mod session;
 mod sqlx;
+pub use access_log::PostgresAccessLogger;
 pub use read_model_store::PostgresReadModelStore;
 pub use schema_lock::{
     SchemaLockPolicy, DEFAULT_SCHEMA_LOCK_POLL_INTERVAL, DEFAULT_SCHEMA_LOCK_WARN_INTERVAL,

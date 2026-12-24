@@ -11,6 +11,7 @@
   * [Build a Resource](resources.md)
   * [Add a UI Page](ui.md)
   * [Native Adapters](ffi.md)
+  * [Sending offline work](offline-queue.md)
   * [Laravel for Rust](laravel.md)
   * [Configuration](configuration.md)
   * [Testing](testing.md)

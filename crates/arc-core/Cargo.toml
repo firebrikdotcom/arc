@@ -38,6 +38,9 @@ test-utils = []
 # Paused clock for the retry backoff tests.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 tracing-subscriber.workspace = true
+# Runs the device SQL of docs/offline-queue.md in tests/offline_queue_guide.rs.
+diesel.workspace = true
+libsqlite3-sys.workspace = true
 
 [[test]]
 name = "projection_checkpoints"
@@ -45,4 +48,8 @@ required-features = ["test-utils"]
 
 [[test]]
 name = "command_transactions"
+required-features = ["test-utils"]
+
+[[test]]
+name = "offline_queue_guide"
 required-features = ["test-utils"]
