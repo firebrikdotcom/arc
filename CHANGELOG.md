@@ -4,6 +4,20 @@
 
 ### Duplicate events
 
+- **Breaking for exhaustive matches: new variant `EventStoreError::DuplicateEvent { event_id }`.**
+  An append with an `event_id` that is already stored, or with the same id twice, now returns it
+  instead of a generic `DatabaseError`, in the SQLite, PostgreSQL, Laravel and in-memory stores.
+  Nothing of the append is stored, and the command bus does not retry it.
+- **Behavior change:** a duplicate wins over a version conflict. Sending an already saved event
+  again with its old expected version used to be a `ConcurrencyConflict` (or `InvalidSequence`)
+  and is now a `DuplicateEvent`. An append with new ids gets the same errors as before.
+- The in-memory test store used to accept an `event_id` twice and now refuses it too.
+- `arc-web`'s `AppError` maps it to 409 with `"error": "DuplicateEvent"` and the `event_id`
+  (before: 500 "Storage error.").
+- New `arc_core::event_store::first_repeated_id` for implementations of `EventStore`.
+- New guide "Safe retries" in docs/command-bus.md: how a client can send a request again without
+  saving it twice.
+
 ### Several aggregates in one transaction
 
 ### Signing the actor

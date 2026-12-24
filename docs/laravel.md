@@ -317,6 +317,10 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
         Some(CommandBusError::AppendFailed { source: EventStoreError::ConcurrencyConflict { .. }, .. }) => {
             laravel::abort_with(409, "the account changed, try again")
         }
+        // The event id is already stored: a request sent twice.
+        Some(CommandBusError::AppendFailed { source: EventStoreError::DuplicateEvent { .. }, .. }) => {
+            laravel::abort_with(409, "this request was already saved")
+        }
         // Everything else, including a busy database that ran out of retries
         // (`arc_laravel::is_retryable`), stays a 500.
         _ => error,
@@ -327,6 +331,10 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
 Apply it to the result of `arc_laravel::transaction(..)` or of `dispatch(..)`
 (`.map_err(domain_error)`, converting a `CommandBusError` with `.into()` first). A conflict is
 never retried by Arc: whether to retry, and how often, is the client's decision.
+
+`DuplicateEvent` only happens when your commands set `event_id` themselves, so that a client can
+send a request again safely. To answer such a request like the first one, compare the stored event
+first: see [Safe retries](command-bus.md#safe-retries).
 
 ## Reacting to events
 
@@ -673,8 +681,8 @@ How it differs from SQLite:
 
 - **Appends take no lock.** The `UNIQUE (aggregate_type, aggregate_id, sequence)` constraint
   decides between two appends at one version: the loser waits for the winner's commit and gets
-  `ConcurrencyConflict` with the actual version (a duplicate `event_id` is a database error, not
-  a conflict). The insert uses `ON CONFLICT (aggregate_type, aggregate_id, sequence) DO
+  `ConcurrencyConflict` with the actual version (or `DuplicateEvent` when an `event_id` of the
+  append is already stored). The insert uses `ON CONFLICT (aggregate_type, aggregate_id, sequence) DO
   NOTHING`, so a lost race logs no error on the server. Inside `db::transaction` the append is
   a savepoint; the store rolls it back (with any earlier events of the batch) and reads the
   stream head afterwards, and your transaction goes on. Concurrent commands on one aggregate inside application transactions

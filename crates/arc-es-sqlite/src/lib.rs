@@ -13,8 +13,8 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    validate_audit_batch, AppendRequest, EventStore, EventStoreError, EventStoreResult,
-    ProjectionRead, VersionCheck,
+    first_repeated_id, validate_audit_batch, AppendRequest, EventStore, EventStoreError,
+    EventStoreResult, ProjectionRead, VersionCheck,
 };
 use arc_core::integrity::{
     open_sealed_snapshot, seal_snapshot, EventSignature, HmacSha256Chain, IntegrityChain,
@@ -334,6 +334,9 @@ impl SqliteEventStore {
 
         // Defense-in-depth: reject any event with invalid audit before touching the DB.
         validate_audit_batch(aggregate_id, &new_events)?;
+        if let Some(event_id) = first_repeated_id(&new_events) {
+            return Err(EventStoreError::DuplicateEvent { event_id });
+        }
 
         let aggregate_type_for_ledger = aggregate_type.to_string();
         // Once per process and type: make sure the cursor exists, inside the append
@@ -371,11 +374,12 @@ impl SqliteEventStore {
 
                         if let Some(expected) = version_check.version() {
                             if current_version != expected {
-                                return Err(EventStoreError::ConcurrencyConflict {
+                                let conflict = EventStoreError::ConcurrencyConflict {
                                     aggregate_id: aggregate_id.clone(),
                                     expected,
                                     actual: current_version,
-                                });
+                                };
+                                return Err(duplicate_or(conn, &new_events, conflict));
                             }
                         }
 
@@ -383,11 +387,12 @@ impl SqliteEventStore {
                             (current_version + 1..).zip(new_events.iter())
                         {
                             if event.sequence != expected_sequence {
-                                return Err(EventStoreError::InvalidSequence {
+                                let invalid = EventStoreError::InvalidSequence {
                                     aggregate_id: aggregate_id.clone(),
                                     expected: expected_sequence,
                                     actual: event.sequence,
-                                });
+                                };
+                                return Err(duplicate_or(conn, &new_events, invalid));
                             }
                         }
 
@@ -421,7 +426,7 @@ impl SqliteEventStore {
                             diesel::insert_into(events::table)
                                 .values(&record)
                                 .execute(&mut *conn)
-                                .map_err(|e| database_error(e.to_string()))?;
+                                .map_err(|e| insert_error(&e, event))?;
                             if queue_publication {
                                 // Read only: the event is pending because it sits after its
                                 // type's cursor; nothing is written for publication here.
@@ -622,6 +627,54 @@ pub(crate) fn database_error(message: String) -> EventStoreError {
     } else {
         EventStoreError::database(message)
     }
+}
+
+/// The store error for a failed insert of `event`: [`EventStoreError::DuplicateEvent`] when it
+/// hit the UNIQUE `event_id` column, which SQLite names in the message ("UNIQUE constraint
+/// failed: events.event_id"); otherwise as [`database_error`].
+fn insert_error(error: &diesel::result::Error, event: &Event) -> EventStoreError {
+    use diesel::result::{DatabaseErrorKind, Error};
+    match error {
+        Error::DatabaseError(DatabaseErrorKind::UniqueViolation, info)
+            if info.message().contains("events.event_id") =>
+        {
+            EventStoreError::DuplicateEvent {
+                event_id: event.event_id,
+            }
+        }
+        other => database_error(other.to_string()),
+    }
+}
+
+/// [`EventStoreError::DuplicateEvent`] for the first of `batch` whose id is stored, else
+/// `error`: a duplicate wins over a version conflict, because a client that resends a request
+/// usually resends its old expected version too. When the lookup itself fails, its error is
+/// returned: nobody can tell then whether the events are stored.
+fn duplicate_or(
+    conn: &mut SqliteConnection,
+    batch: &[Event],
+    error: EventStoreError,
+) -> EventStoreError {
+    // SQLite limits the bound values of one statement.
+    for part in batch.chunks(500) {
+        let ids = part.iter().map(|event| event.event_id.to_string());
+        let stored = events::table
+            .filter(events::event_id.eq_any(ids))
+            .select(events::event_id)
+            .load::<String>(conn);
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(lookup) => return database_error(lookup.to_string()),
+        };
+        let first = part
+            .iter()
+            .map(|event| event.event_id)
+            .find(|id| stored.contains(&id.to_string()));
+        if let Some(event_id) = first {
+            return EventStoreError::DuplicateEvent { event_id };
+        }
+    }
+    error
 }
 
 fn cursor_query<T>(conn: &mut SqliteConnection, query: T) -> EventStoreResult<Option<i64>>
@@ -3356,6 +3409,225 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn user_event(id: &str, sequence: i64) -> Event {
+        stamped_event("User", id, sequence, "Changed", json!({}))
+    }
+
+    fn with_id(mut event: Event, event_id: Uuid) -> Event {
+        event.event_id = event_id;
+        event
+    }
+
+    fn is_duplicate(result: &EventStoreResult<()>, id: Uuid) -> bool {
+        matches!(result, Err(EventStoreError::DuplicateEvent { event_id }) if *event_id == id)
+    }
+
+    // The `event_id` column is unique across streams.
+    #[tokio::test]
+    async fn duplicate_event_id_reports_duplicate_event() {
+        let store = setup_test_store().await;
+        let first = user_event("dup-a", 1);
+        let taken = first.event_id;
+        store
+            .append("dup-a", VersionCheck::New, vec![first])
+            .await
+            .unwrap();
+
+        let copy = with_id(user_event("dup-b", 1), taken);
+        let other_stream = store.append("dup-b", VersionCheck::New, vec![copy]).await;
+        let copy = with_id(user_event("dup-a", 2), taken);
+        let same_stream = store
+            .append("dup-a", VersionCheck::Expected(1), vec![copy])
+            .await;
+        for result in [other_stream, same_stream] {
+            assert!(is_duplicate(&result, taken), "{result:?}");
+        }
+        assert_eq!(count(&store, "SELECT COUNT(*) AS n FROM events"), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_in_batch_stores_nothing() {
+        let store = setup_test_store().await;
+        let request = |sequence: i64, events: Vec<Event>| AppendRequest {
+            aggregate_type: "User",
+            aggregate_id: "batch",
+            version_check: VersionCheck::Expected(sequence),
+            snapshot: Some(Snapshot::new(
+                "batch",
+                "User",
+                sequence + events.len() as i64,
+                json!({}),
+            )),
+            events,
+            queue_publication: true,
+        };
+        let first = user_event("batch", 1);
+        let taken = first.event_id;
+        store.append_request(request(0, vec![first])).await.unwrap();
+        let cursor = count(
+            &store,
+            "SELECT COALESCE(SUM(last_event_id), -1) AS n FROM event_publication_cursors",
+        );
+
+        // New event first, stored id second; and one new id twice.
+        let copy = with_id(user_event("batch", 3), taken);
+        let stored = store
+            .append_request(request(1, vec![user_event("batch", 2), copy]))
+            .await;
+        assert!(is_duplicate(&stored, taken), "{stored:?}");
+        let twice = user_event("batch", 2);
+        let copy = with_id(user_event("batch", 3), twice.event_id);
+        let id = twice.event_id;
+        let repeated = store.append_request(request(1, vec![twice, copy])).await;
+        assert!(is_duplicate(&repeated, id), "{repeated:?}");
+
+        assert_eq!(count(&store, "SELECT COUNT(*) AS n FROM events"), 1);
+        let cursor_after = count(
+            &store,
+            "SELECT COALESCE(SUM(last_event_id), -1) AS n FROM event_publication_cursors",
+        );
+        assert_eq!(cursor_after, cursor);
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap().len(),
+            1
+        );
+        let snapshot = store.load_snapshot_for("User", "batch").await.unwrap();
+        assert_eq!(snapshot.unwrap().version, 1);
+
+        // The stream goes on from where it was.
+        store
+            .append_request(request(1, vec![user_event("batch", 2)]))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resend_with_stale_version_reports_duplicate() {
+        let store = setup_test_store().await;
+        let sent = vec![user_event("resend", 1), user_event("resend", 2)];
+        let (first, second) = (sent[0].event_id, sent[1].event_id);
+        store
+            .append("resend", VersionCheck::New, sent.clone())
+            .await
+            .unwrap();
+
+        // The same request again (a conflict), and with `Auto` (an invalid sequence).
+        for check in [VersionCheck::New, VersionCheck::Auto] {
+            let result = store.append("resend", check, sent.clone()).await;
+            assert!(is_duplicate(&result, first), "{check:?}: {result:?}");
+        }
+        // The first stored id in batch order, not in stored order.
+        let batch = vec![
+            user_event("resend", 1),
+            with_id(user_event("resend", 2), second),
+            with_id(user_event("resend", 3), first),
+        ];
+        let result = store.append("resend", VersionCheck::New, batch).await;
+        assert!(is_duplicate(&result, second), "{result:?}");
+        assert_eq!(count(&store, "SELECT COUNT(*) AS n FROM events"), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_version_with_new_ids_stays_conflict() {
+        let store = setup_test_store().await;
+        store
+            .append("stale", VersionCheck::New, vec![user_event("stale", 1)])
+            .await
+            .unwrap();
+        let stale = store
+            .append("stale", VersionCheck::New, vec![user_event("stale", 1)])
+            .await;
+        assert!(
+            matches!(
+                stale,
+                Err(EventStoreError::ConcurrencyConflict {
+                    expected: 0,
+                    actual: 1,
+                    ..
+                })
+            ),
+            "{stale:?}"
+        );
+        let gap = store
+            .append(
+                "stale",
+                VersionCheck::Expected(1),
+                vec![user_event("stale", 3)],
+            )
+            .await;
+        assert!(
+            matches!(
+                gap,
+                Err(EventStoreError::InvalidSequence {
+                    expected: 2,
+                    actual: 3,
+                    ..
+                })
+            ),
+            "{gap:?}"
+        );
+    }
+
+    // The same request sent twice at once: one is stored, the other hears that it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn simultaneous_duplicate_requests_store_one() {
+        let store = setup_test_store().await;
+        for round in 0..20 {
+            let id = format!("twice-{round}");
+            let event = user_event(&id, 1);
+            let send = || {
+                let (store, id, event) = (store.clone(), id.clone(), event.clone());
+                tokio::spawn(async move { store.append(&id, VersionCheck::New, vec![event]).await })
+            };
+            let (one, two) = (send(), send());
+            let results = [one.await.unwrap(), two.await.unwrap()];
+            assert_eq!(
+                results.iter().filter(|r| r.is_ok()).count(),
+                1,
+                "{results:?}"
+            );
+            assert!(
+                results.iter().any(|r| is_duplicate(r, event.event_id)),
+                "{results:?}"
+            );
+        }
+    }
+
+    // Only the `event_id` constraint is a duplicate event.
+    #[tokio::test]
+    async fn other_unique_violations_are_not_duplicate_events() {
+        let store = setup_test_store().await;
+        diesel::sql_query("CREATE UNIQUE INDEX one_per_type ON events (event_type)")
+            .execute(&mut *store.pool.get().unwrap())
+            .unwrap();
+        store
+            .append("a", VersionCheck::New, vec![user_event("a", 1)])
+            .await
+            .unwrap();
+        let result = store
+            .append("b", VersionCheck::New, vec![user_event("b", 1)])
+            .await;
+        assert!(
+            matches!(result, Err(EventStoreError::DatabaseError { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_table_stays_database_error() {
+        let store = setup_test_store().await;
+        diesel::sql_query("DROP TABLE events")
+            .execute(&mut *store.pool.get().unwrap())
+            .unwrap();
+        let result = store
+            .append("gone", VersionCheck::New, vec![user_event("gone", 1)])
+            .await;
+        assert!(
+            matches!(result, Err(EventStoreError::DatabaseError { .. })),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

@@ -48,7 +48,8 @@ again: it reloads the aggregate, calls `handle` again, and appends again.
 `CommandBusError::is_transient()` tells whether an error is of this kind.
 
 - A `ConcurrencyConflict` is never retried (the command was decided on a stale
-  version), nor are handler, audit or delivery errors.
+  version), nor are a `DuplicateEvent` (see [Safe retries](#safe-retries)) and
+  handler, audit or delivery errors.
 - Events are delivered once: a transient error only happens before the append
   commits, and delivery runs after it.
 - `handle` can run more than once for one dispatch, so keep it free of side
@@ -93,6 +94,111 @@ pause panics: build the runtime with timers or use `RetryPolicy::disabled()`.
 `false` inside an open Laravel transaction, so even a plain `CommandBus` on it
 never retries there) and an optional `CommandBus::with_retry_guard(fn() -> bool)`
 that lets a wrapper veto a retry.
+
+## Safe retries
+
+A client that gets no answer (a timeout, a lost connection) cannot tell whether its
+request was saved, so it sends the request again. To make that safe, let the client
+name the event:
+
+1. The client creates a random UUID for the request once, and sends the same one with
+   every retry of that request.
+2. `handle` uses it as the event's `event_id`.
+3. The store keeps each `event_id` once, across all streams. When it is already stored,
+   the append stores nothing and returns `EventStoreError::DuplicateEvent { event_id }`,
+   also when the resent request carries an old expected version.
+4. The app loads the stored event and compares it with the request.
+
+```rust
+async fn handle(&self, command: Deposit) -> Result<Vec<Event>, AccountError> {
+    // ...the business rules...
+    let mut event = Event::new(NewEvent {
+        aggregate_type: "Account",
+        aggregate_id: &command.account_id,
+        sequence: self.version + 1,
+        event_type: "Deposited",
+        payload: json!({ "amount": command.amount }),
+    });
+    event.event_id = command.request_id; // sent by the client
+    Ok(vec![event])
+}
+```
+
+```rust
+use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
+
+enum Outcome {
+    /// Saved, now or by an earlier try of the same request.
+    Accepted,
+    /// The request id was used for something else: a bug in the client.
+    RequestIdReused,
+}
+
+async fn deposit(
+    bus: &CommandBus<Account>,
+    command: Deposit,
+    context: CommandContext,
+    actor_id: &str,
+) -> Result<Outcome, CommandBusError> {
+    let error = match bus.dispatch(command.clone(), context).await {
+        Ok(_) => return Ok(Outcome::Accepted),
+        Err(error) => error,
+    };
+    let duplicate = matches!(
+        error,
+        CommandBusError::AppendFailed { source: EventStoreError::DuplicateEvent { .. }, .. }
+    );
+    // A rule can refuse the second try because of what the first one changed.
+    let refused = matches!(error, CommandBusError::HandleFailed { .. });
+    if !duplicate && !refused {
+        return Err(error);
+    }
+
+    let stream = bus
+        .event_store()
+        .load_stream("Account", &command.account_id)
+        .await
+        .map_err(|source| CommandBusError::LoadFailed {
+            aggregate_id: command.account_id.clone(),
+            source,
+        })?;
+    match stream.iter().find(|event| event.event_id == command.request_id) {
+        Some(stored)
+            if stored.event_type == "Deposited"
+                && stored.payload == json!({ "amount": command.amount })
+                && stored.audit.actor_id == actor_id =>
+        {
+            Ok(Outcome::Accepted)
+        }
+        // Another content or actor, or (`None`) an event of another stream.
+        Some(_) => Ok(Outcome::RequestIdReused),
+        None if duplicate => Ok(Outcome::RequestIdReused),
+        // Refused, and never saved: a genuine rejection.
+        None => Err(error),
+    }
+}
+```
+
+- **Always compare.** `DuplicateEvent` says that the id is taken, not that this request
+  was saved. The same content means "already accepted": answer as for the first try. Other
+  content means that the client used one id for two requests: reject it.
+- **A rule can answer first.** The second try is decided on the state that the first one
+  changed, so `handle` may refuse it ("the account is already open") before anything is
+  appended. That is why the example also looks for the event after a `HandleFailed`.
+- **Several events from one command** each need an id that is the same on every try. Derive
+  them from the request id, for example `Uuid::new_v5(&request_id, b"1")` for the second
+  event (the `v5` feature of `uuid`). An append is all or nothing, so finding the first event
+  is enough. The same id twice in one append is a `DuplicateEvent` too, although nothing is
+  stored under it.
+- **`ConcurrencyConflict` is another answer:** none of the request's ids are stored, another
+  change came first, and the client can load the new state and decide again. If it still
+  sends the same request, it keeps the same id.
+- **After `PublishFailed`** the events are saved and only their delivery failed. Do not send
+  the command again with a new id.
+
+Arc does not store request ids or first answers of its own; the event is the record.
+`arc-web`'s `AppError` answers a `DuplicateEvent` with 409 and
+`{"error":"DuplicateEvent","message":"This event was already saved.","event_id":"..."}`.
 
 ## Delivery timing
 

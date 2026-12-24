@@ -20,7 +20,7 @@ use crate::models::Customer;
 
 /// The recommended mapping of expected domain outcomes to HTTP: an aggregate that rejects the
 /// command is a 422 with its message, a lost optimistic-concurrency race is a 409 the client can
-/// retry. Anything else (a busy database that ran out of retries, a bug) stays a 500.
+/// retry, and an event that is already stored is a 409 too. Anything else (a busy database that ran out of retries, a bug) stays a 500.
 fn domain_error(error: laravel::Error) -> laravel::Error {
     match error.downcast_ref::<CommandBusError>() {
         Some(CommandBusError::HandleFailed { message, .. }) => {
@@ -30,6 +30,10 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
             source: EventStoreError::ConcurrencyConflict { .. },
             ..
         }) => laravel::abort_with(409, "the account changed, try again"),
+        Some(CommandBusError::AppendFailed {
+            source: EventStoreError::DuplicateEvent { .. },
+            ..
+        }) => laravel::abort_with(409, "this request was already saved"),
         _ => error,
     }
 }

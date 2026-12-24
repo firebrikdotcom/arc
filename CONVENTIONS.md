@@ -79,6 +79,7 @@ mapping handle it.
 |----------------------------------------|-------------|
 | `HandleFailed`                         | 422         |
 | `AppendFailed(ConcurrencyConflict)`    | 409         |
+| `AppendFailed(DuplicateEvent)`         | 409         |
 | `LoadFailed`                           | 404         |
 | Everything else                        | 500         |
 

@@ -68,6 +68,9 @@ Laravel.
   instead of serializing; after-response delivery is ordered per stream only; the cursor moves
   only when no append is in flight (acknowledgements are still persisted); `40001`, `40P01`
   and `55P03` are `is_retryable`.
+- An `event_id` that is already stored is `EventStoreError::DuplicateEvent` (never retried, wins
+  over `ConcurrencyConflict`). To make client retries safe, see "Safe retries" in
+  `docs/command-bus.md`.
 - Integrity key: `ARC_EVENT_INTEGRITY_KEY`, falling back to arc-stack's `EVENT_INTEGRITY_KEY`.
 - Arc handlers on the inner bus are subscribed before wrapping it in `ArcLaravelEventBus::new`
   (they run after the response); handlers that must run before the response go on a second bus
