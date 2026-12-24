@@ -191,6 +191,10 @@ let widget = arc_laravel::transaction(async |_| {
 .await?;
 ```
 
+Commands on several aggregates in that closure are saved together too. The `bus.transaction` of the
+other stores ([Several aggregates in one transaction](command-bus.md#several-aggregates-in-one-transaction))
+is not available on arc-laravel's store: this one covers model writes as well.
+
 Also `arc_laravel::transaction_with_policy(policy, ..)`, `LaravelEventStore::transaction(..)`
 and `LaravelCommandBus::transaction(..)` (the bus's own policy). The free function resolves the
 `LaravelEventStore` the provider registered, so it runs on the store's connection and under its
@@ -335,6 +339,10 @@ never retried by Arc: whether to retry, and how often, is the client's decision.
 `DuplicateEvent` only happens when your commands set `event_id` themselves, so that a client can
 send a request again safely. To answer such a request like the first one, compare the stored event
 first: see [Safe retries](command-bus.md#safe-retries).
+
+When the PostgreSQL connection is lost during the commit, the events may be saved although the command
+failed. This store reports that as a plain `DatabaseError`, not as the `CommitUnknown` of the other
+stores. Do not send such a command again unless its events have fixed ids.
 
 ## Reacting to events
 

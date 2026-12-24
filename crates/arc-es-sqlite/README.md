@@ -9,7 +9,8 @@ and single-node applications.
 ## What It Provides
 
 - `SqliteEventStore`: append-only event store with optimistic concurrency. An `event_id` that is
-  already stored fails the append with `EventStoreError::DuplicateEvent`.
+  already stored fails the append with `EventStoreError::DuplicateEvent`. Supports
+  `CommandBus::transaction`: several aggregates in one database transaction, snapshots included.
 - `SqliteReadModelStore`: JSON read-model table storage for projections.
 - `SqliteSessionStore`: server-side JWT/session revocation store.
 - Snapshot persistence through the `EventStore` snapshot methods.

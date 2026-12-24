@@ -54,6 +54,7 @@
   * [ADR 0004: Android Scaffold](architecture-decisions/0004-android-scaffold.md)
   * [ADR 0005: One Database Backend](architecture-decisions/0005-single-database-backend-per-app.md)
   * [ADR 0006: Projection Checkpoints](architecture-decisions/0006-projection-checkpoints.md)
+  * [ADR 0007: Multi-aggregate Transactions](architecture-decisions/0007-multi-aggregate-transactions.md)
 
 * Help
   * [Troubleshooting](troubleshooting.md)

@@ -21,6 +21,7 @@ pub mod access_log;
 pub mod aggregate;
 pub mod audit;
 pub mod command_bus;
+pub mod command_transaction;
 pub mod delivery;
 pub mod event;
 pub mod event_bus;

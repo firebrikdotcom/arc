@@ -91,6 +91,9 @@ JSON request
 
 The aggregate is the write model. It protects invariants and produces facts. It is not an ORM row and should not be serialized directly as an HTTP response.
 
+One request that must save two aggregates together, or neither, uses `bus.transaction`: see
+[Several aggregates in one transaction](command-bus.md#several-aggregates-in-one-transaction).
+
 ## 3. Query request
 
 Request:

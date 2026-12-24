@@ -22,6 +22,11 @@
 //! An `event_id` is stored once. An append that repeats one MUST store nothing and return
 //! [`EventStoreError::DuplicateEvent`] with the first repeated id in batch order, also when
 //! the append would be a version conflict.
+//!
+//! ## Lost answers
+//!
+//! Callers take every other error of an append to mean that nothing was stored. When a store sent
+//! the commit and cannot tell its outcome, it MUST return [`EventStoreError::CommitUnknown`].
 
 use crate::audit::AuditError;
 use crate::event::Event;
@@ -133,6 +138,16 @@ pub enum EventStoreError {
     #[error("Database error: {message}")]
     Transient { message: String },
 
+    /// The commit was sent, and no answer said whether it succeeded: the connection was lost,
+    /// or the database stopped, meanwhile. Everything of the append is stored, or nothing is.
+    ///
+    /// It is never transient: running the command again could save it twice. Send the same
+    /// events (the same `event_id`s) again: a [`DuplicateEvent`](Self::DuplicateEvent) then says
+    /// that the first try was stored. Loading the stream does not settle it, because the database
+    /// can still be finishing the commit. See "Safe retries" in `docs/command-bus.md`.
+    #[error("the commit's outcome is unknown, the events may or may not be stored: {message}")]
+    CommitUnknown { message: String },
+
     #[error("Serialization error: {message}")]
     SerializationError { message: String },
 
@@ -162,6 +177,21 @@ impl EventStoreError {
         }
     }
 
+    /// A [`CommitUnknown`](Self::CommitUnknown) error: nobody knows whether the events are
+    /// stored.
+    pub fn commit_unknown(message: impl Into<String>) -> Self {
+        EventStoreError::CommitUnknown {
+            message: message.into(),
+        }
+    }
+
+    /// Whether the events may be stored although the append failed: only
+    /// [`CommitUnknown`](Self::CommitUnknown).
+    #[must_use]
+    pub fn is_commit_unknown(&self) -> bool {
+        matches!(self, EventStoreError::CommitUnknown { .. })
+    }
+
     /// Whether running the operation again can succeed: only [`Transient`](Self::Transient).
     /// A [`ConcurrencyConflict`](Self::ConcurrencyConflict) is never transient: the command
     /// was decided on a stale version and the caller must decide again. Neither is a
@@ -169,6 +199,62 @@ impl EventStoreError {
     #[must_use]
     pub fn is_transient(&self) -> bool {
         matches!(self, EventStoreError::Transient { .. })
+    }
+
+    /// The same error again (`std::io::Error` cannot be cloned).
+    pub(crate) fn replica(&self) -> Self {
+        match self {
+            Self::ConcurrencyConflict {
+                aggregate_id,
+                expected,
+                actual,
+            } => Self::ConcurrencyConflict {
+                aggregate_id: aggregate_id.clone(),
+                expected: *expected,
+                actual: *actual,
+            },
+            Self::DuplicateEvent { event_id } => Self::DuplicateEvent {
+                event_id: *event_id,
+            },
+            Self::AggregateNotFound { aggregate_id } => Self::AggregateNotFound {
+                aggregate_id: aggregate_id.clone(),
+            },
+            Self::InvalidSequence {
+                aggregate_id,
+                expected,
+                actual,
+            } => Self::InvalidSequence {
+                aggregate_id: aggregate_id.clone(),
+                expected: *expected,
+                actual: *actual,
+            },
+            Self::InvalidAudit {
+                aggregate_id,
+                event_index,
+                source,
+            } => Self::invalid_audit(aggregate_id, *event_index, source.clone()),
+            Self::InvalidStreamIdentity {
+                aggregate_id,
+                event_index,
+                field,
+            } => Self::InvalidStreamIdentity {
+                aggregate_id: aggregate_id.clone(),
+                event_index: *event_index,
+                field,
+            },
+            Self::Integrity { source } => Self::Integrity {
+                source: source.clone(),
+            },
+            Self::DatabaseError { message } => Self::database(message),
+            Self::Transient { message } => Self::transient(message),
+            Self::CommitUnknown { message } => Self::commit_unknown(message),
+            Self::SerializationError { message } => Self::serialization(message),
+            Self::IoError(error) => {
+                Self::IoError(std::io::Error::new(error.kind(), error.to_string()))
+            }
+            Self::Unsupported => Self::Unsupported,
+            Self::Other { message } => Self::other(message),
+        }
     }
 
     pub fn serialization(message: impl Into<String>) -> Self {
@@ -265,6 +351,61 @@ pub struct AppendRequest<'a> {
     /// Publish the events durably: they stay pending until acknowledged
     /// (see [`EventStore::append_to_with_publication`]).
     pub queue_publication: bool,
+}
+
+/// Why several appends in one database transaction stored nothing.
+#[derive(Debug, Error)]
+#[error("append {index} of the transaction failed: {source}")]
+pub struct BatchAppendError {
+    /// The position of the request that failed; 0 when the transaction failed as a whole (it
+    /// could not begin or commit, for example).
+    pub index: usize,
+    #[source]
+    pub source: EventStoreError,
+}
+
+impl From<EventStoreError> for BatchAppendError {
+    fn from(source: EventStoreError) -> Self {
+        Self { index: 0, source }
+    }
+}
+
+/// Where a store writes and how: see [`EventStore::transaction_scope`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct TransactionScope(String);
+
+impl TransactionScope {
+    /// A scope from everything that must be equal: the kind of store, the database and schema,
+    /// how events are signed, and any guard on writes.
+    pub fn new(identity: impl Into<String>) -> Self {
+        Self(identity.into())
+    }
+}
+
+/// Without the identity: it can hold a key's fingerprint.
+impl std::fmt::Debug for TransactionScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TransactionScope(..)")
+    }
+}
+
+/// Helper for implementations of [`EventStore::append_batch`]: [`validate_audit_batch`] for
+/// every request, and [`EventStoreError::DuplicateEvent`] when an `event_id` is in the batch
+/// twice, in one request or in two.
+pub fn validate_batch(requests: &[AppendRequest<'_>]) -> Result<(), BatchAppendError> {
+    let mut seen = HashSet::new();
+    for (index, request) in requests.iter().enumerate() {
+        let failed = |source| BatchAppendError { index, source };
+        validate_audit_batch(request.aggregate_id, &request.events).map_err(failed)?;
+        for event in &request.events {
+            if !seen.insert(event.event_id) {
+                return Err(failed(EventStoreError::DuplicateEvent {
+                    event_id: event.event_id,
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Trait for event store implementations.
@@ -376,6 +517,38 @@ pub trait EventStore: Send + Sync {
             }
         }
         Ok(())
+    }
+
+    /// Append several commands' events in one database transaction: all of `requests`, or
+    /// nothing. Used by [`CommandBus::transaction`](crate::command_bus::CommandBus::transaction).
+    ///
+    /// Requests are written in order, and events keep that order in the store. Two requests
+    /// can name the same stream; the second one's version check then counts the first one's
+    /// events. A request without events is skipped. Implementations must check with
+    /// [`validate_batch`] first, and report a stored `event_id` as
+    /// [`DuplicateEvent`](EventStoreError::DuplicateEvent) even when an earlier request is a
+    /// version conflict.
+    ///
+    /// Events with `queue_publication` become pending as in
+    /// [`append_to_with_publication`](Self::append_to_with_publication), but they may be
+    /// acknowledged through another store of the same [scope](Self::transaction_scope).
+    ///
+    /// Optional, together with [`transaction_scope`](Self::transaction_scope): the default
+    /// stores nothing and returns [`EventStoreError::Unsupported`].
+    async fn append_batch(&self, requests: Vec<AppendRequest<'_>>) -> Result<(), BatchAppendError> {
+        let _ = requests;
+        Err(EventStoreError::Unsupported.into())
+    }
+
+    /// Identifies where and how this store writes, or `None` when it does not support
+    /// [`append_batch`](Self::append_batch) (the default).
+    ///
+    /// Two stores may return equal scopes only when either of them would write the other's
+    /// events exactly as the other does: same database and tables, same signatures, same
+    /// guards. Scopes are compared while both stores are alive, so an address in memory can be
+    /// part of one.
+    async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
+        Ok(None)
     }
 
     /// Append events to the store for a specific aggregate.
@@ -555,6 +728,44 @@ mod in_memory {
         }
     }
 
+    /// Append to `store`, of the stream's `aggregate_type` or, with `None`, of the id alone.
+    fn append_in(
+        store: &mut Vec<Event>,
+        aggregate_type: Option<&str>,
+        aggregate_id: &str,
+        version_check: VersionCheck,
+        events: Vec<Event>,
+    ) -> EventStoreResult<()> {
+        reject_duplicates(store, &events)?;
+        let current_version = store
+            .iter()
+            .filter(|event| {
+                aggregate_type.is_none_or(|kind| event.aggregate_type == kind)
+                    && event.aggregate_id == aggregate_id
+            })
+            .map(|event| event.sequence)
+            .max()
+            .unwrap_or(0);
+
+        if let Some(expected) = version_check.version() {
+            if current_version != expected {
+                return Err(EventStoreError::ConcurrencyConflict {
+                    aggregate_id: aggregate_id.to_string(),
+                    expected,
+                    actual: current_version,
+                });
+            }
+        }
+
+        // Match the SQL stores, which persist whole seconds.
+        store.extend(
+            events
+                .into_iter()
+                .map(Event::with_stored_timestamp_precision),
+        );
+        Ok(())
+    }
+
     #[async_trait]
     impl EventStore for InMemoryEventStore {
         async fn append(
@@ -564,34 +775,8 @@ mod in_memory {
             events: Vec<Event>,
         ) -> EventStoreResult<()> {
             validate_audit_batch(aggregate_id, &events)?;
-
             let mut store = self.events.lock().await;
-            reject_duplicates(&store, &events)?;
-
-            let current_version = store
-                .iter()
-                .filter(|e| e.aggregate_id == aggregate_id)
-                .map(|e| e.sequence)
-                .max()
-                .unwrap_or(0);
-
-            if let Some(expected) = version_check.version() {
-                if current_version != expected {
-                    return Err(EventStoreError::ConcurrencyConflict {
-                        aggregate_id: aggregate_id.to_string(),
-                        expected,
-                        actual: current_version,
-                    });
-                }
-            }
-
-            // Match the SQL stores, which persist whole seconds.
-            store.extend(
-                events
-                    .into_iter()
-                    .map(Event::with_stored_timestamp_precision),
-            );
-            Ok(())
+            append_in(&mut store, None, aggregate_id, version_check, events)
         }
 
         async fn append_to(
@@ -603,33 +788,61 @@ mod in_memory {
         ) -> EventStoreResult<()> {
             validate_audit_batch(aggregate_id, &events)?;
             let mut store = self.events.lock().await;
-            reject_duplicates(&store, &events)?;
-            let current_version = store
-                .iter()
-                .filter(|event| {
-                    event.aggregate_type == aggregate_type && event.aggregate_id == aggregate_id
-                })
-                .map(|event| event.sequence)
-                .max()
-                .unwrap_or(0);
+            append_in(
+                &mut store,
+                Some(aggregate_type),
+                aggregate_id,
+                version_check,
+                events,
+            )
+        }
 
-            if let Some(expected) = version_check.version() {
-                if current_version != expected {
-                    return Err(EventStoreError::ConcurrencyConflict {
-                        aggregate_id: aggregate_id.to_string(),
-                        expected,
-                        actual: current_version,
-                    });
+        async fn append_batch(
+            &self,
+            requests: Vec<AppendRequest<'_>>,
+        ) -> Result<(), BatchAppendError> {
+            validate_batch(&requests)?;
+            if requests.iter().any(|request| request.queue_publication) {
+                return Err(EventStoreError::Unsupported.into());
+            }
+            let mut snapshots = Vec::new();
+            {
+                let mut store = self.events.lock().await;
+                // A stored id anywhere in the batch wins over a version conflict.
+                for (index, request) in requests.iter().enumerate() {
+                    reject_duplicates(&store, &request.events)
+                        .map_err(|source| BatchAppendError { index, source })?;
+                }
+                let before = store.len();
+                for (index, request) in requests.into_iter().enumerate() {
+                    if request.events.is_empty() {
+                        continue;
+                    }
+                    let appended = append_in(
+                        &mut store,
+                        Some(request.aggregate_type),
+                        request.aggregate_id,
+                        request.version_check,
+                        request.events,
+                    );
+                    if let Err(source) = appended {
+                        store.truncate(before);
+                        return Err(BatchAppendError { index, source });
+                    }
+                    snapshots.extend(request.snapshot);
                 }
             }
-
-            // Match the SQL stores, which persist whole seconds.
-            store.extend(
-                events
-                    .into_iter()
-                    .map(Event::with_stored_timestamp_precision),
-            );
+            for snapshot in &snapshots {
+                self.save_snapshot(snapshot).await?;
+            }
             Ok(())
+        }
+
+        async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
+            Ok(Some(TransactionScope::new(format!(
+                "memory:{:p}",
+                Arc::as_ptr(&self.events)
+            ))))
         }
 
         async fn load(&self, aggregate_id: &str) -> EventStoreResult<Vec<Event>> {

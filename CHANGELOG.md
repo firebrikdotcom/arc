@@ -20,6 +20,26 @@
 
 ### Several aggregates in one transaction
 
+- New `CommandBus::transaction`: several commands, on different aggregates and command buses, are
+  saved in one database transaction, or none of them is. Works on the SQLite, PostgreSQL and
+  in-memory stores. Projections, handlers and publication run only after the commit; a version
+  conflict or a duplicate event id on any aggregate saves nothing; a transient database error runs
+  the whole closure again. `dispatch` still saves one aggregate at a time.
+- **Breaking for exhaustive matches: new variant `EventStoreError::CommitUnknown { message }`.** The
+  connection was lost while the database was committing, so the events may or may not be stored.
+  `dispatch`, `append` and `transaction` on PostgreSQL return it instead of a `DatabaseError`, and
+  never retry it; SQLite returns it only for a disk I/O error during the commit. New
+  `is_commit_unknown()` on `EventStoreError` and `CommandBusError`. `arc-web`'s `AppError` answers it
+  with 500 and `"error": "CommitUnknown"`.
+- New optional `EventStore` methods `append_batch` and `transaction_scope`, with defaults, so custom
+  stores keep compiling (a transaction on them fails with `EventStoreError::Unsupported`). Helpers for
+  them: `event_store::{BatchAppendError, TransactionScope, validate_batch}` and
+  `integrity::signing_fingerprint`.
+- PostgreSQL: losing a race while a publication cursor is first written is now a `Transient` error,
+  which is retried, instead of a `DatabaseError`.
+- `AuditError` and `EventBusError` implement `Clone`.
+- New guide "Several aggregates in one transaction" in docs/command-bus.md, and ADR 0007.
+
 ### Signing the actor
 
 ### Append-only events table

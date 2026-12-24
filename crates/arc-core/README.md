@@ -13,6 +13,8 @@ storage adapters. It has no web framework or database dependency.
 - `EventBus`: publish/subscribe trait plus in-process implementations.
 - `Aggregate`: command handling and state reconstruction contract.
 - `CommandBus`: load aggregate, handle command, append events, publish events.
+  `CommandBus::transaction` saves the commands of several aggregates together or not at all. See
+  ADR 0007.
 - `ReadModelStore`: backend-neutral read-model persistence trait.
 - `Projector` and `ProjectionEngine`: rebuildable projections with per-aggregate checkpoints.
   `ProjectionEngine::sync_all()` is the startup entry point: it rebuilds a projection only when

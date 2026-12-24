@@ -3,12 +3,12 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    first_repeated_id, validate_audit_batch, EventStore, EventStoreError, EventStoreResult,
-    ProjectionRead, VersionCheck,
+    first_repeated_id, validate_audit_batch, validate_batch, AppendRequest, BatchAppendError,
+    EventStore, EventStoreError, EventStoreResult, ProjectionRead, TransactionScope, VersionCheck,
 };
 use arc_core::integrity::{
-    open_sealed_snapshot, seal_snapshot, EventSignature, HmacSha256Chain, IntegrityChain,
-    IntegrityError,
+    open_sealed_snapshot, seal_snapshot, signing_fingerprint, EventSignature, HmacSha256Chain,
+    IntegrityChain, IntegrityError,
 };
 use arc_core::publication::{
     FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
@@ -18,9 +18,10 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::AssertSqlSafe;
 use sqlx::Row;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 // Re-export for convenience, matching arc-es-sqlite.
@@ -243,6 +244,28 @@ fn sqlx_error(error: sqlx::Error) -> EventStoreError {
         EventStoreError::transient(error.to_string())
     } else {
         EventStoreError::database(error.to_string())
+    }
+}
+
+/// The store error for a failed `COMMIT` of an append. An error answer that ends the transaction
+/// means that nothing was stored, as in [`sqlx_error`]. Without an answer, or with one that is
+/// about the connection, the server may have committed: [`EventStoreError::CommitUnknown`].
+fn commit_error(error: sqlx::Error) -> EventStoreError {
+    let rolled_back = error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<sqlx::PgDatabaseError>())
+        // PostgreSQL never answers a commit that took effect with an `ERROR`. `FATAL` and
+        // `PANIC` end the session, at any moment, also right after the commit. Connection
+        // poolers report a lost server with class 08; 40003 is "completion unknown".
+        .is_some_and(|db| {
+            matches!(db.severity(), sqlx::PgSeverity::Error)
+                && !db.code().starts_with("08")
+                && db.code() != "40003"
+        });
+    if rolled_back {
+        sqlx_error(error)
+    } else {
+        EventStoreError::commit_unknown(error.to_string())
     }
 }
 
@@ -543,30 +566,95 @@ fn is_duplicate_event_id(error: &sqlx::Error) -> bool {
     })
 }
 
-/// [`EventStoreError::DuplicateEvent`] for the first of `events` whose id is stored, else
-/// `error`: a duplicate wins over a version conflict, because a client that resends a request
-/// usually resends its old expected version too. When the lookup itself fails, its error is
-/// returned: nobody can tell then whether the events are stored.
+/// Take a transaction-level advisory lock for every stream of `requests`, in the order of the
+/// lock keys. The keys are hashed by PostgreSQL, so every process of any version agrees on them;
+/// two streams with one key only wait for each other more than they need to.
+async fn lock_streams(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    requests: &[AppendRequest<'_>],
+) -> EventStoreResult<()> {
+    let (types, ids): (Vec<&str>, Vec<&str>) = requests
+        .iter()
+        .map(|request| (request.aggregate_type, request.aggregate_id))
+        .unzip();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(key) FROM ( \
+             SELECT DISTINCT hashtextextended(s.id, hashtextextended(s.type, \
+                 'events'::regclass::oid::bigint)) AS key \
+             FROM unnest($1::text[], $2::text[]) AS s(type, id) ORDER BY key \
+         ) AS streams",
+    )
+    .bind(types)
+    .bind(ids)
+    .execute(&mut **tx)
+    .await
+    .map(drop)
+    .map_err(sqlx_error)
+}
+
+/// The identifier PostgreSQL gave the cluster when it was created.
+const CLUSTER_ID: &str = "SELECT system_identifier::text FROM pg_control_system()";
+
+/// Whether this role may ask for [`CLUSTER_ID`] (some hosted services do not allow it).
+const CLUSTER_ID_ALLOWED: &str = "SELECT COALESCE(has_function_privilege( \
+     to_regprocedure('pg_control_system()'), 'EXECUTE'), false)";
+
+/// The database and the `events` table that `search_path` finds, on the server that answers.
+const EVENTS_IDENTITY: &str = "SELECT concat_ws('|', current_database(), \
+     to_regclass('events')::oid::text, COALESCE(host(inet_server_addr()), ''), \
+     current_setting('port'))";
+
+/// Why [`PostgresEventStore::append_in`] did not append. The transaction must be rolled back
+/// (see [`PostgresEventStore::refused`]).
+enum Refusal {
+    Failed(EventStoreError),
+    /// The stream is not where the request expects it. The transaction is still usable.
+    Stale(EventStoreError),
+    /// Another writer committed the sequence after this one `read` the stream's version.
+    LostRace {
+        read: i64,
+    },
+}
+
+impl From<EventStoreError> for Refusal {
+    fn from(error: EventStoreError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// [`EventStoreError::DuplicateEvent`] for the first event of `requests` whose id is stored,
+/// with its request's position, else `error` for the first request: a duplicate wins over a
+/// version conflict, because a client that resends a request usually resends its old expected
+/// version too. When the lookup itself fails, its error is returned: nobody can tell then
+/// whether the events are stored.
 async fn duplicate_or(
     executor: impl sqlx::PgExecutor<'_>,
-    events: &[Event],
+    requests: &[AppendRequest<'_>],
     error: EventStoreError,
-) -> EventStoreError {
-    let ids: Vec<String> = events.iter().map(|e| e.event_id.to_string()).collect();
+) -> BatchAppendError {
+    let events = || {
+        requests
+            .iter()
+            .enumerate()
+            .flat_map(|(index, request)| request.events.iter().map(move |e| (index, e.event_id)))
+    };
+    let ids: Vec<String> = events().map(|(_, id)| id.to_string()).collect();
     let stored =
         sqlx::query_scalar::<_, String>("SELECT event_id FROM events WHERE event_id = ANY($1)")
             .bind(&ids)
             .fetch_all(executor)
             .await;
     match stored {
-        Ok(stored) => events
-            .iter()
-            .map(|event| event.event_id)
-            .find(|id| stored.contains(&id.to_string()))
-            .map_or(error, |event_id| EventStoreError::DuplicateEvent {
-                event_id,
-            }),
-        Err(lookup) => sqlx_error(lookup),
+        Ok(stored) => {
+            let stored: HashSet<String> = stored.into_iter().collect();
+            events()
+                .find(|(_, id)| stored.contains(&id.to_string()))
+                .map_or(error.into(), |(index, event_id)| BatchAppendError {
+                    index,
+                    source: EventStoreError::DuplicateEvent { event_id },
+                })
+        }
+        Err(lookup) => sqlx_error(lookup).into(),
     }
 }
 
@@ -806,6 +894,8 @@ pub struct PostgresEventStore {
     integrity: Option<Arc<IntegrityConfig>>,
     write_guard: Option<Arc<dyn WriteGuard>>,
     publication: Arc<PublicationLedger>,
+    /// [`CLUSTER_ID`], empty when it may not be asked.
+    cluster_id: Arc<OnceCell<String>>,
     /// Types whose acknowledgements were persisted but whose cursor move was skipped
     /// because the `events` lock was not available; the next flush moves them.
     unmoved: Arc<Mutex<BTreeSet<String>>>,
@@ -881,8 +971,158 @@ impl PostgresEventStore {
             return Err(EventStoreError::DuplicateEvent { event_id });
         }
 
+        let inserted = self
+            .write_appends(
+                &[AppendRequest {
+                    aggregate_type,
+                    aggregate_id,
+                    version_check,
+                    events: new_events,
+                    snapshot: None,
+                    queue_publication,
+                }],
+                false,
+            )
+            .await
+            .map_err(|error| error.source)?;
+        if queue_publication {
+            for inserted in &inserted {
+                self.publication.appended(aggregate_type, inserted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Append `requests` in order in one write transaction (the write guard runs once), and
+    /// make sure in it that each type appended durably has a publication cursor. Returns each
+    /// request's inserted events, as ids and `events.id` positions.
+    ///
+    /// The ledger knows which cursors this process made sure of. `check_cursors` also looks for
+    /// them in the database: only the relay of a type's own command bus notices a missing one,
+    /// and it tells that bus's store, not this one.
+    ///
+    /// No two of these transactions can wait for each other in a circle over streams and
+    /// cursors:
+    ///
+    /// - one with several requests first takes an advisory lock per stream, in one order for
+    ///   every process, so it meets another such transaction there and not in the middle;
+    /// - a single request takes none, holds only its own stream, and after that waits for
+    ///   nothing but a cursor;
+    /// - cursors come last, in sorted order, so whoever holds one waits only for a later one.
+    ///
+    /// What is left (the same event ids sent in two orders, a write guard's own locks) ends
+    /// with PostgreSQL's 40P01, which stores nothing and is transient.
+    async fn write_appends(
+        &self,
+        requests: &[AppendRequest<'_>],
+        check_cursors: bool,
+    ) -> Result<Vec<Vec<(Uuid, i64)>>, BatchAppendError> {
         let mut tx = self.begin_write().await?;
-        let mut inserted_ids: Vec<(Uuid, i64)> = Vec::new();
+        if requests.len() > 1 {
+            if let Err(error) = lock_streams(&mut tx, requests).await {
+                let _ = tx.rollback().await;
+                return Err(error.into());
+            }
+        }
+
+        let mut inserted = Vec::with_capacity(requests.len());
+        // The lowest new id of each type appended durably.
+        let mut first_ids: BTreeMap<&str, i64> = BTreeMap::new();
+        for (index, request) in requests.iter().enumerate() {
+            if request.events.is_empty() {
+                inserted.push(Vec::new());
+                continue;
+            }
+            let ids = match self.append_in(&mut tx, request).await {
+                Ok(ids) => ids,
+                Err(refusal) => {
+                    let error = self.refused(tx, &requests[index..], refusal).await;
+                    return Err(BatchAppendError {
+                        index: index + error.index,
+                        source: error.source,
+                    });
+                }
+            };
+            if let (true, Some((_, first))) = (request.queue_publication, ids.first()) {
+                first_ids.entry(request.aggregate_type).or_insert(*first);
+            }
+            inserted.push(ids);
+        }
+
+        if let Err(error) = self
+            .seed_cursors(&mut tx, &mut first_ids, check_cursors)
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(error.into());
+        }
+
+        tx.commit().await.map_err(commit_error)?;
+        for aggregate_type in first_ids.keys() {
+            self.publication.seeded(aggregate_type);
+        }
+        Ok(inserted)
+    }
+
+    /// Make sure the publication cursors of `first_ids` (each type's lowest new id) exist, in
+    /// the append transaction, so a crash right after the commit cannot leave an event
+    /// unpublished. Writes one once per process and type, or when `check` finds it missing, and
+    /// keeps only the types it wrote in `first_ids`.
+    async fn seed_cursors(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        first_ids: &mut BTreeMap<&str, i64>,
+        check: bool,
+    ) -> EventStoreResult<()> {
+        let mut existing = HashSet::new();
+        if check && !first_ids.is_empty() {
+            let types: Vec<&str> = first_ids.keys().copied().collect();
+            let found: Vec<String> = sqlx::query_scalar(
+                "SELECT aggregate_type FROM event_publication_cursors WHERE aggregate_type = ANY($1)",
+            )
+            .bind(types)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(sqlx_error)?;
+            existing.extend(found);
+        }
+        first_ids.retain(|aggregate_type, _| {
+            self.publication.needs_seed(aggregate_type)
+                || (check && !existing.contains(*aggregate_type))
+        });
+        for (aggregate_type, first) in first_ids.iter() {
+            // `LEAST` keeps the cursor below an uncommitted lower id of another process (that
+            // process's own seed moves it down too; the conflicting row lock orders the two).
+            sqlx::query(
+                "INSERT INTO event_publication_cursors (aggregate_type, last_event_id) \
+                 VALUES ($1, $2) ON CONFLICT (aggregate_type) DO UPDATE \
+                 SET last_event_id = LEAST(event_publication_cursors.last_event_id, \
+                 EXCLUDED.last_event_id)",
+            )
+            .bind(aggregate_type)
+            .bind(first - 1)
+            .execute(&mut **tx)
+            .await
+            .map_err(sqlx_error)?;
+        }
+        Ok(())
+    }
+
+    /// Append `request` inside `tx`, without committing. Returns the inserted events' ids and
+    /// `events.id` positions.
+    async fn append_in(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        request: &AppendRequest<'_>,
+    ) -> Result<Vec<(Uuid, i64)>, Refusal> {
+        let AppendRequest {
+            aggregate_type,
+            aggregate_id,
+            version_check,
+            events: new_events,
+            ..
+        } = request;
+        let mut inserted_ids: Vec<(Uuid, i64)> = Vec::with_capacity(new_events.len());
 
         let current_version: i64 = sqlx::query(
             "SELECT COALESCE(MAX(sequence), 0) AS v FROM events
@@ -890,7 +1130,7 @@ impl PostgresEventStore {
         )
         .bind(aggregate_type)
         .bind(aggregate_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .map_err(sqlx_error)?
         .try_get("v")
@@ -898,29 +1138,27 @@ impl PostgresEventStore {
 
         if let Some(expected) = version_check.version() {
             if current_version != expected {
-                let conflict = EventStoreError::ConcurrencyConflict {
+                return Err(Refusal::Stale(EventStoreError::ConcurrencyConflict {
                     aggregate_id: aggregate_id.to_string(),
                     expected,
                     actual: current_version,
-                };
-                return Err(duplicate_or(&mut *tx, &new_events, conflict).await);
+                }));
             }
         }
 
         for (expected_sequence, event) in (current_version + 1..).zip(new_events.iter()) {
             if event.sequence != expected_sequence {
-                let invalid = EventStoreError::InvalidSequence {
+                return Err(Refusal::Stale(EventStoreError::InvalidSequence {
                     aggregate_id: aggregate_id.to_string(),
                     expected: expected_sequence,
                     actual: event.sequence,
-                };
-                return Err(duplicate_or(&mut *tx, &new_events, invalid).await);
+                }));
             }
         }
 
         let mut previous_signature = if self.integrity.is_some() {
             self.previous_signature_for_aggregate(
-                &mut tx,
+                tx,
                 Some(aggregate_type),
                 aggregate_id,
                 current_version + 1,
@@ -930,7 +1168,7 @@ impl PostgresEventStore {
             EventSignature::genesis()
         };
 
-        for event in &new_events {
+        for event in new_events {
             let mut signature_str = None;
             let mut key_id_str = None;
 
@@ -978,78 +1216,76 @@ impl PostgresEventStore {
             .bind(&row.correlation_id)
             .bind(&row.integrity_signature)
             .bind(&row.integrity_key_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await;
             // A concurrent writer committed the same sequence after our version read: `ON
             // CONFLICT DO NOTHING` returns no row, without the ERROR (and DETAIL and
             // STATEMENT) a unique violation writes to the server log, which at high
             // contention fills the log pipe and stalls every backend. The unique-violation
-            // branch is a fallback. Either way roll back the whole append, so none of its
-            // events persist, and re-read the committed head from the pool.
+            // branch is a fallback. Either way the caller rolls the transaction back (see
+            // `refused`), so none of its events persist.
             let won = match inserted {
                 Ok(Some(row)) => Some(row),
                 Ok(None) => None,
                 Err(error) if is_stream_sequence_conflict(&error) => None,
                 Err(error) if is_duplicate_event_id(&error) => {
-                    let _ = tx.rollback().await;
-                    return Err(EventStoreError::DuplicateEvent {
+                    return Err(Refusal::Failed(EventStoreError::DuplicateEvent {
                         event_id: event.event_id,
-                    });
+                    }));
                 }
-                Err(error) => return Err(sqlx_error(error)),
+                Err(error) => return Err(sqlx_error(error).into()),
             };
             let Some(row) = won else {
+                return Err(Refusal::LostRace {
+                    read: current_version,
+                });
+            };
+            // A durable event is pending because it sits after its type's cursor; nothing is
+            // written for publication here.
+            inserted_ids.push((event.event_id, row.try_get("id").map_err(sqlx_error)?));
+        }
+        Ok(inserted_ids)
+    }
+
+    /// Roll `tx` back after `requests[index]`, the first of `requests`, was refused, and return
+    /// the error to report with the position in `requests` it belongs to. A stored id wins over
+    /// a version conflict. It is looked up only in the refused request and the ones after it:
+    /// every request before them was inserted, so none of its ids was stored.
+    async fn refused(
+        &self,
+        mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+        requests: &[AppendRequest<'_>],
+        refusal: Refusal,
+    ) -> BatchAppendError {
+        match refusal {
+            Refusal::Failed(error) => {
                 let _ = tx.rollback().await;
+                error.into()
+            }
+            Refusal::Stale(error) => {
+                let answer = duplicate_or(&mut *tx, requests, error).await;
+                let _ = tx.rollback().await;
+                answer
+            }
+            Refusal::LostRace { read } => {
+                let _ = tx.rollback().await;
+                let request = &requests[0];
                 let actual = self
-                    .get_stream_version(aggregate_type, aggregate_id)
+                    .get_stream_version(request.aggregate_type, request.aggregate_id)
                     .await
                     // Best effort: the conflicting row proves the head is at least one
                     // past the version this writer read.
-                    .unwrap_or(current_version + 1);
+                    .unwrap_or(read + 1);
                 let conflict = EventStoreError::ConcurrencyConflict {
-                    aggregate_id: aggregate_id.to_string(),
-                    expected: version_check.version().unwrap_or(current_version),
+                    aggregate_id: request.aggregate_id.to_string(),
+                    expected: request.version_check.version().unwrap_or(read),
                     actual,
                 };
                 // The winner may be the same request, sent twice. Asked after the rollback:
                 // inside it, this append's own earlier rows would look stored.
-                return Err(duplicate_or(self.pool(), &new_events, conflict).await);
-            };
-            if queue_publication {
-                // The event is pending because it sits after its type's cursor; nothing is
-                // written for publication in this transaction.
-                let id: i64 = row.try_get("id").map_err(sqlx_error)?;
-                inserted_ids.push((event.event_id, id));
+                duplicate_or(self.pool(), requests, conflict).await
             }
         }
-
-        // Once per process and type: make sure the cursor exists, in the append transaction,
-        // so a crash right after the commit cannot leave the event unpublished. `LEAST`
-        // keeps it below an uncommitted lower id of another process (that process's own
-        // seed moves it down too; the conflicting row lock orders the two).
-        let seed = queue_publication && self.publication.needs_seed(aggregate_type);
-        if let (true, Some((_, first))) = (seed, inserted_ids.first()) {
-            sqlx::query(
-                "INSERT INTO event_publication_cursors (aggregate_type, last_event_id) \
-                 VALUES ($1, $2) ON CONFLICT (aggregate_type) DO UPDATE \
-                 SET last_event_id = LEAST(event_publication_cursors.last_event_id, \
-                 EXCLUDED.last_event_id)",
-            )
-            .bind(aggregate_type)
-            .bind(first - 1)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        }
-
-        tx.commit().await.map_err(sqlx_error)?;
-        if queue_publication {
-            self.publication.appended(aggregate_type, &inserted_ids);
-            if seed {
-                self.publication.seeded(aggregate_type);
-            }
-        }
-        Ok(())
     }
 
     fn from_parts(pool: PgPool, integrity: Option<Arc<IntegrityConfig>>) -> Self {
@@ -1058,6 +1294,7 @@ impl PostgresEventStore {
             integrity,
             write_guard: None,
             publication: Arc::default(),
+            cluster_id: Arc::default(),
             unmoved: Arc::default(),
             grace: DEFAULT_PUBLICATION_GRACE,
             ack_flush: DEFAULT_ACK_FLUSH_INTERVAL,
@@ -1697,6 +1934,66 @@ impl EventStore for PostgresEventStore {
             true,
         )
         .await
+    }
+
+    /// Every request in one transaction: the write guard runs once, and so does the commit. As
+    /// for a single append, snapshots are saved after the commit and a failure there is only
+    /// logged; only the newest one of each stream is.
+    async fn append_batch(&self, requests: Vec<AppendRequest<'_>>) -> Result<(), BatchAppendError> {
+        validate_batch(&requests)?;
+        if requests.iter().all(|request| request.events.is_empty()) {
+            return Ok(());
+        }
+        // The ids are not remembered in this store's ledger: each type's own command bus
+        // acknowledges them, through its own store, which finds them in `events`.
+        self.write_appends(&requests, true).await?;
+
+        let mut saved = HashSet::new();
+        for request in requests.iter().rev() {
+            let Some(snapshot) = &request.snapshot else {
+                continue;
+            };
+            if !saved.insert((request.aggregate_type, request.aggregate_id)) {
+                continue;
+            }
+            if let Err(error) = self.save_snapshot(snapshot).await {
+                tracing::warn!(%error, aggregate_type = request.aggregate_type, aggregate_id = request.aggregate_id, "snapshot write failed; next load replays");
+            }
+        }
+        Ok(())
+    }
+
+    async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
+        let cluster = self
+            .cluster_id
+            .get_or_try_init(|| async {
+                let allowed: bool = sqlx::query_scalar(CLUSTER_ID_ALLOWED)
+                    .fetch_one(&self.pool)
+                    .await?;
+                if !allowed {
+                    return Ok(String::new());
+                }
+                sqlx::query_scalar(CLUSTER_ID).fetch_one(&self.pool).await
+            })
+            .await
+            .map_err(sqlx_error)?;
+        // Asked every time: after a failover the same store is on another server.
+        let events: String = sqlx::query_scalar(EVENTS_IDENTITY)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(sqlx_error)?;
+        let signing = match &self.integrity {
+            Some(integrity) => signing_fingerprint(integrity.chain.as_ref(), &integrity.key_id)?,
+            None => String::new(),
+        };
+        // The transaction runs one store's guard, so it must be every store's guard.
+        let guard = match &self.write_guard {
+            Some(guard) => format!("{:p}", Arc::as_ptr(guard)),
+            None => String::new(),
+        };
+        Ok(Some(TransactionScope::new(format!(
+            "postgres|{cluster}|{events}|{signing}|{guard}"
+        ))))
     }
 
     /// Events of the type after its cursor without an acknowledgement, in append order,
