@@ -382,7 +382,12 @@ impl Pg {
     async fn behind_proxy(&self) -> (Proxy, PostgresEventStore) {
         let (login, rest) = self.url.split_once('@').unwrap();
         let (server, database) = rest.split_once('/').unwrap();
-        let proxy = Proxy::start(server.to_string()).await;
+        let server = if server.contains(':') {
+            server.to_string()
+        } else {
+            format!("{server}:5432")
+        };
+        let proxy = Proxy::start(server).await;
         let url = format!("{login}@{}/{database}", proxy.address);
         (proxy, PostgresEventStore::new(&url).await.unwrap())
     }

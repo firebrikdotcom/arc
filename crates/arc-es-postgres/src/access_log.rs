@@ -1192,7 +1192,12 @@ mod tests {
         async fn behind_proxy(&self, timeout: Duration) -> (Proxy, PostgresAccessLogger) {
             let (login, rest) = self.url.split_once('@').unwrap();
             let (server, database) = rest.split_once('/').unwrap();
-            let proxy = Proxy::start(server.to_string()).await;
+            let server = if server.contains(':') {
+                server.to_string()
+            } else {
+                format!("{server}:5432")
+            };
+            let proxy = Proxy::start(server).await;
             let url = format!("{login}@{}/{database}", proxy.address);
             let logger = PostgresAccessLogger::open(&url, AccessLogPrivacy::default(), timeout)
                 .await
