@@ -82,6 +82,17 @@ void the upgrade promise.
 
 ## To the next release
 
+What breaks, each with its steps below:
+
+- a `match` that lists every variant of `EventStoreError`, `IntegrityError`, `AccessLogError` or
+  `AuthError`;
+- code that builds or destructures an `AppendRequest`, or builds an `ArcConfig` of `arc-laravel`;
+- calls and implementations of `IdentityStore::set_roles`;
+- applications with `arc-auth-db`: run `make setup` again, and create roles before you assign them;
+- code, clients and tests that expect the old error of a repeated event id or of a commit whose
+  connection was lost, or an empty 403;
+- `arc generate resource --roles` with spaces, quotes or empty names.
+
 ### Logs
 
 Add `arc_core=info,arc_es=info,arc_auth=info` to `RUST_LOG` in the `.env` of every environment:
@@ -114,7 +125,8 @@ that is already stored. No database change is needed.
 - `arc-web`'s `AppError` answers it with 409 and `"error":"DuplicateEvent"`. It used to be a 500 with
   "Storage error.".
 - Code that recognised a repeated id by a `DatabaseError` and its text, or by a
-  `ConcurrencyConflict` after sending the same event again, should match `DuplicateEvent`.
+  `ConcurrencyConflict` or `InvalidSequence` after sending the same event again, should match
+  `DuplicateEvent`.
 - Tests that append one `Event` value twice (a clone keeps its `event_id`) now get
   `DuplicateEvent`, also from `InMemoryEventStore`: create a new event for the second append.
 - A custom `EventStore` should return it too; `arc_core::event_store::first_repeated_id` finds an
