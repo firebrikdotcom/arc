@@ -110,3 +110,86 @@ async fn run_seed() {
         .expect("Failed to seed default user");
     info!("Seeders completed successfully");
 }
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use sqlx_core::{query_scalar::query_scalar, raw_sql::raw_sql, sql_str::AssertSqlSafe};
+    use std::process::{Command, Output};
+
+    const CHILD: &str = "ARC_TEST_MIGRATE_CHILD";
+
+    /// `migrate` in a process of its own, with settings in the environment. This test executable
+    /// and not `target/debug/arc`: `arc-web-cli` has a program of that name too, and a build of the
+    /// workspace leaves whichever was linked last.
+    fn migrate(url: &str, forgettable: Option<&str>) -> Output {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "--nocapture"])
+            .arg("commands::migrate::tests::child_runs_migrate")
+            .env(CHILD, "1")
+            .env("DATABASE_DRIVER", "postgres")
+            .env("DATABASE_URL", url)
+            .env_remove("ARC_EVENTS_APPEND_ONLY")
+            .env_remove("ARC_FORGETTABLE_PAYLOADS");
+        if let Some(value) = forgettable {
+            command.env("ARC_FORGETTABLE_PAYLOADS", value);
+        }
+        command.output().unwrap()
+    }
+
+    /// Does nothing unless [`migrate`] started it.
+    #[tokio::test]
+    async fn child_runs_migrate() {
+        if std::env::var_os(CHILD).is_some() {
+            super::run(&[]).await.unwrap();
+        }
+    }
+
+    /// The role of `migrate` may create tables, the role of the server perhaps not.
+    #[tokio::test]
+    async fn migrate_creates_the_tables_for_forgettable_payloads() {
+        let Ok(base) = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL") else {
+            eprintln!("skipped: no live database configured");
+            return;
+        };
+        let schema = format!("arc_migrate_{}", uuid::Uuid::new_v4().simple());
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{separator}options=-csearch_path%3D{schema}");
+        let admin = sqlx_postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let run = async |sql: String| {
+            raw_sql(AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+        };
+        let tables = async |pattern: &str| -> Vec<String> {
+            query_scalar(AssertSqlSafe(format!(
+                "SELECT tablename::text FROM pg_tables \
+                 WHERE schemaname = '{schema}' AND tablename LIKE '{pattern}' ORDER BY 1"
+            )))
+            .fetch_all(&admin)
+            .await
+            .unwrap()
+        };
+        run(format!("CREATE SCHEMA {schema}")).await;
+
+        let wrong = migrate(&url, Some("yes"));
+        assert!(!wrong.status.success(), "{wrong:?}");
+        let error = String::from_utf8_lossy(&wrong.stderr);
+        assert!(error.contains("ARC_FORGETTABLE_PAYLOADS"), "{error}");
+
+        let off = migrate(&url, None);
+        assert!(off.status.success(), "{off:?}");
+        assert_eq!(tables("events").await, ["events"]);
+        assert!(tables("event_personal%").await.is_empty());
+
+        let on = migrate(&url, Some("true"));
+        assert!(on.status.success(), "{on:?}");
+        assert_eq!(
+            tables("event_personal%").await,
+            ["event_personal_data", "event_personal_erasures"]
+        );
+        run(format!("DROP SCHEMA {schema} CASCADE")).await;
+    }
+}
