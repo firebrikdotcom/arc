@@ -50,8 +50,8 @@ nobody can use the hash to try out names until one fits.
 
    The first start creates the tables `event_personal_data` and `event_personal_erasures`. On
    PostgreSQL, that start needs a role that may create tables. In this repository's sample application
-   (`arc-app`), `migrate` with the setting on creates them too. The `migrate` of an application made
-   with `arc new` does not. A value other than `true`, `false`, `1` or `0` stops startup.
+   (`arc-app`), `migrate` on PostgreSQL with the setting on creates them too; on SQLite only the start
+   does. The `migrate` of an application made with `arc new` does not. A value other than `true`, `false`, `1` or `0` stops startup.
 3. Choose the fields, in the aggregate. The person's id must be in the event:
 
    ```rust
