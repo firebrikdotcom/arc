@@ -191,6 +191,47 @@ route.
 
 ### Role history
 
+Only for applications with `arc-auth-db`:
+
+1. **Run `make setup` again** on each database, with the new version and before you serve it. It
+   adds the `role_changes` table and changes nothing else. Until then, changing roles and creating a
+   user with roles fail with "run `make setup`"; signing in and reading keep working. If you manage
+   the PostgreSQL schema yourself, apply `arc_auth_db::POSTGRES_ROLE_CHANGES_MIGRATION`.
+2. **Say who changes roles.** `set_roles` has a third argument:
+
+   ```rust
+   store.set_roles(&id, &roles).await?;                                   // before
+   store.set_roles(&id, &roles, &RoleActor::User(admin.id.clone())).await?;  // after, in a handler
+   store.set_roles(&id, &roles, &RoleActor::System).await?;               // after, in a seeder
+   ```
+
+   `create_user` is unchanged and records the system. In a handler, use `create_user_as`.
+3. **Create roles before you assign them.** `set_roles` and `create_user` used to ignore a role that
+   does not exist and report success. They now fail with `AuthError::UnknownRoles` and change
+   nothing. See [Create a role](auth-plugins.md#create-a-role).
+
+`AuthError` has two new variants, `UnknownRoles` and `OwnRoleChange`: a `match` that lists every
+variant needs an arm for each. `set_roles` with the roles a user already has no longer ends their
+browser sessions; to sign someone out everywhere, change their password or deactivate them.
+
+Your own `IdentityStore` needs the new `set_roles` argument. The admin pages also call
+`create_user_as` and `role_history`, whose defaults return an error, so write them if you use
+`arc-auth-admin`.
+
+Changes made directly in the database are not recorded. To refuse administrators changing their own
+roles, set `AUTH_BLOCK_OWN_ROLE_CHANGE=true`.
+
+For the history to read well on a phone, copy the `.data-table--stack` rules from a new `--ui`
+application's `public/styles.css` into yours. Without them the table scrolls sideways. Copy these two
+as well: the first shows role names in the letter case they are stored in (`Admin` and `admin` are
+different roles), the second wraps a long user name in the page heading
+and the breadcrumbs.
+
+```css
+.badge--verbatim { text-transform: none; }
+.page-head h1, .breadcrumbs { overflow-wrap: anywhere; }
+```
+
 ## Compatibility notes
 
 The `arc-web::helpers::es_stack` and related public config paths remain

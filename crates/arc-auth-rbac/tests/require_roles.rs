@@ -7,7 +7,9 @@ use actix_web::{
     test::{self, TestRequest},
     web, App, HttpMessage, HttpResponse,
 };
-use arc_auth_core::{AuthError, CollectionPage, CollectionQuery, Identity, IdentityStore};
+use arc_auth_core::{
+    AuthError, CollectionPage, CollectionQuery, Identity, IdentityStore, RoleActor,
+};
 use arc_auth_rbac::{RbacPlugin, RequireRoles};
 use arc_web::ui::{TemplateBundle, TemplateDef, TemplateName, UiHost, UiRegistry};
 use std::{cell::RefCell, io::Write, sync::Arc, sync::Once};
@@ -75,7 +77,7 @@ impl IdentityStore for Users {
     async fn change_password(&self, _: &str, _: &str) -> Result<(), AuthError> {
         unimplemented!()
     }
-    async fn set_roles(&self, _: &str, _: &[String]) -> Result<Identity, AuthError> {
+    async fn set_roles(&self, _: &str, _: &[String], _: &RoleActor) -> Result<Identity, AuthError> {
         unimplemented!()
     }
     async fn set_active(&self, _: &str, _: bool) -> Result<Identity, AuthError> {

@@ -1,5 +1,5 @@
-//! `DbIdentityPlugin` setup creates `users`, `roles`, `user_roles` and
-//! `browser_sessions` on each backend, seeds the `admin` and `user` roles,
+//! `DbIdentityPlugin` setup creates `users`, `roles`, `user_roles`,
+//! `browser_sessions` and `role_changes` on each backend, seeds the `admin` and `user` roles,
 //! bootstraps the first administrator from the environment, and can run
 //! again without changing anything.
 //!
@@ -41,7 +41,7 @@ async fn assert_bootstrapped(url: &str) {
 
 #[tokio::test]
 #[serial]
-async fn sqlite_setup_creates_all_four_tables_and_is_idempotent() {
+async fn sqlite_setup_creates_all_tables_and_is_idempotent() {
     let env = EnvGuard::new();
     env.admin();
     // Unset, explicit, differently cased and empty all mean SQLite.
@@ -130,7 +130,7 @@ mod postgres {
 
     #[tokio::test]
     #[serial]
-    async fn postgres_setup_creates_all_four_tables_and_is_idempotent() {
+    async fn postgres_setup_creates_all_tables_and_is_idempotent() {
         let env = EnvGuard::new();
         env.admin();
         for (scheme, driver) in [
@@ -139,7 +139,7 @@ mod postgres {
             ("postgres", Some("postgresql")),
             ("postgresql", Some(" PG ")),
         ] {
-            let Some(schema) = Schema::create("postgres_setup_creates_all_four_tables") else {
+            let Some(schema) = Schema::create("postgres_setup_creates_all_tables") else {
                 return;
             };
             env.driver(driver);

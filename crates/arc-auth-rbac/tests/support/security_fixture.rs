@@ -2,7 +2,7 @@
 use actix::{Actor, Addr};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{cookie::Key, http::header::ContentType, web, App, HttpResponse, HttpServer};
-use arc_auth_core::IdentityStore;
+use arc_auth_core::{IdentityStore, RoleActor::System};
 use arc_auth_db::{DbIdentityPlugin, DbIdentityStore};
 use arc_auth_rbac::RequireRoles;
 use arc_auth_session::{authenticate, cache_identity, sign_out, RequireSession};
@@ -19,8 +19,8 @@ use arc_web::{
     },
 };
 use arc_web::{
-    ui::{TemplateBundle, TemplateDef, TemplateName, UiHost, UiRegistry},
-    ArcPlugin, PluginSetupContext,
+    ui::{TemplateBundle, TemplateDef, TemplateName, UiHost},
+    ArcApp, ArcPlugin, PluginSetupContext,
 };
 use diesel::Connection;
 use std::sync::{
@@ -28,11 +28,23 @@ use std::sync::{
     Arc,
 };
 
-/// The layout and stylesheet every `arc new --ui` application starts with.
-const LAYOUT: TemplateDef = TemplateDef {
-    name: TemplateName("layouts/public.html"),
-    source: include_str!("../../../arc-cli/templates/resources/views/layouts/public.html"),
-};
+macro_rules! view {
+    ($name:literal) => {
+        TemplateDef {
+            name: TemplateName($name),
+            source: include_str!(concat!(
+                "../../../arc-cli/templates/resources/views/",
+                $name
+            )),
+        }
+    };
+}
+/// The layouts, components and stylesheet every `arc new --ui` application starts with.
+const VIEWS: &[TemplateDef] = &[
+    view!("layouts/public.html"),
+    view!("layouts/admin.html"),
+    view!("components/ui.html"),
+];
 const STYLES: &str = include_str!("../../../arc-cli/templates/public/styles.css");
 
 /// Records that `viewer` may read and only `admin` may add to.
@@ -63,6 +75,7 @@ async fn main() -> std::io::Result<()> {
     std::env::set_var("JWT_SECRET", "fixture-only-secret-at-least-32-bytes");
     let path = format!("/tmp/arc-test-security-{}.db", uuid::Uuid::new_v4());
     std::env::set_var("DATABASE_DRIVER", "sqlite");
+    std::env::set_var("AUTH_BLOCK_OWN_ROLE_CHANGE", "true");
     std::env::set_var("ARC_SETUP_ADMIN_NAME", "fixture-admin");
     std::env::set_var("ARC_SETUP_ADMIN_EMAIL", "fixture-admin@example.test");
     std::env::set_var("ARC_SETUP_ADMIN_PASSWORD", "fixture-only-password");
@@ -80,7 +93,12 @@ async fn main() -> std::io::Result<()> {
     .unwrap();
     drop(connection);
     let store = DbIdentityStore::new(&path);
-    for (name, role) in [("alice", "admin"), ("bob", "admin"), ("vera", "viewer")] {
+    for (name, role) in [
+        ("alice", "admin"),
+        ("bob", "admin"),
+        ("vera", "viewer"),
+        ("rosa", "user"),
+    ] {
         store
             .create_user(
                 name,
@@ -101,13 +119,17 @@ async fn main() -> std::io::Result<()> {
     let key = Key::generate();
     let host = UiHost {
         owner: "fixture",
-        templates: TemplateBundle {
-            templates: &[LAYOUT],
-        },
-        admin_layout: LAYOUT.name,
-        public_layout: LAYOUT.name,
+        templates: TemplateBundle { templates: VIEWS },
+        admin_layout: TemplateName("layouts/admin.html"),
+        public_layout: TemplateName("layouts/public.html"),
     };
-    let registry = web::Data::new(UiRegistry::build(Some(&host), &[]).unwrap().unwrap());
+    let registry = ArcApp::builder()
+        .register_ui_host(host)
+        .register_plugin(arc_auth_admin::AuthAdminPlugin)
+        .build_ui_registry()
+        .unwrap()
+        .unwrap();
+    let registry = web::Data::new(registry);
     let saved = web::Data::new(AtomicUsize::new(0));
     let server = HttpServer::new(move || App::new()
         .app_data(web::Data::new(outage_path.clone()))
@@ -141,9 +163,9 @@ async fn main() -> std::io::Result<()> {
         .route("/fixture/change/{name}/{change}", web::post().to(|p: web::Path<(String,String)>, store: web::Data<dyn IdentityStore>| async move {
             let user = store.list().await.unwrap().into_iter().find(|u| u.name == p.0).unwrap();
             match p.1.as_str() {
-                "remove-role" => { store.set_roles(&user.id, &[]).await.unwrap(); },
+                "remove-role" => { store.set_roles(&user.id, &[], &System).await.unwrap(); },
                 "disable" => { store.set_active(&user.id, false).await.unwrap(); },
-                "reset" => { store.set_roles(&user.id, &["admin".into()]).await.unwrap(); store.set_active(&user.id, true).await.unwrap(); },
+                "reset" => { store.set_roles(&user.id, &["admin".into()], &System).await.unwrap(); store.set_active(&user.id, true).await.unwrap(); },
                 _ => panic!("unknown fixture operation"),
             }
             HttpResponse::NoContent().finish()

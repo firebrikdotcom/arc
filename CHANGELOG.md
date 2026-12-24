@@ -105,6 +105,29 @@
 
 ### Role history
 
+- `arc-auth-db` records every change of a user's roles in a new `role_changes` table, in the same
+  transaction: who, whose, old roles, new roles and time. **Run `make setup` again** to create the
+  table; until then, role changes fail. Changes made directly in the database are not recorded.
+- **Breaking:** `IdentityStore::set_roles` takes a third argument, `&RoleActor`: `User(id)` or
+  `System`. New `create_user_as` (`create_user` records the system) and `role_history`.
+- **Breaking:** assigning a role that does not exist used to do nothing and report success. It now
+  fails with the new `AuthError::UnknownRoles`, which names every missing role, and changes nothing.
+- New setting `AUTH_BLOCK_OWN_ROLE_CHANGE`, off by default, refuses a user's change to their own
+  roles with the new `AuthError::OwnRoleChange`.
+- The admin pages show a user's last 50 role changes. A refused role change, or a new user that
+  cannot be created, now shows the reason in the form and keeps what was typed.
+- **Security fix:** the last active administrator could be lost when two administrators acted on each
+  other at the same moment: both deactivating (SQLite and PostgreSQL), one deactivating while the
+  other removed the `admin` role (both), or both removing the role (PostgreSQL). `set_active` and
+  `set_roles` now check and change one at a time, so one of the two is refused.
+- Reloading or reopening the address of a refused role change (`/admin/users/{id}/roles`) goes to the
+  user's page instead of an empty 405.
+- The user pages show role names in the letter case they are stored in, because `Admin` and `admin`
+  are different roles. Long names in page headings and breadcrumbs wrap instead of making the page
+  scroll sideways. Both need new rules in the stylesheet of an existing application; see
+  docs/upgrading.md.
+- **Behavior change:** setting the roles a user already has keeps their browser sessions.
+
 ## 0.13.0 - 2026-12-22
 
 A breaking release for `arc-laravel` apps: `arc-laravel` now requires Laravel for Rust 0.4.0

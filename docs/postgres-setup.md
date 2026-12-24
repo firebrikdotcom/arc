@@ -28,7 +28,7 @@ The application pins the backend (`const DATABASE` in `src/main.rs`, arc-web's
 | Projection checkpoints ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)) | `projection_checkpoints` | arc-web at startup (`PostgresReadModelStore`) |
 | Resource read models | `<name>_view` (`data JSONB`) | `arc generate resource` migration |
 | JWT session registry | `jwt_sessions` | arc-web at startup (`PostgresSessionStore`) |
-| Identities and roles (with `arc plugin add auth-db`) | `users`, `roles`, `user_roles`, `browser_sessions` | `DbIdentityPlugin` setup |
+| Identities and roles (with `arc plugin add auth-db`) | `users`, `roles`, `user_roles`, `browser_sessions`, `role_changes` | `DbIdentityPlugin` setup |
 
 No SQLite file is opened. Building needs the libpq client library, because the
 generated `migrate` command and `arc-auth-db` use Diesel's `postgres` driver.
