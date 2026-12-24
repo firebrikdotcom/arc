@@ -50,7 +50,7 @@ With `--api`, the role lists guard the API only when you also pass `--api-auth j
 routes are open. Role names are separated by commas, without spaces or quotes.
 
 A role must exist in the `roles` table and be assigned to a user. A new database has only
-`admin` and `user`.
+`admin` and `user`; see [Create a role](#create-a-role).
 
 When `arc-auth-session` is installed, generated browser resources are session-protected
 automatically. API authentication remains explicit: installing `arc-auth-jwt` does not wrap every
@@ -63,14 +63,15 @@ Provider-neutral contracts with no routes, schema, or UI:
 - `Identity` stores ID, name, email, active state, and role names.
 - `IdentityStore` authenticates and manages identities.
 - `AuthorizationPolicy` decides whether an identity is authorized.
+- `RoleActor` says who changes a user's roles, and `RoleChange` is one entry of the history.
 - `AuthError` supplies stable authentication/store failure categories.
 
 Implement these contracts for custom identity providers or authorization policies.
 
 ## `arc-auth-db`
 
-The database identity provider owns conventional `users`, `roles`, `user_roles`, and
-`browser_sessions` tables, created idempotently by `make setup`. This plugin-owned schema is
+The database identity provider owns conventional `users`, `roles`, `user_roles`,
+`browser_sessions`, and `role_changes` tables, created idempotently by `make setup`. This plugin-owned schema is
 separate from event-sourced application aggregates.
 
 The tables live in the application's one database, SQLite or PostgreSQL, whichever the
@@ -109,13 +110,15 @@ The PostgreSQL DDL is exported for applications that manage their schema themsel
 |---|---|
 | `arc_auth_db::POSTGRES_IDENTITY_ROLES_MIGRATION` | `users`, `roles`, `user_roles`, and the seeded `admin` and `user` roles |
 | `arc_auth_db::POSTGRES_BROWSER_SESSIONS_MIGRATION` | `browser_sessions` |
+| `arc_auth_db::POSTGRES_ROLE_CHANGES_MIGRATION` | `role_changes` |
 
-Both are idempotent (`IF NOT EXISTS`); `DbIdentityPlugin` setup applies them for you.
+All are idempotent (`IF NOT EXISTS`); `DbIdentityPlugin` setup applies them for you.
 
 | Variable | Purpose |
 |---|---|
 | `DATABASE_DRIVER` | Optional; when set, `sqlite` or `postgres`, matching `DATABASE_URL`. |
 | `DATABASE_URL` | SQLite identity database path, or a PostgreSQL URL with the `postgres` feature. |
+| `AUTH_BLOCK_OWN_ROLE_CHANGE` | `true` refuses a user's change to their own roles. Default `false`. |
 | `ARC_SETUP_ADMIN_NAME` | Noninteractive first-admin name. |
 | `ARC_SETUP_ADMIN_EMAIL` | Noninteractive first-admin email. |
 | `ARC_SETUP_ADMIN_PASSWORD` | Noninteractive password. |
@@ -124,6 +127,55 @@ Passwords use Argon2. Arc does not impose a length rule, so local development bo
 registration can use a deliberately simple password; choose a strong unique password for any
 deployed application. Emails are normalized and unique. The final active administrator cannot be
 deactivated or stripped of the `admin` role.
+
+### Create a role
+
+A role must exist before you assign it. Add it in a migration of your application, or with SQL:
+
+```sql
+INSERT INTO roles (id, name) VALUES ('approver', 'approver');
+```
+
+Assigning a role that does not exist fails with `AuthError::UnknownRoles`, which names every missing
+role (`roles do not exist: approver, auditor`), and changes nothing.
+
+### Role history
+
+Every change of a user's roles adds a row to `role_changes`, in the same database transaction: who
+made it, whose roles changed, the old roles, the new roles and the time. Say who makes the change:
+
+```rust
+use arc_auth_core::{IdentityStore, RoleActor};
+
+// In a request handler: the signed-in user, never a value from the form.
+let actor = RoleActor::User(signed_in.id.clone());
+store.set_roles(&user_id, &["user".into(), "approver".into()], &actor).await?;
+
+// In setup, seed or console code: no user is signed in.
+store.set_roles(&user_id, &["user".into()], &RoleActor::System).await?;
+
+// The last 50 changes, newest first.
+let changes = store.role_history(&user_id, 50).await?;
+```
+
+- `create_user` records the first roles as given by the system; `create_user_as` takes the actor. A
+  user created without roles gets no entry.
+- Setting the roles a user already has adds no entry and keeps their browser sessions.
+- The history keeps user ids and role names, and no password or session data. It stays when the user
+  or the role is deleted, and Arc never deletes it. `changed_by_name` is the name that user has today.
+- **Changes made directly in the database are not recorded**, and neither are changes made before
+  the table existed. Someone who can write to the database can also change the history.
+
+### Stop administrators from changing their own roles
+
+Set `AUTH_BLOCK_OWN_ROLE_CHANGE=true`. A change where the actor is the user themself, adding or
+removing a role, then fails with `AuthError::OwnRoleChange` ("you cannot change your own roles; ask
+another administrator"). It is off by default, is read once at start, and any value other than
+`true`, `1`, `false` or `0` counts as `true` and logs an error. `RoleActor::System` is never refused.
+
+With one administrator, nobody can change that administrator's roles in the admin pages while it is
+on. An administrator can still create a second account and use it to change the first; the history
+shows both steps.
 
 Known limitation (follow-up): the identity store opens a new database connection for every call,
 with no connection pool, and runs its queries and the Argon2 check synchronously on the Actix
@@ -155,7 +207,8 @@ UI host.
 It also contributes Profile and Users navigation and the Sign out action. The generated application
 owns the surrounding layout and assets. Successful profile, password, and user-management changes
 redirect to their destination with a one-time accessible success notice; invalid submissions render
-an inline error instead. Admin pages supply a breadcrumb trail to the application-owned layout:
+an inline error instead. A user's page shows the last 50 changes of their roles: when, who, before
+and after. A refused role change shows the reason beside the field and keeps what you typed. Admin pages supply a breadcrumb trail to the application-owned layout:
 the dashboard is the root, while Profile begins `Home → Profile` and user pages begin `Home → Users`.
 Each trail has linked ancestors and one `aria-current="page"` item.
 
@@ -253,7 +306,7 @@ guard; they do not yet make every application action dynamically configurable.
 
 `arc-auth-session` requires durable browser-session support from its `IdentityStore`.
 `arc-auth-db` installs the identity tables first, then the idempotent
-`90000000000001_browser_sessions` migration during setup. Existing databases must
+`90000000000001_browser_sessions` and `90000000000002_role_changes` migrations during setup. Existing databases must
 run setup before serving the updated plugins. Pre-migration cookies require a new sign-in.
 Custom stores must implement `authenticate_browser`, `browser_identity`, and
 `revoke_browser_session`; the default implementations deny access.

@@ -535,15 +535,21 @@ dependencies = [
 name = "arc-auth-db"
 version = "0.13.0"
 dependencies = [
+ "actix-session 0.10.1",
+ "actix-web",
+ "arc-auth-admin",
  "arc-auth-core",
+ "arc-auth-session",
  "arc-web",
  "argon2",
  "async-trait",
  "diesel",
  "rand 0.8.8",
  "rpassword",
+ "serde_json",
  "serial_test",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

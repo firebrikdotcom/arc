@@ -101,8 +101,8 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 
 - Writes should go through `CommandBus` and aggregate commands.
 - Exception: opt-in `arc-auth-db` identity and role infrastructure uses conventional `users`,
-  `roles`, and `user_roles` tables owned by that plugin. This does not change event-sourcing rules
-  for application domain resources or the built-in `arc-app` User aggregate.
+  `roles`, `user_roles`, and `role_changes` tables owned by that plugin. This does not change
+  event-sourcing rules for application domain resources or the built-in `arc-app` User aggregate.
 - Read models are projection outputs, not authoritative write state.
 - `users_view` is maintained by `UserProjector`.
 - Event log remains the source of truth.

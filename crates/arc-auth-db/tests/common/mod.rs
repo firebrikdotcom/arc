@@ -12,8 +12,14 @@ use diesel::{prelude::*, sql_query, sql_types::Text};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// The four tables `DbIdentityPlugin` setup owns.
-pub const TABLES: [&str; 4] = ["browser_sessions", "roles", "user_roles", "users"];
+/// The tables `DbIdentityPlugin` setup owns.
+pub const TABLES: [&str; 5] = [
+    "browser_sessions",
+    "role_changes",
+    "roles",
+    "user_roles",
+    "users",
+];
 
 /// Environment variables the plugin reads during setup.
 pub const SETUP_ENV: [&str; 4] = [
@@ -95,6 +101,47 @@ pub fn context(database_url: &str) -> PluginSetupContext<'_> {
 struct Name {
     #[diesel(sql_type = Text)]
     name: String,
+}
+
+/// Run SQL statements on the database a store URL names.
+pub fn execute(url: &str, sql: &str) {
+    use diesel::connection::SimpleConnection;
+    #[cfg(feature = "postgres")]
+    if url.starts_with("postgres") {
+        diesel::PgConnection::establish(url)
+            .unwrap()
+            .batch_execute(sql)
+            .unwrap();
+        return;
+    }
+    SqliteConnection::establish(url)
+        .unwrap()
+        .batch_execute(sql)
+        .unwrap();
+}
+
+/// Each named `async fn(&str)` as a test on SQLite and, with the `postgres` feature, on
+/// PostgreSQL. Each run gets the URL of its own empty database.
+#[macro_export]
+macro_rules! on_both_databases {
+    ($($name:ident),* $(,)?) => {
+        mod sqlite {
+            $(#[tokio::test]
+            async fn $name() {
+                let db = $crate::common::SqliteFile::new(stringify!($name));
+                super::$name(db.path()).await;
+            })*
+        }
+        #[cfg(feature = "postgres")]
+        mod postgres {
+            $(#[tokio::test]
+            async fn $name() {
+                if let Some(schema) = $crate::common::pg::Schema::create(stringify!($name)) {
+                    super::$name(&schema.url).await;
+                }
+            })*
+        }
+    };
 }
 
 /// Sorted table names in a SQLite database file, read from `sqlite_master`.

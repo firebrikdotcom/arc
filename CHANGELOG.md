@@ -89,6 +89,21 @@
 
 ### Role history
 
+- `arc-auth-db` records every change of a user's roles in a new `role_changes` table, in the same
+  transaction: who, whose, old roles, new roles and time. **Run `make setup` again** to create the
+  table; until then, role changes fail. Changes made directly in the database are not recorded.
+- **Breaking:** `IdentityStore::set_roles` takes a third argument, `&RoleActor`: `User(id)` or
+  `System`. New `create_user_as` (`create_user` records the system) and `role_history`.
+- **Breaking:** assigning a role that does not exist used to do nothing and report success. It now
+  fails with the new `AuthError::UnknownRoles`, which names every missing role, and changes nothing.
+- New setting `AUTH_BLOCK_OWN_ROLE_CHANGE`, off by default, refuses a user's change to their own
+  roles with the new `AuthError::OwnRoleChange`.
+- The admin pages show a user's last 50 role changes. A refused role change, or a new user that
+  cannot be created, now shows the reason in the form and keeps what was typed.
+- On PostgreSQL, two administrators who remove each other's `admin` role at the same moment can no
+  longer both succeed.
+- **Behavior change:** setting the roles a user already has keeps their browser sessions.
+
 ## 0.13.0 - 2026-12-22
 
 A breaking release for `arc-laravel` apps: `arc-laravel` now requires Laravel for Rust 0.4.0

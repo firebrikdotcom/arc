@@ -31,7 +31,7 @@ h1, h2, p { margin-top: 0; } h1 { font-size: clamp(2.2rem, 6vw, 4.4rem); line-he
 .button { display: inline-flex; justify-content: center; border: 2px solid var(--border); background: var(--raised); color: var(--ink); padding: .72rem 1rem; font: 800 .75rem var(--mono); text-decoration: none; text-transform: uppercase; cursor: pointer; }
 .button:hover { background: white; } .button--primary { background: var(--primary); box-shadow: 3px 3px 0 var(--border); } .button--primary:hover { background: var(--primary-hover); } .button--wide { width: 100%; }
 .field { margin: 1.2rem 0; } .field label { display: block; margin-bottom: .45rem; font: 700 .72rem var(--mono); text-transform: uppercase; }
-.field input { width: 100%; border: 2px solid var(--border); border-radius: 0; background: var(--raised); padding: .8rem; color: var(--ink); }
+.field input { width: 100%; scroll-margin-top: 6rem; border: 2px solid var(--border); border-radius: 0; background: var(--raised); padding: .8rem; color: var(--ink); }
 .field input:disabled { background: var(--canvas); color: var(--ink-muted); cursor: not-allowed; }
 .field--invalid input { border-color: var(--error); } .field__error { margin: .4rem 0 0; color: var(--error); font-size: .8rem; }
 .alert { border: 2px solid var(--border); padding: .8rem; margin: 1rem 0; } .alert--success { border-color: var(--success); background: #d8f1dc; } .alert--error { border-color: var(--error); background: #f4d4ca; } .alert--warning { border-color: var(--warning); background: #f5e4bc; }
@@ -51,6 +51,15 @@ h1, h2, p { margin-top: 0; } h1 { font-size: clamp(2.2rem, 6vw, 4.4rem); line-he
 @media (max-width: 40rem) { .filter-bar { align-items:stretch; flex-direction:column; }.filter-bar input,.filter-bar .button { width:100%; } }
 .empty { padding: 3rem 1rem; text-align: center; }.empty__index { display: block; color: var(--border-subtle); font: 800 3rem var(--mono); }.empty p,.muted { color: var(--ink-muted); }
 .data-wrap { overflow-x: auto; }.data-table { width: 100%; border-collapse: collapse; }.data-table th,.data-table td { border-bottom: 1px solid var(--border-subtle); padding: .75rem; text-align: left; }.data-table th { font: 800 .68rem var(--mono); text-transform: uppercase; }
+/* On a phone, each row of a .data-table--stack is a block with its column names (data-label) beside the values. */
+@media (max-width: 40rem) {
+  .data-table--stack, .data-table--stack tbody, .data-table--stack tr { display: block; }
+  .data-table--stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .data-table--stack tr { padding: .5rem 1rem; border-bottom: 1px solid var(--border); }
+  .data-table--stack tr:last-child { border-bottom: 0; }
+  .data-table--stack td { position: relative; display: block; min-height: 1.9rem; padding: .35rem 0 .35rem 7.25rem; border: 0; overflow-wrap: anywhere; }
+  .data-table--stack td::before { content: attr(data-label); position: absolute; left: 0; color: var(--ink-muted); font: 800 .68rem var(--mono); text-transform: uppercase; }
+}
 /* Collapsible rail (desktop only): workbench.js toggles .rail-collapsed on <html>. */
 @media (min-width: 851px) {
   .workbench { transition: grid-template-columns .2s ease; }
