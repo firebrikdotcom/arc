@@ -15,7 +15,9 @@ again. The new settings are off by default. Steps for each item:
   - `AccessLogError::Unsupported` and `Database`;
   - `AuthError::UnknownRoles` and `OwnRoleChange`.
 - New field `AppendRequest.personal`, for code that builds or destructures one.
-- `IdentityStore::set_roles` takes a third argument, `&RoleActor`.
+- `IdentityStore::set_roles` takes a third argument, `&RoleActor`. With `arc-auth-admin`, a store of
+  your own also implements `create_user_as` and `role_history`: it compiles without them, but the admin
+  pages then cannot create users or show role changes.
 - `arc-laravel`: two new `ArcConfig` fields, `integrity_sign_actor` and `event_integrity_sign_actor`,
   for code that builds one by hand.
 - `arc-auth-db` needs the new `role_changes` table: run `make setup` again. Until then, role changes

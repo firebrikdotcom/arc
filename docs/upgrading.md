@@ -87,7 +87,8 @@ What breaks, each with its steps below:
 - a `match` that lists every variant of `EventStoreError`, `IntegrityError`, `AccessLogError` or
   `AuthError`;
 - code that builds or destructures an `AppendRequest`, or builds an `ArcConfig` of `arc-laravel`;
-- calls and implementations of `IdentityStore::set_roles`;
+- calls and implementations of `IdentityStore::set_roles`; with `arc-auth-admin`, an `IdentityStore`
+  of your own also needs `create_user_as` and `role_history`, which the compiler does not tell you;
 - applications with `arc-auth-db`: run `make setup` again, and create roles before you assign them;
 - code, clients and tests that expect the old error of a repeated event id or of a commit whose
   connection was lost, or an empty 403;
