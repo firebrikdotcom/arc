@@ -80,6 +80,7 @@ mapping handle it.
 | `HandleFailed`                         | 422         |
 | `AppendFailed(ConcurrencyConflict)`    | 409         |
 | `AppendFailed(DuplicateEvent)`         | 409         |
+| `AppendFailed(CommitUnknown)`          | 500, `"error": "CommitUnknown"` |
 | `LoadFailed`                           | 404         |
 | Everything else                        | 500         |
 

@@ -44,6 +44,11 @@ impl ResponseError for AppError {
                             "event_id": event_id
                         }))
                     }
+                    EventStoreError::CommitUnknown { .. } => HttpResponse::InternalServerError()
+                        .json(serde_json::json!({
+                            "error": "CommitUnknown",
+                            "message": "The request may or may not have been saved. Send the same request again, with the same ids, not a new one."
+                        })),
                     _ => HttpResponse::InternalServerError().json(serde_json::json!({
                         "error": "InternalServerError",
                         "message": "Storage error."
@@ -127,5 +132,19 @@ mod tests {
                 "event_id": event_id
             })
         );
+    }
+
+    #[actix_web::test]
+    async fn an_unknown_commit_does_not_claim_a_failure() {
+        let err = AppError::CommandFailed(CommandBusError::AppendFailed {
+            aggregate_id: "u-1".to_string(),
+            source: EventStoreError::commit_unknown("connection reset"),
+        });
+        let resp = err.error_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "CommitUnknown");
+        assert!(!body.to_string().contains("connection reset"));
     }
 }

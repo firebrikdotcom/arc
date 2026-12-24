@@ -248,6 +248,28 @@ fn canonical_bytes(event: &Event) -> Vec<u8> {
     serde_json::to_vec(&signable).expect("serde always succeeds for tuple of primitive refs")
 }
 
+/// A value that is equal for two chains only when they sign events the same way: the signature
+/// of a fixed event that is never stored, together with `key_id`. Stores put it in their
+/// [`TransactionScope`](crate::event_store::TransactionScope). It reveals nothing about the key
+/// that a stored signature does not, but keep it out of logs.
+pub fn signing_fingerprint(
+    chain: &dyn IntegrityChain,
+    key_id: &str,
+) -> Result<String, IntegrityError> {
+    let probe = Event {
+        event_id: uuid::Uuid::nil(),
+        aggregate_type: String::new(),
+        aggregate_id: String::new(),
+        sequence: 0,
+        event_type: "arc.signing-fingerprint.v1".to_string(),
+        payload: serde_json::Value::Null,
+        audit: AuditMetadata::pending(),
+        timestamp: 0,
+    };
+    let signature = chain.sign_event(&EventSignature::genesis(), &probe)?;
+    Ok(format!("{}:{key_id}", signature.as_str()))
+}
+
 /// HMAC-SHA256-keyed [`IntegrityChain`].
 pub struct HmacSha256Chain {
     key: Vec<u8>,

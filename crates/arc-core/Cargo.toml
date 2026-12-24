@@ -47,5 +47,9 @@ name = "projection_checkpoints"
 required-features = ["test-utils"]
 
 [[test]]
+name = "command_transactions"
+required-features = ["test-utils"]
+
+[[test]]
 name = "offline_queue_guide"
 required-features = ["test-utils"]
