@@ -123,6 +123,9 @@ variant needs an arm for each. Your own `AccessLogger` keeps compiling; its `sea
 
 ### Android and offline work
 
+Documentation only; nothing to change. See [Sending offline work](offline-queue.md) if your app
+needs to send work done offline to a server.
+
 ### Roles for reading and changing
 
 `RequireRoles` allows and refuses the same requests as before until you add `with_write_roles`. Two

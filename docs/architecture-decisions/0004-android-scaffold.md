@@ -3,7 +3,7 @@
 - Status: **Accepted**
 - Date: 2026-10-30
 - Deciders: Arc framework architecture (U-4, Q-17, Q-17a)
-- Related: [ADR 0003: Shared Stack UI Adapters](0003-shared-stack-ui-adapters.md), [Your first Android app](../android.md), `progress.md`
+- Related: [ADR 0003: Shared Stack UI Adapters](0003-shared-stack-ui-adapters.md), [Your first Android app](../android.md), [Sending offline work](../offline-queue.md), `progress.md`
 
 ## Context
 
