@@ -47,7 +47,7 @@ impl ResponseError for AppError {
                     EventStoreError::CommitUnknown { .. } => HttpResponse::InternalServerError()
                         .json(serde_json::json!({
                             "error": "CommitUnknown",
-                            "message": "The request may or may not have been saved. Check before you send it again."
+                            "message": "The request may or may not have been saved. Send the same request again, with the same ids, not a new one."
                         })),
                     _ => HttpResponse::InternalServerError().json(serde_json::json!({
                         "error": "InternalServerError",

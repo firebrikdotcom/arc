@@ -141,10 +141,10 @@ pub enum EventStoreError {
     /// The commit was sent, and no answer said whether it succeeded: the connection was lost,
     /// or the database stopped, meanwhile. Everything of the append is stored, or nothing is.
     ///
-    /// It is never transient: running the command again could save it twice. Load the stream, or
-    /// send the same events (the same `event_id`s) again: a
-    /// [`DuplicateEvent`](Self::DuplicateEvent) then says that the first try was stored. See
-    /// "Safe retries" in `docs/command-bus.md`.
+    /// It is never transient: running the command again could save it twice. Send the same
+    /// events (the same `event_id`s) again: a [`DuplicateEvent`](Self::DuplicateEvent) then says
+    /// that the first try was stored. Loading the stream does not settle it, because the database
+    /// can still be finishing the commit. See "Safe retries" in `docs/command-bus.md`.
     #[error("the commit's outcome is unknown, the events may or may not be stored: {message}")]
     CommitUnknown { message: String },
 

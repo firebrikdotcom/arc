@@ -204,7 +204,14 @@ async fn deposit(
   sends the same request, it keeps the same id.
 - **After `CommitUnknown`** nobody knows whether the events are saved. Sending the same
   request again, with the same ids, answers it: either it is saved now, or the answer is
-  `DuplicateEvent` and you compare as above. With new ids it could be saved twice.
+  `DuplicateEvent` and you compare as above. With new ids it could be saved twice. Loading the
+  stream does not settle it: finding the events proves that they are saved, but not finding them
+  proves nothing, because the database can still be finishing the commit.
+  A timeout or a cancelled request around `dispatch` or `transaction` leaves the same doubt,
+  without an error that says so.
+  Events saved this way were not delivered. With [durable publication](#durable-publication) the
+  relay delivers them. Without it nobody does, also not when the resend answers `DuplicateEvent`,
+  so read models miss them until `ProjectionEngine::sync_all` runs.
 - **After `PublishFailed`** the events are saved and only their delivery failed. Do not send
   the command again with a new id.
 
@@ -243,10 +250,20 @@ async fn transfer(
 }
 ```
 
-**Give the events fixed ids.** In this example `withdrawal()`, `deposit()` and `record()` put an event
-id in their commands that is derived from the id of the transfer, and that is the same on every try.
-A client that got no answer can then send the transfer again without moving the money twice: see
-[Safe retries](#safe-retries).
+**Give the events fixed ids, a different one for each command.** Here `withdrawal()`, `deposit()` and
+`record()` each derive their own from the id of the transfer, so that it is the same on every try:
+
+```rust
+let withdrawal_id = Uuid::new_v5(&transfer_id, b"withdrawal");
+let deposit_id = Uuid::new_v5(&transfer_id, b"deposit");
+let record_id = Uuid::new_v5(&transfer_id, b"record");
+```
+
+One id for all three is a `DuplicateEvent` on the first try already, and nothing is saved.
+With fixed ids, a client that got no answer can send the transfer again without moving the money
+twice. The answer is then `DuplicateEvent`, or `HandleFailed` when a rule refuses the second try
+first, for example because the first one emptied the account. See [Safe retries](#safe-retries) for
+how to tell both from a real refusal.
 
 Each command names the command bus of its own aggregate. The closure uses references (`accounts`,
 `order`), because it can run more than once; with an owned `Arc`, take `let accounts = &accounts;`
@@ -261,11 +278,13 @@ Commands run one at a time. Await each `tx.dispatch` before you start the next: 
   returns an error, or on a `ConcurrencyConflict` or a `DuplicateEvent` of any of the aggregates.
 - One error does not tell which of the two happened: `CommitUnknown`, when the connection was lost
   during the commit (`error.is_commit_unknown()`). Never treat it as "nothing was saved". Send the
-  same commands again with the same event ids, or load the streams and look.
+  same commands again with the same event ids. Loading the streams is not enough: see
+  [Safe retries](#safe-retries).
 - A failed command stops the transaction even if the closure ignores its error: the first error is
   returned. A command that the closure cancels (a timeout) or never awaits counts as failed too.
 - The closure must be finished with the transaction when it returns. If a clone of `tx` is still
-  alive, in a spawned task that was not awaited for example, nothing is saved.
+  alive, in a spawned task that was not awaited for example, nothing is saved. If a task reports
+  through a channel, await the task too, or drop its `tx` before it sends.
 - A later command on the same aggregate sees the events of the earlier one.
 - Projections, handlers and publication start only after the commit. The events of each command go
   through its own bus, in the order of the commands, with that bus's
@@ -278,8 +297,8 @@ that means *saved*: do not send the commands again.
 **Use [durable publication](#durable-publication) on every bus that takes part.** The events of a
 transaction are delivered one command after another. If the caller goes away in between (a closed
 request, a timeout around `transaction`, a crash), the later deliveries never run, and one aggregate
-is projected and the other is not. With durable publication those events stay pending and the relay
-delivers them.
+is projected and the other is not. The same goes for events that were saved although the answer was
+`CommitUnknown`. With durable publication those events stay pending and the relay delivers them.
 
 **Retries.** A [transient database error](#retrying-transient-database-errors) runs the whole closure
 again, under the retry policy of the bus that `transaction` was called on. Keep emails, calls to other
