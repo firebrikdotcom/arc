@@ -16,6 +16,12 @@
 //! `EventStore::append` MUST call `event.audit.validate()?` for each event
 //! before persisting. The `CommandBus` validates first, but the store is the
 //! durable boundary — it must not trust upstream.
+//!
+//! ## Duplicate events
+//!
+//! An `event_id` is stored once. An append that repeats one MUST store nothing and return
+//! [`EventStoreError::DuplicateEvent`] with the first repeated id in batch order, also when
+//! the append would be a version conflict.
 
 use crate::audit::AuditError;
 use crate::event::Event;
@@ -24,7 +30,9 @@ use crate::event::NewEvent;
 use crate::integrity::IntegrityError;
 use crate::snapshot::Snapshot;
 use async_trait::async_trait;
+use std::collections::HashSet;
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Version check strategy for optimistic concurrency control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +65,17 @@ pub enum EventStoreError {
         expected: i64,
         actual: i64,
     },
+
+    /// The append carries an event whose `event_id` is already stored, in this stream or any
+    /// other, or carries the same `event_id` twice. Nothing of the append was stored.
+    ///
+    /// It wins over [`ConcurrencyConflict`](Self::ConcurrencyConflict) and
+    /// [`InvalidSequence`](Self::InvalidSequence), because a client that resends a request
+    /// usually resends its old expected version too. It says only that the id is taken: compare
+    /// the stored event with the request before you report success (see "Safe retries" in
+    /// `docs/command-bus.md`).
+    #[error("event id {event_id} is already used")]
+    DuplicateEvent { event_id: Uuid },
 
     #[error("Aggregate not found: {aggregate_id}")]
     AggregateNotFound { aggregate_id: String },
@@ -145,7 +164,8 @@ impl EventStoreError {
 
     /// Whether running the operation again can succeed: only [`Transient`](Self::Transient).
     /// A [`ConcurrencyConflict`](Self::ConcurrencyConflict) is never transient: the command
-    /// was decided on a stale version and the caller must decide again.
+    /// was decided on a stale version and the caller must decide again. Neither is a
+    /// [`DuplicateEvent`](Self::DuplicateEvent): the id stays taken.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         matches!(self, EventStoreError::Transient { .. })
@@ -205,6 +225,18 @@ pub fn validate_audit_batch(aggregate_id: &str, events: &[Event]) -> EventStoreR
             .map_err(|e| EventStoreError::invalid_audit(aggregate_id, idx, e))?;
     }
     Ok(())
+}
+
+/// Helper for store implementations: the first `event_id` that an earlier event of the same
+/// batch already has. Such a batch is an
+/// [`EventStoreError::DuplicateEvent`] before the database is touched.
+#[must_use]
+pub fn first_repeated_id(events: &[Event]) -> Option<Uuid> {
+    let mut seen = HashSet::with_capacity(events.len());
+    events
+        .iter()
+        .map(|event| event.event_id)
+        .find(|id| !seen.insert(*id))
 }
 
 /// Which events [`EventStore::stream_for_projection`] reads.
@@ -508,6 +540,21 @@ mod in_memory {
         }
     }
 
+    /// Refuse a batch with an `event_id` that is stored or repeated, as the SQL stores do.
+    fn reject_duplicates(stored: &[Event], events: &[Event]) -> EventStoreResult<()> {
+        let stored: HashSet<Uuid> = stored.iter().map(|event| event.event_id).collect();
+        let duplicate = first_repeated_id(events).or_else(|| {
+            events
+                .iter()
+                .map(|event| event.event_id)
+                .find(|id| stored.contains(id))
+        });
+        match duplicate {
+            Some(event_id) => Err(EventStoreError::DuplicateEvent { event_id }),
+            None => Ok(()),
+        }
+    }
+
     #[async_trait]
     impl EventStore for InMemoryEventStore {
         async fn append(
@@ -519,6 +566,7 @@ mod in_memory {
             validate_audit_batch(aggregate_id, &events)?;
 
             let mut store = self.events.lock().await;
+            reject_duplicates(&store, &events)?;
 
             let current_version = store
                 .iter()
@@ -555,6 +603,7 @@ mod in_memory {
         ) -> EventStoreResult<()> {
             validate_audit_batch(aggregate_id, &events)?;
             let mut store = self.events.lock().await;
+            reject_duplicates(&store, &events)?;
             let current_version = store
                 .iter()
                 .filter(|event| {
@@ -864,6 +913,85 @@ mod tests {
         );
         assert_eq!(store.load_event("Order", "u1", 1).await.unwrap(), None);
         assert_eq!(store.load_event("User", "u1", 2).await.unwrap(), None);
+    }
+
+    fn stamped(aggregate_id: &str, sequence: i64) -> Event {
+        Event::new(NewEvent {
+            aggregate_type: "User",
+            aggregate_id,
+            sequence,
+            event_type: "X",
+            payload: serde_json::json!({}),
+        })
+        .with_audit(AuditMetadata::test_default())
+    }
+
+    fn is_duplicate(result: &EventStoreResult<()>, id: Uuid) -> bool {
+        matches!(result, Err(EventStoreError::DuplicateEvent { event_id }) if *event_id == id)
+    }
+
+    #[test]
+    fn duplicate_event_names_the_id_and_is_not_transient() {
+        let event_id = Uuid::new_v4();
+        let error = EventStoreError::DuplicateEvent { event_id };
+        assert_eq!(
+            error.to_string(),
+            format!("event id {event_id} is already used")
+        );
+        assert!(!error.is_transient());
+    }
+
+    #[tokio::test]
+    async fn repeated_id_in_one_batch_is_duplicate() {
+        let first = stamped("u1", 1);
+        let mut second = stamped("u1", 2);
+        assert_eq!(first_repeated_id(&[first.clone(), second.clone()]), None);
+        second.event_id = first.event_id;
+        let events = vec![first.clone(), second];
+        assert_eq!(first_repeated_id(&events), Some(first.event_id));
+
+        let store = InMemoryEventStore::new();
+        let result = store.append("u1", VersionCheck::New, events).await;
+        assert!(is_duplicate(&result, first.event_id), "{result:?}");
+        assert!(store.load("u1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_event_id_reports_duplicate_event() {
+        let store = InMemoryEventStore::new();
+        let first = stamped("u1", 1);
+        store
+            .append("u1", VersionCheck::New, vec![first.clone()])
+            .await
+            .unwrap();
+
+        // Another stream, after a new event; and the same request with its old version.
+        let mut copy = stamped("u2", 2);
+        copy.event_id = first.event_id;
+        let other = store
+            .append_to(
+                "User",
+                "u2",
+                VersionCheck::New,
+                vec![stamped("u2", 1), copy],
+            )
+            .await;
+        let resent = store
+            .append("u1", VersionCheck::New, vec![first.clone()])
+            .await;
+        for result in [other, resent] {
+            assert!(is_duplicate(&result, first.event_id), "{result:?}");
+        }
+        assert_eq!(store.stream_all(0).await.unwrap().len(), 1);
+
+        // New ids with the old version are still a conflict.
+        let stale = store
+            .append("u1", VersionCheck::New, vec![stamped("u1", 1)])
+            .await;
+        assert!(
+            matches!(stale, Err(EventStoreError::ConcurrencyConflict { .. })),
+            "{stale:?}"
+        );
     }
 
     #[tokio::test]

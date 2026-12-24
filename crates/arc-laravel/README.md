@@ -150,7 +150,7 @@ and Diesel stay SQLite-only.
 
 - `tests/postgres.rs` (PostgreSQL only): a conflict inside `db::transaction` leaves the
   transaction usable (savepoint recovery after `23505`), racing appends give one winner and
-  one `ConcurrencyConflict`, a duplicate `event_id` is not a conflict, concurrent `Auto`
+  one `ConcurrencyConflict`, a `DuplicateEvent` leaves the transaction usable too, concurrent `Auto`
   appends leave no gaps, the cursor never passes an append still in flight, a later seed
   never raises the cursor (`LEAST`), flushes don't block appends behind a long transaction, a
   flush inside the application's transaction takes no table lock, `40001`/`55P03` are

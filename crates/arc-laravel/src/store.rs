@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_core::audit::AuditMetadata;
 use arc_core::event::Event;
 use arc_core::event_store::{
-    AppendRequest, EventStore, EventStoreError, EventStoreResult, VersionCheck,
+    AppendRequest, EventStore, EventStoreError, EventStoreResult, VersionCheck, first_repeated_id,
     validate_audit_batch,
 };
 use arc_core::integrity::{
@@ -533,6 +533,9 @@ impl LaravelEventStore {
 
         // Defense-in-depth: reject any event with invalid audit before touching the DB.
         validate_audit_batch(aggregate_id, &new_events)?;
+        if let Some(event_id) = first_repeated_id(&new_events) {
+            return Err(EventStoreError::DuplicateEvent { event_id });
+        }
 
         let (connection, dialect) = self.db_connection()?;
         let integrity = self.integrity.as_deref();
@@ -576,11 +579,13 @@ impl LaravelEventStore {
                         // A stale expectation reports the conflict, as when the head is read.
                         let actual =
                             stream_version(tx, dialect, aggregate_type, aggregate_id).await?;
-                        return Ok(Err(if actual == expected {
+                        let error = if actual == expected {
                             error
                         } else {
                             conflict(aggregate_id, expected, actual)
-                        }));
+                        };
+                        let stored = stored_ids(tx.query(sql::STORED_IDS.on(dialect)), new_events);
+                        return Ok(Err(duplicate_or(&stored.await?, new_events, error)));
                     }
 
                     // The event at `expected` must exist (the stream may be shorter than the
@@ -597,7 +602,10 @@ impl LaravelEventStore {
                         let Some(row) = row else {
                             let actual =
                                 stream_version(tx, dialect, aggregate_type, aggregate_id).await?;
-                            return Ok(Err(conflict(aggregate_id, expected, actual)));
+                            let error = conflict(aggregate_id, expected, actual);
+                            let stored =
+                                stored_ids(tx.query(sql::STORED_IDS.on(dialect)), new_events);
+                            return Ok(Err(duplicate_or(&stored.await?, new_events, error)));
                         };
                         if integrity.is_some() {
                             match previous_from_row(Some(&row), aggregate_id) {
@@ -642,6 +650,11 @@ impl LaravelEventStore {
                             Ok(None) => return Err(RolledBack::conflict(expected)),
                             Err(error) if is_sequence_conflict(&error, dialect) => {
                                 return Err(RolledBack::conflict(expected));
+                            }
+                            Err(error) if is_duplicate_event_id(&error, dialect) => {
+                                return Err(RolledBack::error(EventStoreError::DuplicateEvent {
+                                    event_id: event.event_id,
+                                }));
                             }
                             Err(error) => return Err(error),
                         }
@@ -732,7 +745,14 @@ impl LaravelEventStore {
                         .await
                         .map_err(database_error)?
                         .flatten();
-                    Err(conflict(aggregate_id, expected, actual.unwrap_or(0)))
+                    let error = conflict(aggregate_id, expected, actual.unwrap_or(0));
+                    // The winner may be the same request, sent twice. Asked after the rollback:
+                    // before it, this append's own earlier rows would look stored.
+                    let stored =
+                        stored_ids(read(&connection, sql::STORED_IDS, dialect), new_events)
+                            .await
+                            .map_err(database_error)?;
+                    Err(duplicate_or(&stored, new_events, error))
                 }
                 None => Err(database_error(error)),
             },
@@ -1494,7 +1514,7 @@ const STREAM_SEQUENCE_KEY: &str = "events_aggregate_type_aggregate_id_sequence_k
 
 /// Whether an insert into `events` hit the UNIQUE (aggregate_type, aggregate_id, sequence)
 /// index: another writer appended at that version first. Any other unique violation (a
-/// duplicate `event_id`) is not a conflict.
+/// [duplicate `event_id`](is_duplicate_event_id)) is not a conflict.
 fn is_sequence_conflict(error: &laravel::Error, dialect: Dialect) -> bool {
     server_error_of(error).is_some_and(|error| {
         error.kind == ErrorKind::UniqueViolation
@@ -1503,6 +1523,45 @@ fn is_sequence_conflict(error: &laravel::Error, dialect: Dialect) -> bool {
                 Dialect::Postgres => error.constraint.as_deref() == Some(STREAM_SEQUENCE_KEY),
             }
     })
+}
+
+/// The name PostgreSQL gives the `event_id` column's inline UNIQUE constraint.
+const EVENT_ID_KEY: &str = "events_event_id_key";
+
+/// Whether an insert into `events` hit the UNIQUE `event_id` column: the event is already
+/// stored, in this stream or another.
+fn is_duplicate_event_id(error: &laravel::Error, dialect: Dialect) -> bool {
+    server_error_of(error).is_some_and(|error| {
+        error.kind == ErrorKind::UniqueViolation
+            && match dialect {
+                Dialect::Sqlite => error.message.contains("events.event_id"),
+                Dialect::Postgres => error.constraint.as_deref() == Some(EVENT_ID_KEY),
+            }
+    })
+}
+
+/// The ids of `events` that are stored. `query` runs [`sql::STORED_IDS`], in the append's
+/// transaction or after it rolled back.
+async fn stored_ids(query: Query<'_>, events: &[Event]) -> laravel::Result<Vec<String>> {
+    let ids: Vec<Uuid> = events.iter().map(|event| event.event_id).collect();
+    let rows = query
+        .bind(serde_json::json!(ids).to_string())
+        .select()
+        .await?;
+    rows.iter().map(|row| row.try_get("event_id")).collect()
+}
+
+/// [`EventStoreError::DuplicateEvent`] for the first of `events` whose id is in `stored`, else
+/// `error`: a duplicate wins over a version conflict, because a client that resends a request
+/// usually resends its old expected version too.
+fn duplicate_or(stored: &[String], events: &[Event], error: EventStoreError) -> EventStoreError {
+    events
+        .iter()
+        .map(|event| event.event_id)
+        .find(|id| stored.contains(&id.to_string()))
+        .map_or(error, |event_id| EventStoreError::DuplicateEvent {
+            event_id,
+        })
 }
 
 /// The database server's (or SQLite engine's) own error inside `error`, if it is one.

@@ -2374,6 +2374,35 @@ mod tests {
             assert_eq!(store.appends(), 1);
         }
 
+        /// The id the injected duplicate reports.
+        const TAKEN: uuid::Uuid = uuid::Uuid::from_u128(7);
+
+        fn duplicate(_: &str) -> EventStoreError {
+            EventStoreError::DuplicateEvent { event_id: TAKEN }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn duplicate_event_is_not_retried() {
+            let mut store = FlakyStore::new(0, 1);
+            store.error = duplicate;
+            let deliveries = Deliveries::default();
+            let error = bus(&store, &deliveries)
+                .dispatch(command("duplicate"), ctx())
+                .await
+                .unwrap_err();
+            assert!(!error.is_transient());
+            assert!(matches!(
+                error,
+                CommandBusError::AppendFailed {
+                    source: EventStoreError::DuplicateEvent { event_id: TAKEN },
+                    ..
+                }
+            ));
+            assert_eq!(store.appends(), 1);
+            assert_eq!(handled("duplicate"), 1);
+            assert_eq!(deliveries.count.load(Ordering::SeqCst), 0);
+        }
+
         #[tokio::test(start_paused = true)]
         async fn publish_failures_are_never_retried() {
             let store = FlakyStore::new(0, 0);

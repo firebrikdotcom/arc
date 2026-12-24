@@ -37,6 +37,13 @@ impl ResponseError for AppError {
                             "message": "Resource was modified by another request. Please try again."
                         }))
                     }
+                    EventStoreError::DuplicateEvent { event_id } => {
+                        HttpResponse::Conflict().json(serde_json::json!({
+                            "error": "DuplicateEvent",
+                            "message": "This event id is already used.",
+                            "event_id": event_id
+                        }))
+                    }
                     _ => HttpResponse::InternalServerError().json(serde_json::json!({
                         "error": "InternalServerError",
                         "message": "Storage error."
@@ -99,5 +106,26 @@ mod tests {
             },
         });
         assert_eq!(err.error_response().status(), StatusCode::CONFLICT);
+    }
+
+    #[actix_web::test]
+    async fn duplicate_event_maps_to_conflict() {
+        let event_id = uuid::Uuid::new_v4();
+        let err = AppError::CommandFailed(CommandBusError::AppendFailed {
+            aggregate_id: "u-1".to_string(),
+            source: EventStoreError::DuplicateEvent { event_id },
+        });
+        let resp = err.error_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "DuplicateEvent",
+                "message": "This event id is already used.",
+                "event_id": event_id
+            })
+        );
     }
 }
