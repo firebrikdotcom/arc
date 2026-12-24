@@ -24,6 +24,8 @@ pub struct CreatedResource {
     pub type_name: String,
     pub files: Vec<PathBuf>,
     pub api_path: Option<String>,
+    /// Things the person should know about what was generated.
+    pub warnings: Vec<String>,
 }
 
 struct Names {
@@ -147,7 +149,16 @@ pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String
     }
     format_project(&resource.root)?;
 
+    let mut warnings = Vec::new();
+    if !resource.roles.is_empty() && open_api(resource) {
+        warnings.push(format!(
+            "the API routes under /api/{} are open: --roles guards only the browser pages. To guard the API, add `.wrap(RequireRoles::new(..))` and `.wrap(RequireJwt)` to them, or generate with --api-auth jwt",
+            names.view
+        ));
+    }
+
     Ok(CreatedResource {
+        warnings,
         type_name: names.type_name,
         files: files.into_iter().map(|file| file.relative).collect(),
         api_path: resource.api.then(|| format!("/api/{}", names.view)),
@@ -165,6 +176,11 @@ fn format_project(root: &Path) -> Result<(), String> {
     } else {
         Err("cargo fmt failed for generated resource".into())
     }
+}
+
+/// An API is generated and nothing authenticates it, so no role list can guard it.
+fn open_api(resource: &NewResource) -> bool {
+    resource.api && resource.api_auth.as_deref() != Some("jwt")
 }
 
 fn validate_auth(resource: &NewResource) -> Result<(), String> {
@@ -197,12 +213,20 @@ fn validate_auth(resource: &NewResource) -> Result<(), String> {
     if !resource.write_roles.is_empty() && resource.roles.is_empty() {
         return Err("--write-roles requires --roles (the roles that may read)".into());
     }
-    if let Some(role) = resource.write_roles.iter().find(|role| {
-        role.is_empty() || role.trim() != role.as_str() || role.contains(['"', '\\', '\n'])
-    }) {
-        return Err(format!(
-            "--write-roles has an invalid role name `{role}`; use names separated by commas, without spaces: editor,admin"
-        ));
+    for (flag, roles) in [
+        ("--roles", &resource.roles),
+        ("--write-roles", &resource.write_roles),
+    ] {
+        if let Some(role) = roles.iter().find(|role| {
+            role.is_empty() || role.trim() != role.as_str() || role.contains(['"', '\\', '\n'])
+        }) {
+            return Err(format!(
+                "{flag} has an invalid role name `{role}`; use names separated by commas, without spaces: editor,admin"
+            ));
+        }
+    }
+    if !resource.write_roles.is_empty() && open_api(resource) {
+        return Err("--write-roles cannot guard an API without authentication; add --api-auth jwt, or remove --api".into());
     }
     let manifest =
         fs::read_to_string(resource.root.join("Cargo.toml")).map_err(|e| e.to_string())?;
@@ -1036,6 +1060,7 @@ fn create_android_resource(
                 type_name: names.type_name.clone(),
                 files: vec![],
                 api_path: None,
+                warnings: vec![],
             });
         }
         return Err(android_conflict([format!(
@@ -1141,6 +1166,7 @@ fn create_android_resource(
         type_name: names.type_name.clone(),
         files: created,
         api_path: None,
+        warnings: vec![],
     })
 }
 
@@ -1521,6 +1547,16 @@ mod tests {
         roles: &str,
         write_roles: &str,
     ) -> Result<PathBuf, String> {
+        let generated = generate_role_resource(destination, roles, write_roles, Some("jwt"))?;
+        Ok(generated.0)
+    }
+
+    fn generate_role_resource(
+        destination: &Path,
+        roles: &str,
+        write_roles: &str,
+        api_auth: Option<&str>,
+    ) -> Result<(PathBuf, CreatedResource), String> {
         let root = create_project(&NewProject {
             api: false,
             name: "role-lists".into(),
@@ -1536,17 +1572,17 @@ mod tests {
             let names = value.split(',').filter(|_| !value.is_empty());
             names.map(str::to_owned).collect()
         };
-        create_resource(&NewResource {
+        let created = create_resource(&NewResource {
             name: "Record".into(),
             root: root.clone(),
             api: true,
             ui: true,
-            api_auth: Some("jwt".into()),
+            api_auth: api_auth.map(str::to_owned),
             ui_auth: Some("session".into()),
             roles: list(roles),
             write_roles: list(write_roles),
         })?;
-        Ok(root)
+        Ok((root, created))
     }
     fn role_calls(root: &Path) -> Vec<String> {
         ["ui.rs", "api.rs"]
@@ -1589,6 +1625,47 @@ mod tests {
             let destination = temp_root();
             let error = role_resource(&destination, "viewer", invalid).unwrap_err();
             assert!(error.contains("invalid role name"), "{invalid}: {error}");
+            assert!(!destination.join("role-lists/src/domain/record").exists());
+            fs::remove_dir_all(destination).unwrap();
+        }
+    }
+
+    #[test]
+    fn write_roles_are_refused_for_an_open_api() {
+        for api_auth in [None, Some("none")] {
+            let destination = temp_root();
+            let error = generate_role_resource(&destination, "viewer", "editor", api_auth)
+                .map(|_| ())
+                .expect_err("an unguarded API must be refused");
+            assert!(error.contains("add --api-auth jwt"), "{error}");
+            assert!(!destination.join("role-lists/src/domain/record").exists());
+            fs::remove_dir_all(destination).unwrap();
+        }
+    }
+
+    #[test]
+    fn roles_without_api_auth_warn_that_the_api_is_open() {
+        let destination = temp_root();
+        let (_, created) = generate_role_resource(&destination, "viewer,editor", "", None).unwrap();
+        let warnings = created.warnings.join("\n");
+        assert!(warnings.contains("/api/records are open"), "{warnings}");
+        fs::remove_dir_all(destination).unwrap();
+
+        let destination = temp_root();
+        let (_, created) = generate_role_resource(&destination, "viewer", "", Some("jwt")).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn roles_with_invalid_names_are_refused() {
+        for invalid in ["viewer,", "viewer, editor", "vie\"wer"] {
+            let destination = temp_root();
+            let error = role_resource(&destination, invalid, "").unwrap_err();
+            assert!(
+                error.contains("--roles has an invalid role name"),
+                "{invalid}: {error}"
+            );
             assert!(!destination.join("role-lists/src/domain/record").exists());
             fs::remove_dir_all(destination).unwrap();
         }

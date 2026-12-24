@@ -216,6 +216,9 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     created.type_name
                 );
             }
+            for warning in created.warnings {
+                eprintln!("warning: {warning}");
+            }
             Ok(())
         }
         Some("console") => {
