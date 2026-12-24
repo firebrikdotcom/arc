@@ -319,7 +319,7 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
         }
         // The event id is already stored: a request sent twice.
         Some(CommandBusError::AppendFailed { source: EventStoreError::DuplicateEvent { .. }, .. }) => {
-            laravel::abort_with(409, "this request was already saved")
+            laravel::abort_with(409, "this event id is already used")
         }
         // Everything else, including a busy database that ran out of retries
         // (`arc_laravel::is_retryable`), stays a 500.

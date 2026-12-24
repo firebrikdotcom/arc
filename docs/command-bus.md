@@ -126,7 +126,9 @@ async fn handle(&self, command: Deposit) -> Result<Vec<Event>, AccountError> {
 
 ```rust
 use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
+use arc_core::event_store::EventStoreError;
 
+// `Deposit` derives `Clone`.
 enum Outcome {
     /// Saved, now or by an earlier try of the same request.
     Accepted,
@@ -198,7 +200,7 @@ async fn deposit(
 
 Arc does not store request ids or first answers of its own; the event is the record.
 `arc-web`'s `AppError` answers a `DuplicateEvent` with 409 and
-`{"error":"DuplicateEvent","message":"This event was already saved.","event_id":"..."}`.
+`{"error":"DuplicateEvent","message":"This event id is already used.","event_id":"..."}`.
 
 ## Delivery timing
 

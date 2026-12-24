@@ -33,7 +33,7 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
         Some(CommandBusError::AppendFailed {
             source: EventStoreError::DuplicateEvent { .. },
             ..
-        }) => laravel::abort_with(409, "this request was already saved"),
+        }) => laravel::abort_with(409, "this event id is already used"),
         _ => error,
     }
 }

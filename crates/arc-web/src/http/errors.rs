@@ -40,7 +40,7 @@ impl ResponseError for AppError {
                     EventStoreError::DuplicateEvent { event_id } => {
                         HttpResponse::Conflict().json(serde_json::json!({
                             "error": "DuplicateEvent",
-                            "message": "This event was already saved.",
+                            "message": "This event id is already used.",
                             "event_id": event_id
                         }))
                     }
@@ -123,7 +123,7 @@ mod tests {
             body,
             serde_json::json!({
                 "error": "DuplicateEvent",
-                "message": "This event was already saved.",
+                "message": "This event id is already used.",
                 "event_id": event_id
             })
         );

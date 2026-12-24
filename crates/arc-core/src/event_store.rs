@@ -74,7 +74,7 @@ pub enum EventStoreError {
     /// usually resends its old expected version too. It says only that the id is taken: compare
     /// the stored event with the request before you report success (see "Safe retries" in
     /// `docs/command-bus.md`).
-    #[error("event {event_id} is already stored")]
+    #[error("event id {event_id} is already used")]
     DuplicateEvent { event_id: Uuid },
 
     #[error("Aggregate not found: {aggregate_id}")]
@@ -936,7 +936,7 @@ mod tests {
         let error = EventStoreError::DuplicateEvent { event_id };
         assert_eq!(
             error.to_string(),
-            format!("event {event_id} is already stored")
+            format!("event id {event_id} is already used")
         );
         assert!(!error.is_transient());
     }
