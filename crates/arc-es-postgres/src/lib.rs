@@ -5537,6 +5537,7 @@ mod tests {
             .unwrap();
 
         let mut competitor = pool.begin().await.unwrap();
+        let competitor_pid = backend_pid(&mut competitor).await;
         sqlx::query(
             "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, payload, \"timestamp\")
              VALUES ($1, 'User', 'late', 2, 'Renamed', '{}', 0)",
@@ -5558,23 +5559,7 @@ mod tests {
         });
         // Wait until the append is blocked on the competitor's uncommitted key
         // (or has already finished, which the assertions below then report).
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                )
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-                if waiting > 0 || append.is_finished() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("append never blocked on the competitor's uncommitted key");
+        wait_until_blocked(&pool, competitor_pid, &append).await;
         competitor.commit().await.unwrap();
 
         let error = append.await.unwrap().unwrap_err();
@@ -5617,6 +5602,7 @@ mod tests {
             .unwrap();
 
         let mut competitor = plain.pool().begin().await.unwrap();
+        let competitor_pid = backend_pid(&mut competitor).await;
         sqlx::query(
             "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, payload, \"timestamp\")
              VALUES ($1, 'User', 'rr', 2, 'Renamed', '{}', 0)",
@@ -5636,23 +5622,7 @@ mod tests {
                 .await
         });
         // The append read head 1 and waits on the competitor's uncommitted sequence 2.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                )
-                .fetch_one(plain.pool())
-                .await
-                .unwrap();
-                if waiting > 0 || append.is_finished() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the append never waited for the competitor");
+        wait_until_blocked(plain.pool(), competitor_pid, &append).await;
         competitor.commit().await.unwrap();
 
         let error = append.await.unwrap().unwrap_err();
@@ -5661,6 +5631,41 @@ mod tests {
             "a conflict, not a serialization failure: {error:?}"
         );
         assert!(!error.is_transient(), "{error:?}");
+    }
+
+    async fn backend_pid(conn: &mut sqlx::PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    }
+
+    /// Wait until `append` waits for a lock of the session `holder`, or has finished, which the
+    /// caller's assertions then report. Not for any lock wait in the database: other tests have
+    /// theirs, and then the holder would commit before the append got to its insert.
+    async fn wait_until_blocked<T>(
+        pool: &PgPool,
+        holder: i32,
+        append: &tokio::task::JoinHandle<T>,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if blocked || append.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the append never waited for the competitor");
     }
 
     /// Heap line pointers in `events`: one per row ever inserted, committed or not. An insert
@@ -5717,6 +5722,7 @@ mod tests {
         let before = events_heap_items(&pool).await;
 
         let mut competitor = pool.begin().await.unwrap();
+        let competitor_pid = backend_pid(&mut competitor).await;
         sqlx::query(
             "INSERT INTO events (event_id, aggregate_type, aggregate_id, sequence, event_type, payload, \"timestamp\")
              VALUES ($1, 'User', 'lost', 3, 'Renamed', '{}', 0)",
@@ -5739,23 +5745,7 @@ mod tests {
                 )
                 .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                )
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-                if waiting > 0 || append.is_finished() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the insert of 3 never waited for the competitor");
+        wait_until_blocked(&pool, competitor_pid, &append).await;
         competitor.commit().await.unwrap();
 
         let error = append.await.unwrap().unwrap_err();
