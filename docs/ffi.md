@@ -123,7 +123,8 @@ let result = core.run(|stack| async move {
 }).await?;
 ```
 
-There is no implicit replay. Prepare schema (including the
+`sync_all()` only updates read tables from the events in the same database. There is no implicit
+replay. Prepare schema (including the
 `projection_checkpoints` table, which the generated Android `arc_base`
 migration creates) and call `sync_all()` before returning readiness. Initialization side effects must be idempotent: an ordinary failure
 or panic unblocks all current waiters and permits a later explicit retry with
@@ -131,8 +132,6 @@ the same configuration. The closure must never await opening its own
 aggregate/key, including recursive initialization from the same thread.
 
 ## Identity and retention
-
-`sync_all()` above only updates read tables from the events in the same database.
 
 Keys are opaque, cloneable, equal and hashable. SQLite keys canonicalize an
 existing file, including symlinks. For a new file they canonicalize the existing
