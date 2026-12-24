@@ -110,6 +110,15 @@ To let clients send a request again safely, see [Safe retries](command-bus.md#sa
 
 ### Access log in PostgreSQL
 
+Nothing changes unless you set `ACCESS_LOG_DRIVER=postgres` (see
+[Access logging](access-logging.md#save-entries-in-postgres)). The `access_log` table is created
+at the next start; entries of an existing SQLite journal are not copied. If your database already
+has a table named `access_log`, the server does not start with this driver.
+
+`AccessLogError` has two new variants, `Unsupported` and `Database`: a `match` that lists every
+variant needs an arm for each. Your own `AccessLogger` keeps compiling; its `search` returns
+`Unsupported` until you write one.
+
 ### Forgettable payloads
 
 ### Android and offline work

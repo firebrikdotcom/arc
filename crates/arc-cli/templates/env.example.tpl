@@ -22,6 +22,10 @@ JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
 RUST_LOG={{crate-name}}=info,arc_web=info,actix_web=info
 
+# Optional log of who read sensitive data, for handlers that call the access logger:
+# off (noop) by default. See Arc access-logging.md for the drivers and their limits.
+# ACCESS_LOG_DRIVER=noop
+
 # Shared arc-web security headers apply automatically. See Arc security-headers.md.
 # Optional complete policy overrides (unset by default; do not use empty values):
 # SECURITY_CSP="base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"

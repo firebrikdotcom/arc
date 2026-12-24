@@ -164,6 +164,7 @@ pub async fn record_read<T>(
             FailurePolicy::FailHard => {
                 tracing::error!(
                     error_kind = error_kind(&e),
+                    reason = safe_reason(&e),
                     "access log sink failed on regulated read — failing closed"
                 );
                 Err(AppError::AuditFailed {
@@ -172,7 +173,11 @@ pub async fn record_read<T>(
                 })
             }
             FailurePolicy::FailOpenWarn => {
-                tracing::warn!(error_kind = error_kind(&e), "access log sink rejected read");
+                tracing::warn!(
+                    error_kind = error_kind(&e),
+                    reason = safe_reason(&e),
+                    "access log sink rejected read"
+                );
                 Ok(AccessLogged::new(data))
             }
         },
@@ -191,7 +196,16 @@ impl<T: Serialize> Responder for AccessLogged<T> {
 fn error_kind(error: &AccessLogError) -> &'static str {
     match error {
         AccessLogError::Validation(_) => "validation",
-        AccessLogError::Sink(_) => "sink",
+        AccessLogError::Sink(_) | AccessLogError::Database { .. } => "sink",
+        AccessLogError::Unsupported => "unsupported",
+    }
+}
+
+/// What the logger failed at and why, when that is safe to log.
+fn safe_reason(error: &AccessLogError) -> String {
+    match error {
+        AccessLogError::Database { action, reason } => format!("{action} ({reason})"),
+        _ => "not given".into(),
     }
 }
 
