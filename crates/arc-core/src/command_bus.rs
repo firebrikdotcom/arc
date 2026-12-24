@@ -644,7 +644,12 @@ impl<A: Aggregate> CommandBus<A> {
     /// bus's database, whatever the bus's own aggregate is ([`EventStore::erase_subject`]). Safe to
     /// repeat. Read models, and other copies outside the event store, need steps of their own: see
     /// "Erase a person" in `docs/forgettable-payloads.md`.
+    ///
+    /// # Errors
+    ///
+    /// When `subject_id` is blank, and as the event store.
     pub async fn erase_subject(&self, subject_id: &str) -> Result<ErasureReport, EventStoreError> {
+        crate::personal::validate_subject(subject_id)?;
         self.event_store().erase_subject(subject_id).await
     }
 

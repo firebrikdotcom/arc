@@ -23,7 +23,10 @@ use arc_core::delivery::Delivery;
 #[cfg(feature = "nats")]
 use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
-use arc_core::projection::{ForcedRebuild, ProjectionEngine, ProjectionEngineHandler, SyncReport};
+use arc_core::projection::{
+    ForcedRebuild, ProjectionEngine, ProjectionEngineHandler, ProjectionError, ProjectionResult,
+    SyncReport,
+};
 use arc_core::retry::RetryPolicy;
 use arc_core::session::SessionStore;
 #[cfg(feature = "nats")]
@@ -40,6 +43,7 @@ type AppDataFn = dyn Fn(&mut ServiceConfig) + Send + Sync + 'static;
 /// Actix can later satisfy handlers requesting that exact bus.
 pub(crate) struct BuiltAggregateRuntime {
     configure: Arc<AppDataFn>,
+    projection_engine: Arc<ProjectionEngine>,
     publication_relay: Option<BackgroundTask>,
     projection_catch_up: Option<BackgroundTask>,
     shutdown: Arc<ShutdownFn>,
@@ -63,6 +67,51 @@ impl Drop for BackgroundTask {
     }
 }
 
+/// The application data of all registered aggregates.
+fn configure_aggregates(runtimes: &[BuiltAggregateRuntime], cfg: &mut ServiceConfig) {
+    let engines = runtimes.iter().map(|r| r.projection_engine.clone());
+    cfg.app_data(web::Data::new(ProjectionEngines(engines.collect())));
+    for runtime in runtimes {
+        runtime.configure(cfg);
+    }
+}
+
+/// The projections of every aggregate that the application registered, for handlers:
+/// `web::Data<arc_web::ProjectionEngines>`.
+///
+/// Every aggregate has a [`ProjectionEngine`] of its own, and `web::Data<ProjectionEngine>` is only
+/// the one of the aggregate that was registered last.
+pub struct ProjectionEngines(Vec<Arc<ProjectionEngine>>);
+
+impl ProjectionEngines {
+    /// The names of all projections ([`Projector::name`](arc_core::projection::Projector::name)).
+    pub fn projection_names(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .flat_map(|engine| engine.projection_names())
+            .collect()
+    }
+
+    /// [`ProjectionEngine::rebuild_projection`], whichever aggregate the projection belongs to.
+    ///
+    /// # Errors
+    ///
+    /// When no projection has this name, with the names that exist, and when the rebuild fails.
+    pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()> {
+        let has_it = |engine: &&Arc<ProjectionEngine>| {
+            let mut names = engine.projection_names().into_iter();
+            names.any(|registered| registered == name)
+        };
+        match self.0.iter().find(has_it) {
+            Some(engine) => engine.rebuild_projection(name).await,
+            None => Err(ProjectionError::other(format!(
+                "Projection not found: {name}; registered projections: {}",
+                self.projection_names().join(", ")
+            ))),
+        }
+    }
+}
+
 /// How projections are brought up to date at startup and while serving.
 /// Read once by `run`, before any database connection.
 #[derive(Clone, Debug, Default)]
@@ -82,9 +131,10 @@ impl BuiltAggregateRuntime {
         let shutdown_bus = command_bus.clone();
         let command_bus_data = web::Data::from(command_bus);
         let read_model_store_data = web::Data::from(read_model_store);
-        let projection_engine_data = web::Data::from(projection_engine);
+        let projection_engine_data = web::Data::from(projection_engine.clone());
 
         Self {
+            projection_engine,
             publication_relay: None,
             projection_catch_up: None,
             // Let queued after-response deliveries finish, then persist buffered
@@ -680,9 +730,7 @@ pub(crate) async fn run(
                 if let Some(registry) = &ui_registry {
                     cfg.app_data(web::Data::from(registry.clone()));
                 }
-                for runtime in aggregate_runtimes.iter() {
-                    runtime.configure(cfg);
-                }
+                configure_aggregates(&aggregate_runtimes, cfg);
                 for register_data in &plugin_app_data {
                     register_data.as_ref()(cfg);
                 }
@@ -1677,6 +1725,56 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[post("/rebuild/{projection}")]
+    async fn rebuild(
+        projection: web::Path<String>,
+        engines: web::Data<crate::ProjectionEngines>,
+    ) -> HttpResponse {
+        match engines.rebuild_projection(&projection).await {
+            Ok(()) => HttpResponse::Ok().finish(),
+            Err(error) => HttpResponse::NotFound().body(error.to_string()),
+        }
+    }
+
+    /// `web::Data<ProjectionEngine>` is only the engine of the last aggregate.
+    #[actix_web::test]
+    async fn a_handler_reaches_the_projections_of_every_aggregate() {
+        let event_store = InMemoryEventStore::new();
+        let read_models = Arc::new(InMemoryReadModelStore::new());
+        let (events, models) = (event_store.clone(), read_models.clone());
+        let products =
+            runtime::<ProductAggregate>(events, models, "ProductCreated", "products_view").await;
+        let (events, models) = (event_store, read_models.clone());
+        let orders = runtime::<OrderAggregate>(events, models, "OrderPlaced", "orders_view").await;
+        let runtimes = vec![products, orders];
+        let app = test::init_service(App::new().configure(move |cfg| {
+            configure_aggregates(&runtimes, cfg);
+            cfg.service(create_product)
+                .service(place_order)
+                .service(rebuild);
+        }))
+        .await;
+        let post = async |uri: &str| {
+            test::call_service(&app, test::TestRequest::post().uri(uri).to_request()).await
+        };
+        for (create, view) in [("/products", "products_view"), ("/orders", "orders_view")] {
+            assert!(post(create).await.status().is_success());
+            read_models.truncate(view).await.unwrap();
+            assert!(post(&format!("/rebuild/{view}"))
+                .await
+                .status()
+                .is_success());
+            let row = read_models.get(view, "shared-id").await.unwrap();
+            assert!(row.is_some(), "{view}");
+        }
+        let unknown = test::read_body(post("/rebuild/products").await).await;
+        assert_eq!(
+            unknown,
+            "Projection error: Projection not found: products; registered projections: \
+             products_view, orders_view"
+        );
     }
 
     // ---- build_session_store ----

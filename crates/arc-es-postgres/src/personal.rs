@@ -2,7 +2,9 @@
 //! Guide: `docs/forgettable-payloads.md`.
 use crate::{sqlx, sqlx_error, PostgresEventStore};
 use arc_core::event_store::{EventStoreError, EventStoreResult};
-use arc_core::personal::{ErasureReport, PersonalLookup, PersonalRecord, FORGETTABLE_PAYLOADS_ENV};
+use arc_core::personal::{
+    validate_subject, ErasureReport, PersonalLookup, PersonalRecord, FORGETTABLE_PAYLOADS_ENV,
+};
 use sqlx::Row as _;
 use uuid::Uuid;
 
@@ -11,6 +13,10 @@ const EXISTS: &str = "SELECT to_regclass('event_personal_data') IS NOT NULL \
      AND to_regclass('event_personal_erasures') IS NOT NULL";
 
 /// The erasures name no person: only events, and when.
+///
+/// Without `SET STATISTICS 0`, `ANALYZE` copies samples of a column to `pg_statistic`, where erased
+/// values and ids stay readable (`pg_stats`) until a later `ANALYZE` finds other rows. The plain index
+/// has no statistics of its own. Without them, the lookup by `subject_id` still uses the index.
 const SCHEMA: &str = "
 BEGIN;
 CREATE TABLE IF NOT EXISTS event_personal_data (
@@ -20,6 +26,10 @@ CREATE TABLE IF NOT EXISTS event_personal_data (
     salt TEXT NOT NULL,
     created_at_us BIGINT NOT NULL
 );
+ALTER TABLE event_personal_data
+    ALTER COLUMN subject_id SET STATISTICS 0,
+    ALTER COLUMN fields SET STATISTICS 0,
+    ALTER COLUMN salt SET STATISTICS 0;
 CREATE INDEX IF NOT EXISTS idx_event_personal_data_subject ON event_personal_data(subject_id);
 CREATE TABLE IF NOT EXISTS event_personal_erasures (
     event_id TEXT PRIMARY KEY,
@@ -132,6 +142,7 @@ impl PostgresEventStore {
     }
 
     pub(crate) async fn erase_personal(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+        validate_subject(subject_id)?;
         let mut tx = self.begin_write().await?;
         // The erasures come from the rows that this statement deleted, so another process's row
         // is never deleted without its erasure, or recorded as erased while it stays.

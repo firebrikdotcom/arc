@@ -34,7 +34,11 @@ A value that slips into an event cannot be erased. So these commands are refused
 - fields are chosen, but the store does not keep them apart (setting off, `arc-laravel`, custom store);
 - a chosen field is not in the payload (a misspelled name would otherwise go unnoticed);
 - the person's id is blank, or no field is named;
-- the payload already uses the key `$arc_personal`.
+- the payload already uses the key `$arc_personal`. With the setting off, only a payload that a reader
+  would take for one of Arc's is refused.
+
+Reading and erasing fail closed too: an event with markers whose hash cannot be read is an error, and so
+is erasing a blank id.
 
 ### The hash
 
@@ -61,6 +65,15 @@ all.
 Read models exist to show data, so the projection engine puts the values in just before `apply`. Event
 handlers, NATS and Benthos get markers: a broker keeps copies that Arc cannot erase.
 
+`apply_authoritative` gets an event store too, and most such projectors load their own stream from it.
+The engine passes a store that puts the values into what it loads. With the plain store, live delivery
+would show markers and a rebuild (which uses `apply`) values, so a projector could write blanks that its
+rebuild tests never show. Everything else goes to the real store unchanged; events to publish keep their
+markers. `personal::load` on such events does nothing.
+
+A projector that reads a plain type works until the first erasure. The engine cannot know that before,
+so it adds the event, the field and `Personal<T>` to the error. Generated projectors write `[erased]`.
+
 A rebuild reads the values first and commits later. After the commit it checks whether anyone was erased
 meanwhile, and runs again if so (three attempts, then an error). The live path has the same gap, for
 milliseconds. Closing it would need a lock shared by the event store and the read-model store, which
@@ -68,7 +81,23 @@ can be different databases. Instead the guide puts the rebuild after the erasure
 over a late write through the checkpoint.
 
 Error messages of projectors often repeat a value (serde's `invalid type: string "Ada"`), and they end
-in logs and HTTP answers. The engine leaves out a message that repeats a field of the event.
+in logs and HTTP answers. So do those of a database that refuses a row, and checkpointed projections
+write their rows only at the commit. The engine leaves out a message that repeats a personal value, a
+key inside one, or a word of it, from any event that the projector was given. This also hides some
+harmless messages. That is the safer mistake.
+
+### Rebuild from a handler
+
+Each aggregate has a projection engine of its own, and Actix keeps one value for each type, so
+`web::Data<ProjectionEngine>` is the last one. `arc_web::ProjectionEngines` holds all of them and finds
+the engine by the projection's name, which is unique in an app. The old value stays as it is.
+
+### PostgreSQL's statistics
+
+`ANALYZE` copies samples of a column into `pg_statistic`. They outlive the row, and `VACUUM FULL` does
+not remove them. The columns with the person's id, the fields and the salt have a statistics target of
+0, set in the transaction that creates the table. A later start only checks that the tables exist, and
+takes no lock on them.
 
 ### Repeated requests
 

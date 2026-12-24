@@ -64,7 +64,7 @@ use crate::event::Event;
 use crate::event::NewEvent;
 use crate::event_bus::EventHandler;
 use crate::event_store::{EventStore, ProjectionRead};
-use crate::personal::{self, Filled};
+use crate::personal::{self, Filled, FilledStore};
 use crate::read_model_store::{
     Checkpoint, CheckpointKey, CheckpointWrite, ProjectionCheckpoints, ProjectionReset,
     ReadModelStore, ReadModelTransaction, ResetCondition,
@@ -654,15 +654,19 @@ impl ProjectionEngine {
                     result => result?,
                 },
                 None => {
-                    let mut event = event.clone();
-                    let filled = self
-                        .fill(std::iter::once(&mut event))
+                    let events = FilledStore::new(self.event_store.as_ref());
+                    let mut readable = [event.clone()];
+                    events
+                        .fill(&mut readable)
                         .await
-                        .map_err(|e| handle_failed(projection.as_ref(), &event, e))?;
+                        .map_err(|e| handle_failed(projection.as_ref(), event, e))?;
                     projection
-                        .handle_authoritative(&event, self.event_store.as_ref())
+                        .handle_authoritative(&readable[0], &events)
                         .await
-                        .map_err(|e| apply_failed(projection.as_ref(), &event, &filled, e))?
+                        .map_err(|e| {
+                            let message = events.explain(e.to_string());
+                            handle_failed(projection.as_ref(), event, message)
+                        })?
                 }
             }
         }
@@ -713,6 +717,8 @@ impl ProjectionEngine {
                 );
                 return Ok(());
             }
+            // For every attempt: the person can have been erased since the last one.
+            let events = FilledStore::new(self.event_store.as_ref());
             if event.sequence > last + 1 {
                 let mut missing = self
                     .event_store
@@ -725,27 +731,25 @@ impl ProjectionEngine {
                         && handles.contains(&stored.event_type)
                 });
                 missing.sort_by_key(|stored| stored.sequence);
-                let filled = self
-                    .fill(missing.iter_mut())
+                events
+                    .fill(&mut missing)
                     .await
                     .map_err(|e| handle_failed(projection, event, e))?;
                 for stored in &missing {
-                    projection
-                        .apply_in(stored, &tx)
-                        .await
-                        .map_err(|e| apply_failed(projection, stored, &filled, e))?;
+                    projection.apply_in(stored, &tx).await.map_err(|e| {
+                        handle_failed(projection, stored, events.explain(e.to_string()))
+                    })?;
                 }
             }
-            // Again for every attempt: the person can have been erased since the last one.
-            let mut readable = event.clone();
-            let filled = self
-                .fill(std::iter::once(&mut readable))
+            let mut readable = [event.clone()];
+            events
+                .fill(&mut readable)
                 .await
                 .map_err(|e| handle_failed(projection, event, e))?;
             projection
-                .apply_authoritative_in(&readable, &tx, self.event_store.as_ref())
+                .apply_authoritative_in(&readable[0], &tx, &events)
                 .await
-                .map_err(|e| apply_failed(projection, &readable, &filled, e))?;
+                .map_err(|e| handle_failed(projection, event, events.explain(e.to_string())))?;
             tx.advance_checkpoint(CheckpointWrite {
                 key: key.clone(),
                 expected: checkpoint,
@@ -764,7 +768,11 @@ impl ProjectionEngine {
                         "checkpoint conflict; retrying"
                     );
                 }
-                Err(error) => return Err(handle_failed(projection, event, error)),
+                Err(error) => {
+                    // The database can repeat a value of a row that it refuses.
+                    let message = events.redact(error.to_string());
+                    return Err(handle_failed(projection, event, message));
+                }
             }
         }
     }
@@ -1153,10 +1161,10 @@ impl ProjectionEngine {
                 .await
                 .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
             for event in &pending {
-                projection
-                    .apply_in(event, &tx)
-                    .await
-                    .map_err(|e| apply_failed(projection, event, &filled, e))?;
+                projection.apply_in(event, &tx).await.map_err(|e| {
+                    let message = filled.explain(&pending, e.to_string());
+                    handle_failed(projection, event, message)
+                })?;
             }
             tx.advance_checkpoint(CheckpointWrite {
                 key: key.clone(),
@@ -1172,7 +1180,7 @@ impl ProjectionEngine {
                 Err(error) => {
                     return Err(ProjectionError::read_model_error(
                         projection.name(),
-                        error.to_string(),
+                        filled.redact(&pending, error.to_string()),
                     ))
                 }
             }
@@ -1255,7 +1263,12 @@ impl ProjectionEngine {
         let mut highest: BTreeMap<(String, String), i64> = BTreeMap::new();
         for event in &events {
             projection.apply_in(event, &tx).await.map_err(|e| {
-                let message = filled.redact([event], e.to_string());
+                // Its row holds what the earlier events of the same aggregate wrote.
+                let same_stream = events.iter().filter(|other| {
+                    other.aggregate_id == event.aggregate_id
+                        && other.aggregate_type == event.aggregate_type
+                });
+                let message = filled.explain(same_stream, e.to_string());
                 RebuildError::Apply(ProjectionError::rebuild_failed(name, message))
             })?;
             let entry = highest
@@ -1283,7 +1296,7 @@ impl ProjectionEngine {
             }
             Err(error) => Err(RebuildError::Apply(ProjectionError::rebuild_failed(
                 name,
-                error.to_string(),
+                filled.redact(&events, error.to_string()),
             ))),
         }
     }
@@ -1306,7 +1319,7 @@ impl ProjectionEngine {
                 return projection.rebuild(events).await;
             }
             projection.rebuild(events.clone()).await.map_err(|error| {
-                let message = filled.redact(&events, error.to_string());
+                let message = filled.explain(&events, error.to_string());
                 ProjectionError::rebuild_failed(projection.name(), message)
             })?;
             let outdated = filled.is_outdated(self.event_store.as_ref()).await;
@@ -1566,16 +1579,6 @@ fn handle_failed(
         event.event_id.to_string(),
         error.to_string(),
     )
-}
-
-/// [`handle_failed`] for an error of the projector itself, which had the event's personal fields.
-fn apply_failed(
-    projection: &dyn Projection,
-    event: &Event,
-    filled: &Filled,
-    error: ProjectionError,
-) -> ProjectionError {
-    handle_failed(projection, event, filled.redact([event], error.to_string()))
 }
 
 /// How often a rebuild starts again because a person was erased while it ran.

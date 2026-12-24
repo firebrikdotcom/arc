@@ -9,7 +9,9 @@ use arc_core::personal::PersonalLookup;
 use arc_core::read_model_store::ReadModelStore;
 use arc_es_postgres::{PostgresEventStore, PostgresReadModelStore, WriteGuard};
 use async_trait::async_trait;
-use personal_scenarios::{bus, ctx, register, Backend, Customer, Published, Signing, VIEW};
+use personal_scenarios::{
+    bus, ctx, engine, note, register, Backend, Customer, Customers, Published, Signing, VIEW,
+};
 use sqlx_core::{query_scalar::query_scalar, raw_sql::raw_sql, sql_str::AssertSqlSafe};
 use std::sync::Arc;
 use std::time::Duration;
@@ -134,6 +136,147 @@ impl Backend for Pg {
 
 all_personal_tests!(Pg);
 sql_personal_tests!(Pg);
+
+/// `ANALYZE` copies samples of a column to where they outlive an erasure. The personal table has no
+/// such copy, and the commands of the guide remove those of a read model.
+#[tokio::test]
+async fn an_erased_person_is_not_in_the_planner_statistics() {
+    let Some(db) = Pg::new().await else {
+        eprintln!("skipped: no live database configured");
+        return;
+    };
+    let store = db.store(true, Signing::None).await;
+    let customers = bus::<Customer>(store.clone(), &Published::default());
+    let engine = engine(store.clone(), db.read_models().await, Customers::default());
+    for n in 0..60 {
+        let command = register(&format!("c{n}"), &format!("person-{n}"), "Zyxgard");
+        customers.dispatch(command, ctx()).await.unwrap();
+    }
+    engine.rebuild_all().await.unwrap();
+    let statistics = async |value: &str| {
+        db.texts(format!(
+            "SELECT DISTINCT tablename::text FROM pg_stats WHERE schemaname = '{}' AND \
+             concat(most_common_vals, histogram_bounds) LIKE '%{value}%' ORDER BY 1",
+            db.schema
+        ))
+        .await
+    };
+    db.exec(&format!("ANALYZE event_personal_data; ANALYZE {VIEW}"))
+        .await;
+    assert_eq!(statistics("Zyxgard").await, [VIEW]);
+    // The person's id is in the events of this aggregate, but nowhere else.
+    assert!(statistics("person-").await.is_empty());
+
+    for n in 0..60 {
+        let erased = store.erase_subject(&format!("person-{n}")).await.unwrap();
+        assert_eq!(erased.events, 1);
+    }
+    engine.rebuild_all().await.unwrap();
+    let guide = include_str!("../../../docs/forgettable-payloads.md");
+    let commands: Vec<String> = guide
+        .lines()
+        .map(|line| line.trim().replace("customers_view", VIEW))
+        .filter(|line| line.starts_with("VACUUM (") || line.starts_with("ALTER TABLE customers"))
+        .collect();
+    let [vacuum_personal, vacuum_view, empty_view] = &commands[..] else {
+        panic!("{commands:?}")
+    };
+    db.exec(vacuum_personal).await;
+    assert_eq!(statistics("Zyxgard").await, [VIEW], "only read again");
+    db.exec(vacuum_view).await;
+    assert!(statistics("Zyxgard").await.is_empty());
+    // A table without rows keeps the statistics that it has.
+    let samples = "INSERT INTO customers SELECT 'x' || n, 1, '{\"name\": \"Zyxgard\"}' \
+                   FROM generate_series(1, 9) n";
+    db.exec(&format!(
+        "DELETE FROM {VIEW}; {samples}; ANALYZE {VIEW}; DELETE FROM {VIEW}"
+    ))
+    .await;
+    db.exec(vacuum_view).await;
+    assert_eq!(statistics("Zyxgard").await, [VIEW]);
+    db.exec(empty_view).await;
+    assert!(statistics("Zyxgard").await.is_empty());
+}
+
+/// When the person's id of a row was changed by hand, `erase_subject` does not find it. The guide has
+/// the SQL for that.
+#[tokio::test]
+async fn a_row_with_a_changed_person_can_be_erased_by_its_event() {
+    let Some(db) = Pg::new().await else {
+        eprintln!("skipped: no live database configured");
+        return;
+    };
+    let store = db.store(true, Signing::None).await;
+    let events = bus::<Customer>(store.clone(), &Published::default())
+        .dispatch(register("c1", "p1", "Ada"), ctx())
+        .await
+        .unwrap();
+    db.exec("UPDATE event_personal_data SET subject_id = 'other'")
+        .await;
+    assert_eq!(store.erase_subject("p1").await.unwrap().events, 0);
+    let guide = include_str!("../../../docs/forgettable-payloads.md");
+    let sql = guide.split("erase it by the event's id:").nth(1).unwrap();
+    let sql = sql.split("```").nth(1).unwrap().trim_start_matches("sql");
+    db.exec(&sql.replace("EVENT-ID", &events[0].event_id.to_string()))
+        .await;
+    assert_eq!(lookup(&store, "c1").await, PersonalLookup::Erased);
+    assert_eq!(db.dump("event_personal_data").await, "");
+}
+
+/// Every start runs `initialize_schema`: it must not wait for a lock on tables that are complete.
+#[tokio::test]
+async fn a_start_takes_no_lock_on_complete_tables() {
+    let Some(db) = Pg::new().await else {
+        eprintln!("skipped: no live database configured");
+        return;
+    };
+    let store = db.store(true, Signing::None).await;
+    let mut other = db.admin.pool().begin().await.unwrap();
+    // What an autovacuum holds. `ALTER TABLE ... SET STATISTICS` waits for it.
+    let lock = "LOCK TABLE event_personal_data IN SHARE UPDATE EXCLUSIVE MODE";
+    raw_sql(lock).execute(&mut *other).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), store.initialize_schema())
+        .await
+        .expect("waits for a lock")
+        .unwrap();
+    other.rollback().await.unwrap();
+}
+
+/// PostgreSQL repeats a value of a row that it refuses, and checkpointed projections write their
+/// rows only when they commit.
+#[tokio::test]
+async fn a_row_that_the_database_refuses_does_not_leak() {
+    let Some(db) = Pg::new().await else {
+        eprintln!("skipped: no live database configured");
+        return;
+    };
+    let store = db.store(true, Signing::None).await;
+    let engine = engine(store.clone(), db.read_models().await, Customers::default());
+    engine.sync_all().await.unwrap();
+    db.exec(&format!(
+        "ALTER TABLE {VIEW} ADD COLUMN n INT GENERATED ALWAYS AS ((data->>'name')::int) STORED"
+    ))
+    .await;
+    let customers = bus::<Customer>(store.clone(), &Published::default());
+    let mut events = Vec::new();
+    for command in [register("c1", "p1", "Zyxgard"), note("c1", "p1", "called")] {
+        events.extend(customers.dispatch(command, ctx()).await.unwrap());
+    }
+    let mut errors = vec![engine.process(&events[0]).await.unwrap_err().to_string()];
+    // The value is in an event that was missed, not in the delivered one.
+    let delivered = engine.process_external_delivery(&events[1]).await;
+    errors.push(delivered.unwrap_err().to_string());
+    for report in [engine.sync_all().await, engine.catch_up_all().await] {
+        errors.push(report.unwrap().failures[0].error.clone());
+    }
+    errors.push(engine.rebuild_all().await.unwrap_err().to_string());
+    for error in errors {
+        assert!(
+            !error.contains("Zyxgard") && error.contains("left out"),
+            "{error}"
+        );
+    }
+}
 
 /// Erasing needs `DELETE` on the personal rows and nothing on `events`; without it, it fails, says
 /// so and erases nothing.

@@ -183,6 +183,22 @@ For your code:
   (`arc_core::personal::not_enabled()`), or save it.
 - `EventStoreError` has a new variant, `PersonalDataMismatch { event_id }`: a `match` without a `_` arm
   needs a new one.
+- An event store of your own that wraps another one must forward `supports_personal_data`,
+  `personal_data` and `erase_subject`.
+- Projectors that an earlier `arc generate resource` or `arc new` made stop at the first erased name. The
+  guide has [the function to replace](forgettable-payloads.md#a-generated-app). Do this before you
+  choose fields.
+- With the setting off, a command is refused when its payload has a top-level `$arc_personal` that looks
+  exactly like Arc's. Other uses of that key keep working.
+
+### Several resources with an API
+
+In an app with more than one `arc generate resource ... --api`, only the first resource answered, and
+the others gave 404. New resources do not have this problem. To correct an existing one, change its
+`src/domain/<resource>/api.rs`. The addresses stay the same:
+
+- in `config`: `web::scope("")` becomes `web::scope("/customers")`;
+- above the handlers: `"/customers"` becomes `""`, and `"/customers/{id}"` becomes `"/{id}"`.
 
 ### Android and offline work
 

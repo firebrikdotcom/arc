@@ -2,7 +2,9 @@
 //! Guide: `docs/forgettable-payloads.md`.
 use crate::{connection, database_error, SqliteEventStore};
 use arc_core::event_store::{EventStoreError, EventStoreResult};
-use arc_core::personal::{ErasureReport, PersonalLookup, PersonalRecord, FORGETTABLE_PAYLOADS_ENV};
+use arc_core::personal::{
+    validate_subject, ErasureReport, PersonalLookup, PersonalRecord, FORGETTABLE_PAYLOADS_ENV,
+};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Nullable, Text};
@@ -185,6 +187,7 @@ impl SqliteEventStore {
     }
 
     pub(crate) async fn erase_personal(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+        validate_subject(subject_id)?;
         let subject_id = subject_id.to_string();
         let events = self
             .write_personal(move |conn| erase(conn, &subject_id))

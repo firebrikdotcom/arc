@@ -243,8 +243,6 @@ Records who read sensitive data, in the handlers that call the logger. Off by de
 
 An invalid value, or a `sqlite` or `postgres` log that cannot be opened, stops startup.
 
-## Forgettable payloads
-
 ## Block changes to your own roles
 
 | Variable | Default | Meaning |

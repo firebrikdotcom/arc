@@ -591,7 +591,9 @@ pub trait EventStore: Send + Sync {
 
     /// Delete the personal fields of every event of one person, of all aggregate types in this
     /// database, and record for each event that it was erased, in one transaction. The events do
-    /// not change. Safe to repeat; the report then says 0.
+    /// not change. Safe to repeat; the report then says 0. A first answer of 0 means that nothing is
+    /// stored for this id: check it. Implementations refuse a blank id
+    /// ([`validate_subject`](crate::personal::validate_subject)).
     ///
     /// It cannot stop a command that is running from saving more: stop those first, and see the
     /// steps in `docs/forgettable-payloads.md` for the copies that only the application knows.
@@ -883,6 +885,7 @@ mod in_memory {
         }
 
         async fn erase_subject(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+            crate::personal::validate_subject(subject_id)?;
             let mut personal = self.personal.lock().await;
             let ids: Vec<Uuid> = personal
                 .records

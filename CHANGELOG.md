@@ -99,13 +99,26 @@
   Signatures still verify, aggregates load and read models rebuild; the fields read as erased, which is
   not the same as missing or changed. Read models, backups, logs and other copies need steps of your
   own.
-- Projectors get the values. Snapshots, NATS messages, dead letters, event handlers and the result of
+- Projectors get the values, also in the events that they load in `apply_authoritative`. An error of a
+  projector, or of the database that refuses its row, never repeats one. When a value is gone and a
+  projector reads a plain type, the error names the event, the field and `Personal<T>`. Snapshots, NATS messages, dead letters, event handlers and the result of
   `dispatch` hold markers.
 - New module `arc_core::personal`, with `Personal<T>` for payload structs, `load` to read the values,
   and `compare_request` for "Safe retries".
+- New type `arc_web::ProjectionEngines`: `web::Data<ProjectionEngines>` rebuilds a projection of any
+  aggregate by its name. `web::Data<ProjectionEngine>` is still only the engine of the aggregate that
+  was registered last.
+- The projector of `arc generate resource` writes `[erased]` or `[missing]` when a forgettable name is
+  gone.
 - **Breaking for code that builds or destructures an `AppendRequest`:** new field `personal`.
 - **Breaking for exhaustive matches: new variant `EventStoreError::PersonalDataMismatch { event_id }`.**
 - New guide docs/forgettable-payloads.md, with the steps to erase a person and the limits, and ADR 0008.
+
+### Generated resources
+
+- Fixed: with several `arc generate resource ... --api` in one app, only the first one answered; the
+  others gave 404. The routes of a resource are now in `web::scope("/customers")` instead of
+  `web::scope("")`. The addresses do not change. Existing apps: see docs/upgrading.md.
 
 ### Android and offline work
 

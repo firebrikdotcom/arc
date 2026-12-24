@@ -9,7 +9,7 @@ use arc_core::{
     command_bus::{CommandBus, CommandBusError, CommandContext, SnapshotPolicy},
     event::{Event, NewEvent},
     event_bus::{EventBus, EventHandler, InProcessEventBus},
-    event_store::{AppendRequest, EventStore, EventStoreError, VersionCheck},
+    event_store::{AppendRequest, EventStore, EventStoreError, ProjectionRead, VersionCheck},
     personal::{self, Forgettable, Personal, PersonalLookup, RequestMatch, PERSONAL_KEY},
     projection::{
         ExternalProjectionError, Projection, ProjectionEngine, ProjectionEngineHandler,
@@ -695,6 +695,15 @@ pub async fn erase_is_repeatable<B: Backend>(db: B) {
         panic!()
     };
     assert_eq!(store.erase_subject("nobody").await.unwrap().events, 0);
+    // No event is saved with a blank id, so this is a mistake and not "already erased".
+    for blank in ["", " \t"] {
+        for error in [
+            store.erase_subject(blank).await.unwrap_err(),
+            customers.erase_subject(blank).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("is blank"), "{error}");
+        }
+    }
     assert_eq!(store.erase_subject("p-77").await.unwrap().events, 1);
     assert_eq!(store.erase_subject("p-77").await.unwrap().events, 0);
     assert_eq!(lookups(&store, "c1").await, [PersonalLookup::Erased]);
@@ -1308,6 +1317,284 @@ pub async fn no_personal_value_leaks<B: Backend>(db: B) {
     assert!(!has(&logs()));
 }
 
+/// What [`Folded`] does with the events of the stream that it loads itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    /// `Personal`, with a call of `personal::load` that is not needed.
+    Personal,
+    /// A plain `String`, which cannot read a marker.
+    Plain,
+    /// As `Plain`, and fails with a message that repeats every value.
+    Repeats,
+}
+
+/// The `customers` view, folded from the whole stream at every delivery, as the projectors of
+/// `arc new` and `arc generate resource` do it.
+struct Folded(Reads);
+
+impl Folded {
+    async fn fold(&self, events: Vec<Event>, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+        let mut row = json!({});
+        for event in events {
+            row["id"] = json!(event.aggregate_id);
+            row["version"] = json!(event.sequence);
+            for field in ["name", "text"] {
+                let Some(value) = event.payload.get(field).cloned() else {
+                    continue;
+                };
+                row[field] = match self.0 {
+                    Reads::Personal => match serde_json::from_value(value).unwrap() {
+                        Personal::Value(value) => Value::String(value),
+                        gone => json!(format!("{gone:?}")),
+                    },
+                    _ => serde_json::from_value::<String>(value)
+                        .map(Value::from)
+                        .map_err(|error| ProjectionError::other(error.to_string()))?,
+                };
+            }
+        }
+        if self.0 == Reads::Repeats {
+            return Err(ProjectionError::other(format!("bad row {row}")));
+        }
+        store
+            .upsert(Upsert::new(VIEW, row["id"].as_str().unwrap(), row.clone()))
+            .await
+            .map_err(|e| ProjectionError::other(e.to_string()))
+    }
+}
+
+#[async_trait]
+impl Projector for Folded {
+    fn name(&self) -> &str {
+        "folded"
+    }
+    fn handles(&self) -> Vec<String> {
+        vec!["Registered".into(), "Noted".into()]
+    }
+    async fn apply(&self, event: &Event, store: &dyn ReadModelStore) -> ProjectionResult<()> {
+        self.fold(vec![event.clone()], store).await
+    }
+    async fn apply_authoritative(
+        &self,
+        event: &Event,
+        store: &dyn ReadModelStore,
+        events: &dyn EventStore,
+    ) -> ProjectionResult<()> {
+        let (kind, id) = (&event.aggregate_type, &event.aggregate_id);
+        let mut stream = events.load_stream(kind, id).await.unwrap();
+        // Every way to read gives the same events.
+        let one = events.load_event(kind, id, 1).await.unwrap().unwrap();
+        assert_eq!(one, stream[0]);
+        let of_this = |events: Vec<Event>| -> Vec<Event> {
+            let these = events.into_iter().filter(|e| &e.aggregate_id == id);
+            these.collect()
+        };
+        assert_eq!(of_this(events.load(id).await.unwrap()), stream);
+        assert_eq!(of_this(events.stream_all(0).await.unwrap()), stream);
+        assert_eq!(events.load_from(id, 1).await.unwrap(), stream);
+        let from = events.load_stream_from(kind, id, 1).await.unwrap();
+        assert_eq!(from, stream);
+        let all = ProjectionRead::All;
+        let handled = events.stream_for_projection(&self.handles(), all).await;
+        assert_eq!(of_this(handled.unwrap()), stream);
+        assert!(stream.contains(event), "as the delivered event");
+        if self.0 == Reads::Personal {
+            let before = stream.clone();
+            personal::load(events, &mut stream).await.unwrap();
+            assert_eq!(stream, before, "filling in again changes nothing");
+        }
+        self.fold(stream, store).await
+    }
+}
+
+/// [`Folded`] in a projection without checkpoints.
+struct UncheckedFolded(Folded, Arc<dyn ReadModelStore>);
+
+#[async_trait]
+impl Projection for UncheckedFolded {
+    fn name(&self) -> &str {
+        "unchecked_folded"
+    }
+    fn handles(&self) -> Vec<String> {
+        self.0.handles()
+    }
+    async fn handle(&self, event: &Event) -> ProjectionResult<()> {
+        self.0.apply(event, self.1.as_ref()).await
+    }
+    async fn handle_authoritative(
+        &self,
+        event: &Event,
+        events: &dyn EventStore,
+    ) -> ProjectionResult<()> {
+        self.0
+            .apply_authoritative(event, self.1.as_ref(), events)
+            .await
+    }
+    async fn clear(&self) -> ProjectionResult<()> {
+        self.1.truncate(VIEW).await.unwrap();
+        Ok(())
+    }
+}
+
+fn folding(
+    store: &(impl EventStore + Clone + 'static),
+    read_models: &Arc<dyn ReadModelStore>,
+    reads: Reads,
+    checkpoints: bool,
+) -> ProjectionEngine {
+    let mut engine = ProjectionEngine::new(Box::new(store.clone()));
+    if checkpoints {
+        engine.register_projector(Box::new(Folded(reads)), read_models.clone(), VIEW);
+    } else {
+        let projection = UncheckedFolded(Folded(reads), read_models.clone());
+        engine.register(Box::new(projection));
+    }
+    engine
+}
+
+/// A projector that loads its own stream sees there what `apply` sees: the values, and after an
+/// erasure that they are gone.
+pub async fn a_projector_sees_the_values_in_events_it_loads<B: Backend>(db: B) {
+    let store = db.store(true, Signing::V1).await;
+    let read_models = db.read_models().await;
+    let customers = bus::<Customer>(store.clone(), &Published::default());
+    for (id, checkpoints) in [("c1", true), ("c2", false)] {
+        let engine = folding(&store, &read_models, Reads::Personal, checkpoints);
+        let send = async |command| {
+            let events = customers.dispatch(command, ctx()).await.unwrap();
+            engine.process_external_delivery(&events[0]).await.unwrap();
+            row(&read_models, id).await
+        };
+        let person = format!("person-{id}");
+        assert_eq!(send(register(id, &person, "Ada")).await["name"], "Ada");
+        let saved = send(note(id, &person, "called")).await;
+        assert_eq!(
+            (&saved["name"], &saved["text"]),
+            (&json!("Ada"), &json!("called"))
+        );
+
+        assert_eq!(customers.erase_subject(&person).await.unwrap().events, 2);
+        let saved = send(note(id, "someone", "again")).await;
+        assert_eq!(
+            (&saved["name"], &saved["text"]),
+            (&json!("Erased"), &json!("again"))
+        );
+    }
+}
+
+/// The error of a projector that loads its own stream does not repeat a value of an event that was
+/// not the delivered one.
+pub async fn an_error_about_a_loaded_event_repeats_no_value<B: Backend>(db: B) {
+    let store = db.store(true, Signing::None).await;
+    let read_models = db.read_models().await;
+    let customers = bus::<Customer>(store.clone(), &Published::default());
+    for (id, checkpoints) in [("c1", true), ("c2", false)] {
+        customers
+            .dispatch(register(id, "p1", "Zyxgard"), ctx())
+            .await
+            .unwrap();
+        let events = customers
+            .dispatch(note(id, "p1", "called"), ctx())
+            .await
+            .unwrap();
+        let engine = folding(&store, &read_models, Reads::Repeats, checkpoints);
+        let error = engine.process(&events[0]).await.unwrap_err().to_string();
+        assert!(
+            !error.contains("Zyxgard") && error.contains("left out"),
+            "{error}"
+        );
+    }
+}
+
+/// A projector that reads a plain type works until somebody is erased. Its error then says what is
+/// wrong: the event, the field and the type to use, and no personal value.
+pub async fn a_plain_type_that_meets_a_marker_is_explained<B: Backend>(db: B) {
+    let store = db.store(true, Signing::None).await;
+    let read_models = db.read_models().await;
+    let customers = bus::<Customer>(store.clone(), &Published::default());
+    // The events with markers. A rebuild stops at the first one.
+    let mut events = Vec::new();
+    for (id, checkpoints) in [("c1", true), ("c2", false)] {
+        let person = format!("person-{id}");
+        let registered = customers
+            .dispatch(register(id, &person, "Ada"), ctx())
+            .await
+            .unwrap();
+        let engine = folding(&store, &read_models, Reads::Plain, checkpoints);
+        engine.process(&registered[0]).await.unwrap();
+        assert_eq!(row(&read_models, id).await["name"], "Ada");
+
+        customers.erase_subject(&person).await.unwrap();
+        // The marker is in an event that the projector loads, not in the delivered one.
+        let noted = customers
+            .dispatch(note(id, "someone", "Bob called"), ctx())
+            .await
+            .unwrap();
+        let live = engine.process(&noted[0]).await.unwrap_err().to_string();
+        let rebuild = engine.rebuild_all().await.unwrap_err().to_string();
+        let report = engine.sync_all().await.unwrap();
+        events.push(format!("in event Registered {}, '", registered[0].event_id));
+        let hints = ["'name' is erased", "arc_core::personal::Personal<T>"];
+        for error in [live, rebuild, report.failures[0].error.clone()] {
+            assert!(events.iter().any(|event| error.contains(event)), "{error}");
+            assert!(hints.iter().all(|hint| error.contains(hint)), "{error}");
+            assert!(
+                !error.contains(&person) && !error.contains("Bob"),
+                "{error}"
+            );
+        }
+        customers.erase_subject("someone").await.unwrap();
+    }
+}
+
+/// With the setting off, no payload is saved that a reader would take for one with personal fields:
+/// the tables are not there, and every projection would stop at it.
+pub async fn a_payload_that_looks_like_arcs_is_refused_without_the_setting<B: Backend>(db: B) {
+    let store = db.store(false, Signing::None).await;
+    let ledger = bus::<Ledger>(store.clone(), &Published::default());
+    let send = |key: Value| {
+        let payload = json!({ PERSONAL_KEY: key, "name": gone("stored") });
+        ledger.dispatch(Record("r1".into(), payload), ctx())
+    };
+    for key in [json!({ "v": 1, "hash": "0f".repeat(32) }), json!("damaged")] {
+        let error = append_error(send(key).await.unwrap_err()).to_string();
+        assert!(error.contains("as Arc does"), "{error}");
+    }
+    // The key alone is the application's own content, as it was before the feature.
+    let own = json!({ PERSONAL_KEY: { "v": 1, "hash": "x" } });
+    ledger
+        .dispatch(Record("r1".into(), own.clone()), ctx())
+        .await
+        .unwrap();
+    let mut events = store.load_stream("Ledger", "r1").await.unwrap();
+    personal::load(&store, &mut events).await.unwrap();
+    assert_eq!(events[0].payload, own);
+}
+
+/// An event whose hash or marker was changed is reported, not shown as "no personal fields". A
+/// signature notices it too, but signing is optional.
+pub async fn a_damaged_marker_is_an_error<B: Backend>(db: B) {
+    let store = db.store(true, Signing::None).await;
+    bus::<Customer>(store.clone(), &Published::default())
+        .dispatch(register("c1", "p1", "Ada"), ctx())
+        .await
+        .unwrap();
+    let events = store.load_stream("Customer", "c1").await.unwrap();
+    for damaged in [json!({ "v": 1 }), json!("x"), json!(null)] {
+        let mut events = events.clone();
+        events[0].payload[PERSONAL_KEY] = damaged;
+        let error = personal::load(&store, &mut events).await.unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+    }
+    let mut events = events.clone();
+    events[0].payload["name"] = json!("Mallory");
+    let error = personal::load(&store, &mut events).await.unwrap_err();
+    assert!(
+        matches!(error, EventStoreError::PersonalDataMismatch { .. }),
+        "{error}"
+    );
+}
+
 macro_rules! personal_tests {
     ($backend:ty; $($scenario:ident),+ $(,)?) => {
         $(
@@ -1341,6 +1628,11 @@ macro_rules! all_personal_tests {
             erase_and_rebuild_win_over_a_running_projection,
             erase_during_appends,
             no_personal_value_leaks,
+            a_projector_sees_the_values_in_events_it_loads,
+            an_error_about_a_loaded_event_repeats_no_value,
+            a_plain_type_that_meets_a_marker_is_explained,
+            a_payload_that_looks_like_arcs_is_refused_without_the_setting,
+            a_damaged_marker_is_an_error,
         );
     };
 }

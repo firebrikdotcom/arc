@@ -24,13 +24,19 @@
 
 use crate::aggregate::Aggregate;
 use crate::event::Event;
-use crate::event_store::{EventStore, EventStoreError, EventStoreResult};
+use crate::event_store::{
+    AppendRequest, BatchAppendError, EventStore, EventStoreError, EventStoreResult, ProjectionRead,
+    TransactionScope, VersionCheck,
+};
+use crate::snapshot::Snapshot;
+use async_trait::async_trait;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
 /// The key of every marker, and of the hash at the top of a payload.
@@ -70,13 +76,37 @@ fn has_reserved_key(value: &Value) -> bool {
     }
 }
 
-/// The hash in the payload of an event with forgettable fields; `None` for every other event.
-fn stored_hash(payload: &Value) -> Option<(u64, &str)> {
-    let envelope = payload.as_object()?.get(PERSONAL_KEY)?;
-    Some((
-        envelope.get("v")?.as_u64()?,
-        envelope.get("hash")?.as_str()?,
-    ))
+/// What the key [`PERSONAL_KEY`] at the top of a payload is.
+#[derive(Debug, PartialEq, Eq)]
+enum Envelope<'a> {
+    /// Not Arc's: there is none, or an application without the feature uses the key for itself.
+    None,
+    /// Arc's: the format and the hash.
+    Hash(u64, &'a str),
+    /// The payload has markers, but the hash cannot be read: somebody changed the event.
+    Unreadable,
+}
+
+fn envelope(payload: &Value) -> Envelope<'_> {
+    let Some(object) = payload.as_object() else {
+        return Envelope::None;
+    };
+    let Some(envelope) = object.get(PERSONAL_KEY) else {
+        return Envelope::None;
+    };
+    let version = envelope.get("v").and_then(Value::as_u64);
+    let hash = envelope.get("hash").and_then(Value::as_str);
+    let is_hash = |hash: &str| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    let has_markers = || {
+        object
+            .values()
+            .any(|value| marker_state(value) == Some(STORED))
+    };
+    match version.zip(hash) {
+        Some((version, hash)) if is_hash(hash) || has_markers() => Envelope::Hash(version, hash),
+        None if has_markers() => Envelope::Unreadable,
+        _ => Envelope::None,
+    }
 }
 
 // ------------------------------------------------------------------- choosing
@@ -206,6 +236,16 @@ pub(crate) fn split_for<A: Aggregate>(
     if store.supports_personal_data() {
         return split::<A>(events);
     }
+    // Readers would take it for an event with personal fields, and fail for want of them.
+    if let Some(event) = events
+        .iter()
+        .find(|event| envelope(&event.payload) != Envelope::None)
+    {
+        return Err(refused(
+            event,
+            format_args!("the payload uses the key '{PERSONAL_KEY}' as Arc does"),
+        ));
+    }
     match events.iter().find(|event| A::forgettable(event).is_some()) {
         None => Ok((events, Vec::new())),
         Some(event) => Err(refused(
@@ -273,15 +313,26 @@ pub fn validate_records(events: &[Event], records: &[PersonalRecord]) -> EventSt
     let mut seen = HashSet::new();
     for record in records {
         let event = events.iter().find(|e| e.event_id == record.event_id);
-        let matches = event
-            .and_then(|event| stored_hash(&event.payload))
-            .is_some_and(|(version, hash)| version == FORMAT && hash == record.hash());
+        let hash = record.hash();
+        let matches =
+            event.is_some_and(|event| envelope(&event.payload) == Envelope::Hash(FORMAT, &hash));
         if !matches || !seen.insert(record.event_id) {
             return Err(EventStoreError::other(format!(
                 "the personal fields given for event {} do not belong to it; nothing was saved",
                 record.event_id
             )));
         }
+    }
+    Ok(())
+}
+
+/// Helper for store implementations: refuses a blank id in [`EventStore::erase_subject`]. No event is
+/// saved with one, so "nothing was stored for this person" would hide a mistake of the caller.
+pub fn validate_subject(subject_id: &str) -> EventStoreResult<()> {
+    if subject_id.trim().is_empty() {
+        return Err(EventStoreError::other(
+            "the id of the person to erase is blank; nothing was erased",
+        ));
     }
     Ok(())
 }
@@ -313,7 +364,7 @@ pub enum PersonalLookup {
 /// How many events lost their personal fields ([`EventStore::erase_subject`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErasureReport {
-    /// `0` when nothing was stored for the person any more.
+    /// `0` when nothing is stored for this id: the person was erased before, or the id is wrong.
     pub events: u64,
 }
 
@@ -325,16 +376,21 @@ pub struct ErasureReport {
 /// logged as an error. [`Personal`] reads all three. Events without forgettable fields do not
 /// change and cost no lookup.
 ///
+/// Calling it again on the same events does nothing, so it is safe on events that a projector loaded,
+/// which have their values already.
+///
 /// The filled events hold personal data: do not store, publish or log them.
 ///
 /// # Errors
 ///
-/// [`EventStoreError::PersonalDataMismatch`] when a stored value was changed, and database errors.
+/// [`EventStoreError::PersonalDataMismatch`] when a stored value was changed, an error when the hash
+/// in the event cannot be read, and database errors.
 pub async fn load(store: &dyn EventStore, events: &mut [Event]) -> EventStoreResult<()> {
     fill(store, events.iter_mut()).await.map(drop)
 }
 
-/// The events that [`fill`] put values into, with the names of the fields.
+/// The events with forgettable fields that [`fill`] has seen, with the names of the fields that got
+/// a value. No names: the values are gone.
 #[derive(Default)]
 pub(crate) struct Filled(HashMap<Uuid, Vec<String>>);
 
@@ -344,10 +400,17 @@ pub(crate) async fn fill<'a>(
 ) -> EventStoreResult<Filled> {
     let mut personal = Vec::new();
     for event in events {
-        match stored_hash(&event.payload) {
-            None => {}
-            Some((FORMAT, _)) => personal.push(event),
-            Some((version, _)) => {
+        match envelope(&event.payload) {
+            Envelope::None => {}
+            Envelope::Hash(FORMAT, _) => personal.push(event),
+            Envelope::Unreadable => {
+                return Err(EventStoreError::other(format!(
+                    "event {} has personal fields, but its '{PERSONAL_KEY}' cannot be read: the \
+                     event was changed",
+                    event.event_id
+                )))
+            }
+            Envelope::Hash(version, _) => {
                 return Err(EventStoreError::other(format!(
                     "event {} has personal fields in format {version}, which this version of Arc \
                      cannot read",
@@ -360,9 +423,7 @@ pub(crate) async fn fill<'a>(
     for chunk in personal.chunks_mut(LOOKUP_CHUNK) {
         let ids: Vec<Uuid> = chunk.iter().map(|event| event.event_id).collect();
         for (event, lookup) in chunk.iter_mut().zip(look_up(store, &ids).await?) {
-            if let Some(fields) = fill_event(event, lookup)? {
-                filled.0.insert(event.event_id, fields);
-            }
+            filled.0.insert(event.event_id, fill_event(event, lookup)?);
         }
     }
     Ok(filled)
@@ -379,14 +440,13 @@ async fn look_up(store: &dyn EventStore, ids: &[Uuid]) -> EventStoreResult<Vec<P
 }
 
 /// Returns the names of the fields that got a value.
-fn fill_event(event: &mut Event, lookup: PersonalLookup) -> EventStoreResult<Option<Vec<String>>> {
+fn fill_event(event: &mut Event, lookup: PersonalLookup) -> EventStoreResult<Vec<String>> {
     let mismatch = EventStoreError::PersonalDataMismatch {
         event_id: event.event_id,
     };
     let (state, mut values) = match lookup {
         PersonalLookup::Stored(record) => {
-            let hash = stored_hash(&event.payload).map(|(_, hash)| hash);
-            if hash != Some(record.hash().as_str()) {
+            if envelope(&event.payload) != Envelope::Hash(FORMAT, &record.hash()) {
                 return Err(mismatch);
             }
             match serde_json::from_str(&record.fields) {
@@ -404,7 +464,7 @@ fn fill_event(event: &mut Event, lookup: PersonalLookup) -> EventStoreResult<Opt
         }
     };
     let Some(payload) = event.payload.as_object_mut() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     payload.remove(PERSONAL_KEY);
     let mut names = Vec::new();
@@ -423,13 +483,18 @@ fn fill_event(event: &mut Event, lookup: PersonalLookup) -> EventStoreResult<Opt
             marker(state)
         };
     }
-    Ok((state == STORED).then_some(names))
+    // A marker was replaced in the event.
+    if !values.is_empty() {
+        return Err(mismatch);
+    }
+    Ok(names)
 }
 
 impl Filled {
     /// Whether a person whose values these events hold was erased since they were filled in.
     pub(crate) async fn is_outdated(&self, store: &dyn EventStore) -> EventStoreResult<bool> {
-        let ids: Vec<Uuid> = self.0.keys().copied().collect();
+        let with_values = self.0.iter().filter(|(_, fields)| !fields.is_empty());
+        let ids: Vec<Uuid> = with_values.map(|(id, _)| *id).collect();
         for chunk in ids.chunks(LOOKUP_CHUNK) {
             let found = look_up(store, chunk).await?;
             if found.contains(&PersonalLookup::Erased) {
@@ -439,12 +504,14 @@ impl Filled {
         Ok(false)
     }
 
+    /// Whether no event had forgettable fields.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// `message`, or a text in its place when it repeats a personal value of one of `events`. An
-    /// error of a projector can: serde's `invalid type: string "..."` does.
+    /// error of a projector can: serde's `invalid type: string "..."` does. So can the database's,
+    /// when it refuses a row.
     pub(crate) fn redact<'a>(
         &self,
         events: impl IntoIterator<Item = &'a Event>,
@@ -468,26 +535,297 @@ impl Filled {
             message
         }
     }
+
+    /// [`redact`](Self::redact) for the error of a projector that was given `events`. When the value
+    /// of one of them is gone, it adds which, because a plain type cannot read the marker, and
+    /// serde's message names neither the event nor the field.
+    pub(crate) fn explain<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Event> + Clone,
+        message: String,
+    ) -> String {
+        let gone = || {
+            events.clone().into_iter().filter_map(|event| {
+                let known = self.0.get(&event.event_id)?;
+                known.is_empty().then(|| gone_fields(event))?
+            })
+        };
+        // The one that the message is about, if it says so.
+        let hint = gone()
+            .find(|(id, _)| message.contains(id))
+            .or_else(|| gone().next());
+        let message = self.redact(events, message);
+        match hint {
+            Some((_, hint)) => format!("{message} ({hint})"),
+            None => message,
+        }
+    }
 }
 
-/// Whether the lower-case `text` has `value`, or a word of it.
+/// The id of an event whose personal values are gone, and what to do about it.
+fn gone_fields(event: &Event) -> Option<(String, String)> {
+    let gone: Vec<String> = event
+        .payload
+        .as_object()?
+        .iter()
+        .filter_map(|(name, value)| match marker_state(value)? {
+            state @ (ERASED | MISSING) => Some(format!("'{name}' is {state}")),
+            _ => None,
+        })
+        .collect();
+    let id = event.event_id.to_string();
+    let hint = format!(
+        "in event {} {id}, {}: a projector must read such a field as \
+         arc_core::personal::Personal<T>, not as a plain type",
+        event.event_type,
+        gone.join(" and ")
+    );
+    (!gone.is_empty()).then_some((id, hint))
+}
+
+/// The event store as a projector gets it: the events that it loads have the values of their
+/// forgettable fields, as the delivered event has. It remembers them for error messages.
+///
+/// It forwards every method of [`EventStore`]: one that is left out would silently get the trait's
+/// default.
+pub(crate) struct FilledStore<'a> {
+    store: &'a dyn EventStore,
+    /// The events with forgettable fields that were given to the projector.
+    given: Mutex<(Filled, Vec<Event>)>,
+}
+
+impl<'a> FilledStore<'a> {
+    pub(crate) fn new(store: &'a dyn EventStore) -> Self {
+        Self {
+            store,
+            given: Mutex::default(),
+        }
+    }
+
+    pub(crate) async fn fill(&self, events: &mut [Event]) -> EventStoreResult<()> {
+        let filled = fill(self.store, events.iter_mut()).await?;
+        if filled.is_empty() {
+            return Ok(());
+        }
+        let mut given = self.given();
+        let (known, copies) = &mut *given;
+        for event in events {
+            // The first answer stays: when the person is erased between two reads, it is the one
+            // with the values.
+            if known.0.contains_key(&event.event_id) {
+                continue;
+            }
+            if let Some(fields) = filled.0.get(&event.event_id) {
+                known.0.insert(event.event_id, fields.clone());
+                copies.push(event.clone());
+            }
+        }
+        Ok(())
+    }
+
+    async fn filled(&self, mut events: Vec<Event>) -> EventStoreResult<Vec<Event>> {
+        self.fill(&mut events).await?;
+        Ok(events)
+    }
+
+    fn given(&self) -> std::sync::MutexGuard<'_, (Filled, Vec<Event>)> {
+        self.given.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`Filled::redact`] with everything that the projector was given.
+    pub(crate) fn redact(&self, message: String) -> String {
+        let (filled, events) = &*self.given();
+        filled.redact(events, message)
+    }
+
+    /// [`Filled::explain`] with everything that the projector was given.
+    pub(crate) fn explain(&self, message: String) -> String {
+        let (filled, events) = &*self.given();
+        filled.explain(events, message)
+    }
+}
+
+#[async_trait]
+impl EventStore for FilledStore<'_> {
+    async fn load(&self, aggregate_id: &str) -> EventStoreResult<Vec<Event>> {
+        self.filled(self.store.load(aggregate_id).await?).await
+    }
+    async fn load_stream(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+    ) -> EventStoreResult<Vec<Event>> {
+        let events = self.store.load_stream(aggregate_type, aggregate_id).await?;
+        self.filled(events).await
+    }
+    async fn load_event(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        sequence: i64,
+    ) -> EventStoreResult<Option<Event>> {
+        let event = self
+            .store
+            .load_event(aggregate_type, aggregate_id, sequence)
+            .await?;
+        Ok(self.filled(event.into_iter().collect()).await?.pop())
+    }
+    async fn load_from(
+        &self,
+        aggregate_id: &str,
+        from_sequence: i64,
+    ) -> EventStoreResult<Vec<Event>> {
+        let events = self.store.load_from(aggregate_id, from_sequence).await?;
+        self.filled(events).await
+    }
+    async fn load_stream_from(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        from_sequence: i64,
+    ) -> EventStoreResult<Vec<Event>> {
+        let events = self
+            .store
+            .load_stream_from(aggregate_type, aggregate_id, from_sequence)
+            .await?;
+        self.filled(events).await
+    }
+    async fn stream_all(&self, from_position: i64) -> EventStoreResult<Vec<Event>> {
+        self.filled(self.store.stream_all(from_position).await?)
+            .await
+    }
+    async fn stream_for_projection(
+        &self,
+        event_types: &[String],
+        read: ProjectionRead<'_>,
+    ) -> EventStoreResult<Vec<Event>> {
+        let events = self.store.stream_for_projection(event_types, read).await?;
+        self.filled(events).await
+    }
+
+    // Everything else as it is. Events to publish keep their markers.
+    async fn pending_publications(
+        &self,
+        aggregate_type: &str,
+        limit: usize,
+    ) -> EventStoreResult<Vec<Event>> {
+        self.store.pending_publications(aggregate_type, limit).await
+    }
+    fn supports_durable_publication(&self) -> bool {
+        self.store.supports_durable_publication()
+    }
+    fn retry_allowed(&self) -> bool {
+        self.store.retry_allowed()
+    }
+    async fn append_to_with_publication(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        version_check: VersionCheck,
+        events: Vec<Event>,
+    ) -> EventStoreResult<()> {
+        self.store
+            .append_to_with_publication(aggregate_type, aggregate_id, version_check, events)
+            .await
+    }
+    async fn flush_publications(&self) -> EventStoreResult<()> {
+        self.store.flush_publications().await
+    }
+    async fn acknowledge_publication(&self, event_id: Uuid) -> EventStoreResult<()> {
+        self.store.acknowledge_publication(event_id).await
+    }
+    async fn acknowledge_publications(&self, event_ids: &[Uuid]) -> EventStoreResult<()> {
+        self.store.acknowledge_publications(event_ids).await
+    }
+    async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
+        self.store.append_request(request).await
+    }
+    async fn append_batch(&self, requests: Vec<AppendRequest<'_>>) -> Result<(), BatchAppendError> {
+        self.store.append_batch(requests).await
+    }
+    async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
+        self.store.transaction_scope().await
+    }
+    fn supports_personal_data(&self) -> bool {
+        self.store.supports_personal_data()
+    }
+    async fn personal_data(&self, event_ids: &[Uuid]) -> EventStoreResult<Vec<PersonalLookup>> {
+        self.store.personal_data(event_ids).await
+    }
+    async fn erase_subject(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+        self.store.erase_subject(subject_id).await
+    }
+    async fn append(
+        &self,
+        aggregate_id: &str,
+        version_check: VersionCheck,
+        events: Vec<Event>,
+    ) -> EventStoreResult<()> {
+        self.store.append(aggregate_id, version_check, events).await
+    }
+    async fn append_to(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        version_check: VersionCheck,
+        events: Vec<Event>,
+    ) -> EventStoreResult<()> {
+        self.store
+            .append_to(aggregate_type, aggregate_id, version_check, events)
+            .await
+    }
+    async fn get_version(&self, aggregate_id: &str) -> EventStoreResult<i64> {
+        self.store.get_version(aggregate_id).await
+    }
+    async fn get_stream_version(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+    ) -> EventStoreResult<i64> {
+        self.store
+            .get_stream_version(aggregate_type, aggregate_id)
+            .await
+    }
+    async fn save_snapshot(&self, snapshot: &Snapshot) -> EventStoreResult<()> {
+        self.store.save_snapshot(snapshot).await
+    }
+    async fn load_snapshot(&self, aggregate_id: &str) -> EventStoreResult<Option<Snapshot>> {
+        self.store.load_snapshot(aggregate_id).await
+    }
+    async fn load_snapshot_for(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+    ) -> EventStoreResult<Option<Snapshot>> {
+        self.store
+            .load_snapshot_for(aggregate_type, aggregate_id)
+            .await
+    }
+}
+
+/// Whether the lower-case `text` has `value`, or a word of it. The keys inside a chosen field are
+/// personal too: `{"+4477001234": "home"}`.
 fn is_repeated(value: &Value, text: &str) -> bool {
     match value {
         Value::Null | Value::Bool(_) => false,
         Value::Number(number) => text.contains(&number.to_string()),
-        Value::String(value) => {
-            let value = value.trim().to_lowercase();
-            // As `Debug` and JSON write it, too.
-            let escaped = value.escape_debug().to_string();
-            let whole = !value.is_empty() && (text.contains(&value) || text.contains(&escaped));
-            whole
-                || value
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|word| word.chars().count() > 2 && text.contains(word))
-        }
+        Value::String(value) => is_text_repeated(value, text),
         Value::Array(items) => items.iter().any(|item| is_repeated(item, text)),
-        Value::Object(object) => object.values().any(|item| is_repeated(item, text)),
+        Value::Object(object) => object
+            .iter()
+            .any(|(key, item)| is_text_repeated(key, text) || is_repeated(item, text)),
     }
+}
+
+fn is_text_repeated(value: &str, text: &str) -> bool {
+    let value = value.trim().to_lowercase();
+    // As `Debug` and JSON write it, too.
+    let escaped = value.escape_debug().to_string();
+    let whole = !value.is_empty() && (text.contains(&value) || text.contains(&escaped));
+    whole
+        || value
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.chars().count() > 2 && text.contains(word))
 }
 
 // ------------------------------------------------------------- resent requests
@@ -523,7 +861,7 @@ pub async fn compare_request(
         return Ok(RequestMatch::Same);
     }
     // Only markers that Arc wrote: in any other event they are the application's own content.
-    if stored_hash(&stored.payload).is_none() {
+    if envelope(&stored.payload) == Envelope::None {
         return Ok(RequestMatch::Different);
     }
     let mut request = request.clone();
@@ -682,7 +1020,8 @@ mod tests {
     #[test]
     fn a_projector_error_does_not_repeat_a_value() {
         let event = event(json!({
-            "plan": "basic", "name": "Ada O\"Neil", "born": { "year": 1815 }, "empty": ""
+            "plan": "basic", "name": "Ada O\"Neil", "empty": "",
+            "born": { "year": 1815, "+4477001234": ["home"] }
         }));
         let fields = vec!["name".into(), "born".into(), "empty".into()];
         let filled = Filled(HashMap::from([(event.event_id, fields)]));
@@ -694,6 +1033,7 @@ mod tests {
             "duplicate key ADA",
             "no customer neil",
             "year 1815 is out of range",
+            "unknown field `+4477001234`",
         ] {
             assert!(!kept(message), "{message}");
         }
@@ -722,6 +1062,33 @@ mod tests {
         assert_eq!(format!("{:?}", Personal::Value("Ada")), "Value(..)");
         let chosen = Forgettable::new("person-9", ["name"]);
         assert!(!format!("{chosen:?}").contains("person-9"));
+    }
+
+    /// Only Arc's own `$arc_personal` is read, and a damaged one is an error.
+    #[test]
+    fn the_key_is_arcs_only_with_markers_or_a_hash() {
+        let hash = "0f".repeat(32);
+        let of = |payload: &Value| match envelope(payload) {
+            Envelope::None => "none",
+            Envelope::Hash(..) => "hash",
+            Envelope::Unreadable => "unreadable",
+        };
+        for own in [json!({ "v": 1, "hash": "x" }), json!("x"), json!(null)] {
+            assert_eq!(of(&json!({ PERSONAL_KEY: own, "a": 1 })), "none");
+        }
+        let arcs = json!({ "v": 1, "hash": hash });
+        assert_eq!(of(&json!({ PERSONAL_KEY: arcs })), "hash");
+        for damaged in [
+            json!({ "v": 1 }),
+            json!({ "hash": hash }),
+            json!("x"),
+            json!(null),
+        ] {
+            let payload = json!({ PERSONAL_KEY: damaged, "a": marker(STORED) });
+            assert_eq!(of(&payload), "unreadable", "{payload}");
+        }
+        // An event that was filled in, or a state copied into an event.
+        assert_eq!(of(&json!({ "a": marker(STORED) })), "none");
     }
 
     #[tokio::test]

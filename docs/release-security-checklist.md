@@ -76,7 +76,7 @@ Do not start the shared reference stack or reuse another lane's volumes/ports.
 | Distributed routing | `cargo test -p arc --all-features --test benthos_projection_routing -- --nocapture` | Real NATS/Benthos path exercised; prerequisite skips are not passes |
 | Manifest contracts | `npm run benthos:config:test`; `make benthos-config-check` | Generator tests and freshness pass |
 | Pipeline syntax | `make benthos-lint` | Installed pinned tool passes; avoid the target's anonymous Docker fallback, use a scoped Compose service instead |
-| Generated apps | `make scaffold-check` | Clean-room selected auth/plugin/API/UI combinations; inspect emitted authorization and actor attribution |
+| Generated apps | `make scaffold-check` | Clean-room selected auth/plugin/API/UI combinations, and erasing a person on SQLite (on PostgreSQL too with `ARC_POSTGRES_TEST_DATABASE_URL` and `psql`); inspect emitted authorization and actor attribution |
 | Browser flows and assets | `make frontend-build`; `make e2e` | Intended backend identified, browser auth/CSRF/idle/profile/API revocation verified; run backend build/server in Compose and point browser harness at it |
 | Dependencies | `make audit`; `npm audit --audit-level=moderate` | Fresh reports and reviewed exceptions; `make audit` differs from CI's flags |
 
