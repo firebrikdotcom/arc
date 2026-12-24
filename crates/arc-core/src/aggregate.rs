@@ -587,6 +587,7 @@
 use crate::event::Event;
 #[cfg(test)]
 use crate::event::NewEvent;
+use crate::personal::Forgettable;
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -890,6 +891,28 @@ pub trait Aggregate: Send + Sync + Default + Serialize + DeserializeOwned {
     /// }
     /// ```
     fn apply(&mut self, event: &Event);
+
+    /// Which fields of a new event can be erased later, and which person they belong to. `None`,
+    /// the default, keeps the whole payload in the event for ever.
+    ///
+    /// The command bus calls it for every event that [`handle`](Self::handle) returned, and stores
+    /// the named top-level fields apart from the event. [`apply`](Self::apply) then sees a marker in
+    /// their place, for new events too: a value that the aggregate needs to decide must come with
+    /// the command, and a payload struct reads such a field as a
+    /// [`Personal`](crate::personal::Personal). The event store must have the feature on
+    /// (`ARC_FORGETTABLE_PAYLOADS=true`), or the command is refused. Guide:
+    /// `docs/forgettable-payloads.md`.
+    ///
+    /// ```rust,ignore
+    /// fn forgettable(event: &Event) -> Option<Forgettable> {
+    ///     (event.event_type == "CustomerRegistered")
+    ///         .then(|| Forgettable::new(&event.aggregate_id, ["name", "email"]))
+    /// }
+    /// ```
+    fn forgettable(event: &Event) -> Option<Forgettable> {
+        let _ = event;
+        None
+    }
 
     /// Reconstruct aggregate from its event stream.
     ///

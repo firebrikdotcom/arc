@@ -133,6 +133,7 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 - SQLite implementations live in `arc-es-sqlite`; Postgres implementations live in `arc-es-postgres`.
 - Schema changes require a Diesel migration and affected seeder/test updates (Postgres self-initializes its schema in `build_stores`).
 - `ARC_EVENTS_APPEND_ONLY` (off by default) installs triggers that refuse `UPDATE`/`DELETE` on `events` when the stores are built; a migration that changes stored events follows CONVENTIONS.md. Guide: `docs/append-only-events.md`.
+- Personal data that must be erasable goes into forgettable fields (`Aggregate::forgettable`, `ARC_FORGETTABLE_PAYLOADS`, off by default). Never put the values of `personal::load` into events, snapshots, messages, errors or logs. Guide: `docs/forgettable-payloads.md`.
 - Auth capability schema is plugin-owned; each supported database driver must have an explicit
   migration path, and unsupported drivers must fail clearly during setup.
 - New storage backends go behind the existing `EventStore` and `ReadModelStore` traits instead of changing domain code.

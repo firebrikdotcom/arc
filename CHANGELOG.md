@@ -86,6 +86,23 @@
 
 ### Forgettable payloads
 
+- `ARC_FORGETTABLE_PAYLOADS=true` lets an aggregate keep chosen payload fields out of its events, so
+  that a person's data can be erased (`Aggregate::forgettable`). The event holds a marker and a salted
+  hash that the signature covers; the values are saved in `event_personal_data`, in the same
+  transaction. Off by default, and nothing changes then. Works on SQLite, PostgreSQL and the in-memory
+  store, also in `CommandBus::transaction`. `arc-laravel` refuses such fields.
+- `CommandBus::erase_subject` and `EventStore::erase_subject` erase one person's fields in all events.
+  Signatures still verify, aggregates load and read models rebuild; the fields read as erased, which is
+  not the same as missing or changed. Read models, backups, logs and other copies need steps of your
+  own.
+- Projectors get the values. Snapshots, NATS messages, dead letters, event handlers and the result of
+  `dispatch` hold markers.
+- New module `arc_core::personal`, with `Personal<T>` for payload structs, `load` to read the values,
+  and `compare_request` for "Safe retries".
+- **Breaking for code that builds or destructures an `AppendRequest`:** new field `personal`.
+- **Breaking for exhaustive matches: new variant `EventStoreError::PersonalDataMismatch { event_id }`.**
+- New guide docs/forgettable-payloads.md, with the steps to erase a person and the limits, and ADR 0008.
+
 ### Android and offline work
 
 - The documentation now says that Arc on Android stores events only on the device and does not

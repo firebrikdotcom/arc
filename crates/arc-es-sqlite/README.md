@@ -18,6 +18,9 @@ and single-node applications.
 - Optional append-only triggers: `apply_append_only(true)` makes the database refuse `UPDATE` and
   `DELETE` on `events`; `false` removes them. `arc-stack` calls it with `ARC_EVENTS_APPEND_ONLY`. See
   `docs/append-only-events.md`.
+- Optional forgettable payload fields: `with_forgettable_payloads(true).await?` creates the tables for
+  them, and `erase_subject` deletes one person's fields. `arc-stack` calls it with
+  `ARC_FORGETTABLE_PAYLOADS`. See `docs/forgettable-payloads.md`.
 
 ## Example
 

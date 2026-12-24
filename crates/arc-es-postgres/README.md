@@ -29,6 +29,9 @@ It is intended for production deployments and multi-process Arc applications.
 - Optional append-only trigger: `with_append_only(true)` makes `initialize_schema()` install a trigger
   that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`; `false` removes it. `arc-stack` sets it
   from `ARC_EVENTS_APPEND_ONLY`. See `docs/append-only-events.md`.
+- Optional forgettable payload fields: `with_forgettable_payloads(true)` makes `initialize_schema()`
+  create the tables for them, and `erase_subject` deletes one person's fields. `arc-stack` sets it from
+  `ARC_FORGETTABLE_PAYLOADS`. See `docs/forgettable-payloads.md`.
 - Optional `WriteGuard`: an application check that runs inside every event-store
   write transaction (see [Write Guard](#write-guard)).
 

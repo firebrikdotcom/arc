@@ -11,6 +11,9 @@ change. To make the database refuse it, turn on `ARC_EVENTS_APPEND_ONLY`: see
 [Append-only events table](append-only-events.md), which also
 [compares the two](append-only-events.md#this-setting-or-integrity_signature).
 
+To be able to erase personal data without breaking the chain, keep it out of the event: see
+[Forgettable payloads](forgettable-payloads.md). The signature then covers a salted hash of it.
+
 ## Algorithm
 
 ```

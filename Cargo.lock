@@ -630,6 +630,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "futures-util",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

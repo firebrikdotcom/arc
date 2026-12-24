@@ -169,6 +169,19 @@ variant needs an arm for each. Your own `AccessLogger` keeps compiling; its `sea
 
 ### Forgettable payloads
 
+Nothing changes unless you set `ARC_FORGETTABLE_PAYLOADS=true` and choose fields. There is no migration:
+Arc creates the two tables at the first start with the setting on. To use it, follow
+[Turn it on](forgettable-payloads.md#turn-it-on). Upgrade every process first, and do not go back to an
+older Arc version after the first event with such fields: it would show markers as values.
+
+For your code:
+
+- `AppendRequest` has a new field, `personal`. Code that builds one adds `personal: Vec::new()`. A store
+  of your own that destructures it must refuse a request where it is not empty
+  (`arc_core::personal::not_enabled()`), or save it.
+- `EventStoreError` has a new variant, `PersonalDataMismatch { event_id }`: a `match` without a `_` arm
+  needs a new one.
+
 ### Android and offline work
 
 Documentation only; nothing to change. See [Sending offline work](offline-queue.md) if your app

@@ -20,6 +20,9 @@ use arc_core::integrity::{
     open_sealed_snapshot, seal_snapshot, sign_next_event, signing_fingerprint, verify_event,
     EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError,
 };
+use arc_core::personal::{
+    not_enabled, validate_records, ErasureReport, PersonalLookup, PersonalRecord,
+};
 use arc_core::publication::{
     FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
 };
@@ -38,6 +41,7 @@ pub use arc_core::{Deserialize, Serialize};
 mod append_only;
 mod connection;
 mod file_gate;
+mod personal;
 
 pub mod access_log;
 pub use access_log::{AccessLogPrivacy, SqliteAccessLogger};
@@ -312,6 +316,8 @@ pub struct SqliteEventStore {
     grace: Duration,
     ack_flush: Duration,
     paging: ProjectionPaging,
+    /// Whether new events may have forgettable fields (see `personal.rs`).
+    forgettable: bool,
 }
 
 #[derive(Clone)]
@@ -351,6 +357,7 @@ struct OwnedAppend {
     events: Vec<Event>,
     snapshot: Option<Snapshot>,
     queue_publication: bool,
+    personal: Vec<PersonalRecord>,
 }
 
 impl From<AppendRequest<'_>> for OwnedAppend {
@@ -362,6 +369,7 @@ impl From<AppendRequest<'_>> for OwnedAppend {
             events: request.events,
             snapshot: request.snapshot,
             queue_publication: request.queue_publication,
+            personal: request.personal,
         }
     }
 }
@@ -377,6 +385,7 @@ impl SqliteEventStore {
         if let Some(event_id) = first_repeated_id(&request.events) {
             return Err(EventStoreError::DuplicateEvent { event_id });
         }
+        validate_records(&request.events, &request.personal)?;
 
         let aggregate_type = request.aggregate_type.to_string();
         let queue_publication = request.queue_publication;
@@ -407,6 +416,9 @@ impl SqliteEventStore {
         requests: Vec<OwnedAppend>,
         seed: bool,
     ) -> Result<Vec<Vec<(Uuid, i64)>>, BatchAppendError> {
+        if !self.forgettable && requests.iter().any(|request| !request.personal.is_empty()) {
+            return Err(not_enabled().into());
+        }
         let pool = self.pool.clone();
         let gate = self.gate.clone();
         let integrity = self.integrity.clone();
@@ -467,6 +479,7 @@ impl SqliteEventStore {
             grace: DEFAULT_PUBLICATION_GRACE,
             ack_flush: DEFAULT_ACK_FLUSH_INTERVAL,
             paging: ProjectionPaging::default(),
+            forgettable: false,
         }
     }
 
@@ -683,6 +696,7 @@ fn append_in(
         events: new_events,
         snapshot,
         queue_publication,
+        personal,
     } = &requests[0];
 
     let current_version = events::table
@@ -754,6 +768,10 @@ fn append_in(
             inserted.push((event.event_id, id));
         }
     }
+
+    // After the events: a resent request is then a `DuplicateEvent`, also when the person was
+    // erased since the first one.
+    personal::insert(conn, personal)?;
 
     if let (true, Some((_, first))) = (seed, inserted.first()) {
         // SQLite commits in id order under its single writer, so a cursor
@@ -1429,6 +1447,7 @@ impl EventStore for SqliteEventStore {
             events: new_events,
             snapshot: None,
             queue_publication: false,
+            personal: Vec::new(),
         })
         .await
     }
@@ -1447,11 +1466,13 @@ impl EventStore for SqliteEventStore {
             events: new_events,
             snapshot: None,
             queue_publication: true,
+            personal: Vec::new(),
         })
         .await
     }
 
-    /// Events, publication markers, and the snapshot commit in one transaction.
+    /// Events, their personal fields, publication markers, and the snapshot commit in one
+    /// transaction.
     async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
         self.append_internal(request).await
     }
@@ -1470,6 +1491,18 @@ impl EventStore for SqliteEventStore {
         // notice a missing one), so every transaction makes sure of it.
         let requests = requests.into_iter().map(OwnedAppend::from).collect();
         self.write_appends(requests, true).await.map(drop)
+    }
+
+    fn supports_personal_data(&self) -> bool {
+        self.forgettable
+    }
+
+    async fn personal_data(&self, event_ids: &[Uuid]) -> EventStoreResult<Vec<PersonalLookup>> {
+        self.look_up_personal(event_ids).await
+    }
+
+    async fn erase_subject(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+        self.erase_personal(subject_id).await
     }
 
     async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
@@ -1492,7 +1525,8 @@ impl EventStore for SqliteEventStore {
             None => String::new(),
         };
         Ok(Some(TransactionScope::new(format!(
-            "sqlite|{database}|{signing}"
+            "sqlite|{database}|{signing}{}",
+            if self.forgettable { "|personal" } else { "" }
         ))))
     }
 
@@ -2978,6 +3012,7 @@ mod tests {
                     grace: store.grace,
                     ack_flush: store.ack_flush,
                     paging: ProjectionPaging::default(),
+                    forgettable: store.forgettable,
                 }
                 .with_projection_paging(ids, None)
             };
@@ -3608,6 +3643,7 @@ mod tests {
             )),
             events,
             queue_publication: true,
+            personal: Vec::new(),
         };
         let first = user_event("batch", 1);
         let taken = first.event_id;
@@ -4308,6 +4344,7 @@ mod tests {
                 events,
                 snapshot: Some(snapshot),
                 queue_publication: true,
+                personal: Vec::new(),
             })
             .await
     }

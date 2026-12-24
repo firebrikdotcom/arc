@@ -191,6 +191,24 @@ async fn deposit(
 - **Always compare.** `DuplicateEvent` says that the id is taken, not that this request
   was saved. The same content means "already accepted": answer as for the first try. Other
   content means that the client used one id for two requests: reject it.
+- **[Forgettable fields](forgettable-payloads.md) need `personal::compare_request`.** The stored event
+  holds markers in their place, so `==` is always false. Pass the payload with the plain values, as
+  `handle` builds it:
+
+  ```rust
+  use arc_core::personal::{compare_request, RequestMatch};
+
+  let request = json!({ "customer_id": command.id, "plan": command.plan, "name": command.name });
+  match compare_request(bus.event_store(), stored, &request).await? {
+      RequestMatch::Same => { /* accepted earlier */ }
+      RequestMatch::Different => { /* the id was used for something else */ }
+      RequestMatch::PersonalDataGone => { /* all that is left is the same */ }
+  }
+  ```
+
+  `PersonalDataGone` means that the person was erased (or the row was lost), so nobody can compare the
+  personal fields any more. Usually "already accepted" is the right answer. The resend saved nothing,
+  so it did not bring the data back.
 - **A rule can answer first.** The second try is decided on the state that the first one
   changed, so `handle` may refuse it ("the account is already open") before anything is
   appended. That is why the example also looks for the event after a `HandleFailed`.

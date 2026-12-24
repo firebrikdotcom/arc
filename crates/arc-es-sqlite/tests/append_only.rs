@@ -109,6 +109,7 @@ fn request(id: &str, sequence: i64) -> AppendRequest<'_> {
             serde_json::json!({ "n": sequence }),
         )),
         queue_publication: true,
+        personal: Vec::new(),
     }
 }
 

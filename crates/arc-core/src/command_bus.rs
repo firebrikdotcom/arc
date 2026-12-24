@@ -8,6 +8,7 @@
 //! 2. Reconstruct aggregate state via `Aggregate::from_events()`
 //! 3. Handle command through `Aggregate::handle()` to produce new events
 //!    (events leave `handle()` with `audit = AuditMetadata::pending()`)
+//!    and take their forgettable fields out (see [`personal`](crate::personal))
 //! 4. **Stamp** each event with a fully-validated [`AuditMetadata`] derived from
 //!    the request-scoped [`CommandContext`] and canonicalize the millisecond
 //!    event timestamp to the whole-second precision persisted by event stores
@@ -36,6 +37,7 @@ use crate::event::Event;
 use crate::event::NewEvent;
 use crate::event_bus::{EventBus, EventBusError};
 use crate::event_store::{AppendRequest, EventStore, EventStoreError, VersionCheck};
+use crate::personal::{split_for, ErasureReport, PersonalRecord};
 use crate::publication::PublicationError;
 use crate::retry::RetryPolicy;
 use crate::snapshot::{Snapshot, SnapshotEnvelope};
@@ -510,7 +512,9 @@ impl<A: Aggregate> CommandBus<A> {
 
         // Steps 1-4.
         let mut loaded = self.load(&aggregate_id).await?;
-        let new_events = loaded.decide(&aggregate_id, command, context).await?;
+        let (new_events, personal) = loaded
+            .decide(self.event_store(), &aggregate_id, command, context)
+            .await?;
         if new_events.is_empty() {
             return Ok(new_events);
         }
@@ -538,6 +542,7 @@ impl<A: Aggregate> CommandBus<A> {
                 events: new_events.clone(),
                 snapshot,
                 queue_publication: self.outlet.durable_publication,
+                personal,
             })
             .await
             .map_err(|source| CommandBusError::AppendFailed {
@@ -635,6 +640,14 @@ impl<A: Aggregate> CommandBus<A> {
         Ok(Some((aggregate, current_version, snapshot.version)))
     }
 
+    /// Erase the forgettable fields of one person, in the events of **every** aggregate type of this
+    /// bus's database, whatever the bus's own aggregate is ([`EventStore::erase_subject`]). Safe to
+    /// repeat. Read models, and other copies outside the event store, need steps of their own: see
+    /// "Erase a person" in `docs/forgettable-payloads.md`.
+    pub async fn erase_subject(&self, subject_id: &str) -> Result<ErasureReport, EventStoreError> {
+        self.event_store().erase_subject(subject_id).await
+    }
+
     pub fn event_store(&self) -> &dyn EventStore {
         self.outlet.event_store.as_ref()
     }
@@ -663,34 +676,44 @@ impl<A: Aggregate> Loaded<A> {
     /// Steps 3-4 of a dispatch: handle the command and stamp its events with the audit data
     /// and the persisted whole-second timestamp precision, so that the append, the delivery,
     /// the snapshot and the caller all see the same events.
+    ///
+    /// Forgettable fields are taken out here, before anything else sees the events: nothing after
+    /// this step has a personal value, except the returned records.
     pub(crate) async fn decide(
         &self,
+        store: &dyn EventStore,
         aggregate_id: &str,
         command: A::Command,
         context: CommandContext,
-    ) -> CommandBusResult<Vec<Event>> {
+    ) -> CommandBusResult<(Vec<Event>, Vec<PersonalRecord>)> {
         let events = self
             .aggregate
             .handle(command)
             .await
             .map_err(|e| CommandBusError::handle_failed(aggregate_id, e.to_string()))?;
         if events.is_empty() {
-            return Ok(events);
+            return Ok((events, Vec::new()));
         }
+        let (events, personal) =
+            split_for::<A>(store, events).map_err(|source| CommandBusError::AppendFailed {
+                aggregate_id: aggregate_id.to_string(),
+                source,
+            })?;
         let audit = context
             .to_audit()
             .map_err(|source| CommandBusError::InvalidAudit {
                 aggregate_id: aggregate_id.to_string(),
                 source,
             })?;
-        Ok(events
+        let events = events
             .into_iter()
             .map(|event| {
                 event
                     .with_stored_timestamp_precision()
                     .with_audit(audit.clone())
             })
-            .collect())
+            .collect();
+        Ok((events, personal))
     }
 
     /// The check for appending right after this state.

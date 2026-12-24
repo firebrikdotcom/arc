@@ -117,6 +117,15 @@ replay after physical deletion (TM-08) at that revision. The 0.9.1 authoritative
 follow-up now prevents that replay from restoring built-in users or newly generated resources;
 custom projectors still require equivalent protection.
 
+## Personal data mitigation update (2026-12-23)
+
+For TM-06 and TM-09, an aggregate can keep personal payload fields out of its events
+(`ARC_FORGETTABLE_PAYLOADS`, off by default). Events, snapshots, NATS messages and dead letters then hold
+markers and a salted hash, and `erase_subject` deletes the values without breaking signatures. A changed
+value is detected. The values are not encrypted: anyone who can read the database can read them. Read
+models, backups, logs and copies in other systems must be cleaned by the operator. `erase_subject` does
+no authorization of its own. See [Forgettable payloads](forgettable-payloads.md#limits).
+
 ## Threats, controls and residual risks
 
 The following are source-observed controls and open risks, not completed mitigations. **High**

@@ -351,6 +351,7 @@ fn request<'a>(kind: &'a str, id: &'a str, events: Vec<Event>, durable: bool) ->
         events,
         snapshot: None,
         queue_publication: durable,
+        personal: Vec::new(),
     }
 }
 
