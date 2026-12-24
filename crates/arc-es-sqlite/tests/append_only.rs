@@ -489,7 +489,7 @@ async fn changes_and_triggers_that_stay_are_logged() {
 /// The SQL that the guide gives to apps without another Arc process is what Arc installs.
 #[tokio::test]
 async fn the_documented_sql_matches() {
-    let guide = include_str!("../../../docs/append-only-events.md");
+    let guide = include_str!("guides/append-only-events.md");
     let sql = guide
         .split("```sql")
         .filter_map(|block| block.split("```").next())

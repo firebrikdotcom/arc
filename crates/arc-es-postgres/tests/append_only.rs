@@ -627,7 +627,7 @@ async fn a_role_without_rights_gets_a_clear_error() {
 #[tokio::test]
 #[serial]
 async fn the_documented_app_role_works_and_cannot_change_events() {
-    let guide = include_str!("../../../docs/append-only-events.md");
+    let guide = include_str!("guides/append-only-events.md");
     let section = guide.split("\n## A role that does not own").nth(1).unwrap();
     let section = section.split("\n## ").next().unwrap();
     let blocks: Vec<_> = section
@@ -844,7 +844,7 @@ async fn changes_and_a_trigger_that_stays_are_logged() {
 #[tokio::test]
 #[serial]
 async fn the_documented_sql_matches() {
-    let guide = include_str!("../../../docs/append-only-events.md");
+    let guide = include_str!("guides/append-only-events.md");
     let sql = guide
         .split("```sql")
         .filter_map(|block| block.split("```").next())

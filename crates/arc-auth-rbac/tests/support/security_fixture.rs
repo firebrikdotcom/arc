@@ -32,10 +32,7 @@ macro_rules! view {
     ($name:literal) => {
         TemplateDef {
             name: TemplateName($name),
-            source: include_str!(concat!(
-                "../../../arc-cli/templates/resources/views/",
-                $name
-            )),
+            source: include_str!(concat!("host/", $name)),
         }
     };
 }
@@ -45,7 +42,7 @@ const VIEWS: &[TemplateDef] = &[
     view!("layouts/admin.html"),
     view!("components/ui.html"),
 ];
-const STYLES: &str = include_str!("../../../arc-cli/templates/public/styles.css");
+const STYLES: &str = include_str!("host/styles.css");
 
 /// Records that `viewer` may read and only `admin` may add to.
 fn record_roles() -> RequireRoles {

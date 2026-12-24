@@ -1,7 +1,7 @@
 //! ADR 0008 acceptance scenarios on a live Postgres (`ARC_POSTGRES_TEST_DATABASE_URL`); they skip
 //! when it is not set.
 #[macro_use]
-#[path = "../../arc-core/tests/support/personal_scenarios.rs"]
+#[path = "support/personal_scenarios.rs"]
 mod personal_scenarios;
 
 use arc_core::event_store::{EventStore, EventStoreError, EventStoreResult};
@@ -172,7 +172,7 @@ async fn an_erased_person_is_not_in_the_planner_statistics() {
         assert_eq!(erased.events, 1);
     }
     engine.rebuild_all().await.unwrap();
-    let guide = include_str!("../../../docs/forgettable-payloads.md");
+    let guide = include_str!("guides/forgettable-payloads.md");
     let commands: Vec<String> = guide
         .lines()
         .map(|line| line.trim().replace("customers_view", VIEW))
@@ -214,7 +214,7 @@ async fn a_row_with_a_changed_person_can_be_erased_by_its_event() {
     db.exec("UPDATE event_personal_data SET subject_id = 'other'")
         .await;
     assert_eq!(store.erase_subject("p1").await.unwrap().events, 0);
-    let guide = include_str!("../../../docs/forgettable-payloads.md");
+    let guide = include_str!("guides/forgettable-payloads.md");
     let sql = guide.split("erase it by the event's id:").nth(1).unwrap();
     let sql = sql.split("```").nth(1).unwrap().trim_start_matches("sql");
     db.exec(&sql.replace("EVENT-ID", &events[0].event_id.to_string()))
@@ -357,8 +357,8 @@ async fn the_documented_roles_work() {
             .map(|block| block.split("```").next().unwrap().to_string())
             .collect()
     };
-    let append_only = include_str!("../../../docs/append-only-events.md");
-    let guide = include_str!("../../../docs/forgettable-payloads.md");
+    let append_only = include_str!("guides/append-only-events.md");
+    let guide = include_str!("guides/forgettable-payloads.md");
     let two_roles = sql_blocks(append_only, "\n## A role that does not own");
     let third_role = sql_blocks(guide, "\n### Database rights (PostgreSQL)").remove(0);
     let Some(db) = Pg::new().await else {

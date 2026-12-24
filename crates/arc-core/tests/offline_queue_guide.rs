@@ -252,7 +252,7 @@ const NOTES: [&str; 2] = [
 fn guide() -> &'static str {
     static PAGE: OnceLock<String> = OnceLock::new();
     PAGE.get_or_init(|| {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/offline-queue.md");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/guides/offline-queue.md");
         std::fs::read_to_string(path).unwrap()
     })
 }

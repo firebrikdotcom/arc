@@ -176,7 +176,7 @@ fn capture_log() {
     static START: Once = Once::new();
     START.call_once(|| {
         // The filter every generated application starts with must let the refusals through.
-        let settings = include_str!("../../arc-cli/templates/env.example.tpl");
+        let settings = include_str!("support/host/env.example.tpl");
         let filter = settings
             .lines()
             .find_map(|line| line.strip_prefix("RUST_LOG="))

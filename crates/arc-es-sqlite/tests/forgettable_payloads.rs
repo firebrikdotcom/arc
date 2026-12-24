@@ -1,6 +1,6 @@
 //! ADR 0008 acceptance scenarios on real SQLite files.
 #[macro_use]
-#[path = "../../arc-core/tests/support/personal_scenarios.rs"]
+#[path = "support/personal_scenarios.rs"]
 mod personal_scenarios;
 
 use arc_core::event_store::EventStore;

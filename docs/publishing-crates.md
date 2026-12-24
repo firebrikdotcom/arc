@@ -33,6 +33,11 @@ This gate is required because `cargo publish --dry-run` can accidentally see
 workspace-root files that will not exist when a downstream project downloads
 the crate.
 
+The gate also compiles the tests, so a test must not include a file outside its crate, such as a guide or
+a template of another crate: add a symlink to the file inside the crate's `tests/` and include that
+(Cargo packages the content). A test that needs a crate published later is listed under `exclude` in
+the `Cargo.toml`, as in `arc-auth-db`.
+
 Arc is dual licensed under MIT or Apache-2.0, set once in the workspace
 `license` field. Cargo packages only files inside a crate's directory, so each
 published crate carries `LICENSE-MIT` and `LICENSE-APACHE` symlinks to the

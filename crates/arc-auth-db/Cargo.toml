@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Database identity and role provider plugin for Arc"
 readme = "../../README.md"
 keywords = ["arc", "authentication", "database", "roles", "identity"]
+# Needs crates that are published after this one, and the templates of arc-web-cli.
+exclude = ["tests/admin_pages.rs"]
 
 [features]
 default = []

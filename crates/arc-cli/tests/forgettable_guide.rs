@@ -10,7 +10,7 @@ fn function<'a>(text: &'a str, signature: &str) -> &'a str {
 
 #[test]
 fn the_guide_has_the_functions_of_the_templates() {
-    let guide = include_str!("../../../docs/forgettable-payloads.md");
+    let guide = include_str!("guides/forgettable-payloads.md");
     for (template, signature) in [
         (
             include_str!("../templates/resource/projector.rs.tpl"),
