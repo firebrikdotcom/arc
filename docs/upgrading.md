@@ -122,6 +122,28 @@ concerns plain `dispatch` and `append`:
 
 ### Signing the actor
 
+Nothing changes unless you set `EVENT_INTEGRITY_SIGN_ACTOR=true`, and there is no database change. To
+use it:
+
+1. Upgrade **every** process that reads the database, with the setting still off.
+2. Then set it everywhere and restart them all.
+
+An older Arc version cannot read events signed this way. Until you upgrade it, it fails with
+`Integrity validation failed: event 5 signature mismatch (aggregate_id: ...)`, although nothing is
+damaged. So after the first such event you cannot go back to an older version; turning the setting
+off does not change that. Also read [what it costs](integrity-chain.md#sign-the-actor): a signed
+`actor_id` can never be anonymized or corrected.
+
+For your code:
+
+- `IntegrityError` has a new variant, `ActorSigningUnsupported`: a `match` without a `_` arm needs a
+  new one.
+- Code that recomputes stored signatures with `sign_event` should call
+  `arc_core::integrity::verify_event`, which knows both formats. The same goes for scripts that read
+  `integrity_signature`: it can now start with `v2:`.
+- A Laravel app that builds an `ArcConfig` by hand needs two new fields, `integrity_sign_actor` and
+  `event_integrity_sign_actor` (`None` keeps the behavior).
+
 ### Append-only events table
 
 ### Access log in PostgreSQL

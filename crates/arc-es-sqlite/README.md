@@ -49,6 +49,10 @@ Use `SqliteEventStore::new_with_integrity_key` or
 `SqliteEventStore::with_pool_and_integrity_key` to sign new events and verify events on load/stream.
 Existing unsigned data must be replayed or migrated before enabling integrity verification.
 
+`with_actor_signing(true)` makes the signatures of new events also cover `actor_id`. Upgrade every
+process on the database first, and read the limits in `docs/integrity-chain.md`: a signed `actor_id`
+can never be changed.
+
 ## Concurrency
 
 SQLite admits one writer per database file. In the default rollback-journal mode a commit also

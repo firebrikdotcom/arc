@@ -31,6 +31,9 @@ impl Backend for Memory {
     async fn signed_store(&self, _: u8) -> InMemoryEventStore {
         self.events.clone()
     }
+    async fn actor_signed_store(&self, _: u8) -> InMemoryEventStore {
+        self.events.clone()
+    }
     async fn read_models(&self) -> Arc<dyn ReadModelStore> {
         self.read_models.clone()
     }

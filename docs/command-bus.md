@@ -312,8 +312,8 @@ each other in line; the later one then gets a conflict.
 
 **Limits**
 
-- Every bus must save to the same database and schema with the same signing key and, on PostgreSQL,
-  the same `WriteGuard` (one `Arc`, shared). Another bus is refused before anything is written. Stacks
+- Every bus must save to the same database and schema with the same signing key, the same
+  [actor signing](integrity-chain.md#sign-the-actor) setting and, on PostgreSQL, the same `WriteGuard` (one `Arc`, shared). Another bus is refused before anything is written. Stacks
   that `arc_stack` built on one database URL fit together. An in-memory SQLite database fits only with
   clones of the same store.
 - The events that `tx.dispatch` returns are not saved yet, and queries inside the closure do not see

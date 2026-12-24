@@ -17,8 +17,8 @@ use arc_core::event_store::{
     EventStore, EventStoreError, EventStoreResult, ProjectionRead, TransactionScope, VersionCheck,
 };
 use arc_core::integrity::{
-    open_sealed_snapshot, seal_snapshot, signing_fingerprint, EventSignature, HmacSha256Chain,
-    IntegrityChain, IntegrityError,
+    open_sealed_snapshot, seal_snapshot, sign_next_event, signing_fingerprint, verify_event,
+    EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError,
 };
 use arc_core::publication::{
     FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
@@ -313,9 +313,33 @@ pub struct SqliteEventStore {
     paging: ProjectionPaging,
 }
 
+#[derive(Clone)]
 struct IntegrityConfig {
     chain: Arc<dyn IntegrityChain>,
     key_id: String,
+    /// New signatures cover `actor_id` too. Reading does not depend on it: every stored
+    /// signature names its own format.
+    sign_actor: bool,
+}
+
+impl IntegrityConfig {
+    fn sign(&self, previous: &EventSignature, event: &Event) -> EventStoreResult<EventSignature> {
+        Ok(sign_next_event(
+            self.chain.as_ref(),
+            self.sign_actor,
+            previous,
+            event,
+        )?)
+    }
+
+    fn verify(
+        &self,
+        previous: &EventSignature,
+        event: &Event,
+        claimed: &EventSignature,
+    ) -> EventStoreResult<()> {
+        Ok(verify_event(self.chain.as_ref(), previous, event, claimed)?)
+    }
 }
 
 /// An [`AppendRequest`] that can move to a blocking thread.
@@ -445,6 +469,33 @@ impl SqliteEventStore {
         }
     }
 
+    /// Whether the signatures of new events also cover their `actor_id` (off by default), so
+    /// that changing it in the database is reported as a broken chain. Call it after the
+    /// integrity key is set. Events stored before keep the signature they have and still
+    /// verify; a store reads both formats whatever this says. An Arc version without this method
+    /// rejects events signed this way: upgrade every process that reads the database first.
+    ///
+    /// # Errors
+    ///
+    /// When it is turned on without an integrity key.
+    pub fn with_actor_signing(mut self, sign_actor: bool) -> EventStoreResult<Self> {
+        let Some(integrity) = &self.integrity else {
+            return if sign_actor {
+                Err(EventStoreError::other(
+                    "signing the actor needs an integrity key",
+                ))
+            } else {
+                Ok(self)
+            };
+        };
+        let integrity = IntegrityConfig {
+            sign_actor,
+            ..IntegrityConfig::clone(integrity)
+        };
+        self.integrity = Some(Arc::new(integrity));
+        Ok(self)
+    }
+
     /// How long a freshly appended event stays out of `pending_publications`
     /// ([`DEFAULT_PUBLICATION_GRACE`] by default), so a relay does not redeliver an event
     /// whose delivery is still running. Zero returns every pending event.
@@ -538,6 +589,7 @@ impl SqliteEventStore {
         store.integrity = Some(Arc::new(IntegrityConfig {
             chain: Arc::new(HmacSha256Chain::new(key).map_err(EventStoreError::from)?),
             key_id: key_id.into(),
+            sign_actor: false,
         }));
         Ok(store)
     }
@@ -560,6 +612,7 @@ impl SqliteEventStore {
             Some(Arc::new(IntegrityConfig {
                 chain: Arc::new(HmacSha256Chain::new(key).map_err(EventStoreError::from)?),
                 key_id: key_id.into(),
+                sign_actor: false,
             })),
         ))
     }
@@ -679,10 +732,7 @@ fn append_in(
         if let Some(integrity) = integrity {
             let mut persisted_event = event.clone();
             persisted_event.timestamp = (record.timestamp as u64) * 1000;
-            let signature = integrity
-                .chain
-                .sign_event(&previous_signature, &persisted_event)
-                .map_err(EventStoreError::from)?;
+            let signature = integrity.sign(&previous_signature, &persisted_event)?;
             previous_signature = signature.clone();
             record.integrity_signature = Some(signature.0);
             record.integrity_key_id = Some(integrity.key_id.clone());
@@ -926,15 +976,8 @@ fn verify_integrity_records(
 
     for record in records {
         let event = record.to_event()?;
-        let expected = integrity.chain.sign_event(&previous, &event)?;
         let claimed = required_signature(record, &event.aggregate_id, event.sequence)?;
-
-        if expected != claimed {
-            return Err(EventStoreError::from(IntegrityError::BrokenAt {
-                aggregate_id: event.aggregate_id,
-                sequence: event.sequence,
-            }));
-        }
+        integrity.verify(&previous, &event, &claimed)?;
 
         previous = claimed;
         events.push(event);
@@ -1100,15 +1143,8 @@ fn verify_stream_integrity_records(
             )?,
         };
 
-        let expected = integrity.chain.sign_event(&previous, &event)?;
         let claimed = required_signature(record, &event.aggregate_id, event.sequence)?;
-
-        if expected != claimed {
-            return Err(EventStoreError::from(IntegrityError::BrokenAt {
-                aggregate_id: event.aggregate_id,
-                sequence: event.sequence,
-            }));
-        }
+        integrity.verify(&previous, &event, &claimed)?;
 
         previous_by_aggregate.insert(stream, claimed);
         events.push(event);
@@ -1157,12 +1193,7 @@ fn verify_skipped_records(
     for record in &skipped {
         let event = record.to_event()?;
         let claimed = required_signature(record, aggregate_id, event.sequence)?;
-        if integrity.chain.sign_event(&previous, &event)? != claimed {
-            return Err(EventStoreError::from(IntegrityError::BrokenAt {
-                aggregate_id: event.aggregate_id,
-                sequence: event.sequence,
-            }));
-        }
+        integrity.verify(&previous, &event, &claimed)?;
         previous = claimed;
     }
     Ok(previous)
@@ -1221,14 +1252,8 @@ impl<'a> FilteredStreamVerifier<'a> {
                 )?,
             };
 
-            let expected = integrity.chain.sign_event(&previous, &event)?;
             let claimed = required_signature(record, &event.aggregate_id, event.sequence)?;
-            if expected != claimed {
-                return Err(EventStoreError::from(IntegrityError::BrokenAt {
-                    aggregate_id: event.aggregate_id,
-                    sequence: event.sequence,
-                }));
-            }
+            integrity.verify(&previous, &event, &claimed)?;
 
             self.last_by_aggregate
                 .insert(stream, (event.sequence, claimed));
@@ -1458,7 +1483,11 @@ impl EventStore for SqliteEventStore {
             None => format!("memory:{:p}", Arc::as_ptr(&self.pool)),
         };
         let signing = match &self.integrity {
-            Some(integrity) => signing_fingerprint(integrity.chain.as_ref(), &integrity.key_id)?,
+            Some(integrity) => signing_fingerprint(
+                integrity.chain.as_ref(),
+                &integrity.key_id,
+                integrity.sign_actor,
+            )?,
             None => String::new(),
         };
         Ok(Some(TransactionScope::new(format!(

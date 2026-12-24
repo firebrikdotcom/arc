@@ -72,6 +72,8 @@ Laravel.
   over `ConcurrencyConflict`). To make client retries safe, see "Safe retries" in
   `docs/command-bus.md`.
 - Integrity key: `ARC_EVENT_INTEGRITY_KEY`, falling back to arc-stack's `EVENT_INTEGRITY_KEY`.
+  `ARC_EVENT_INTEGRITY_SIGN_ACTOR=true` (off by default) also signs `actor_id`; read
+  `docs/integrity-chain.md` first: upgrade every process, then turn it on; a signed actor can never be changed.
 - Arc handlers on the inner bus are subscribed before wrapping it in `ArcLaravelEventBus::new`
   (they run after the response); handlers that must run before the response go on a second bus
   passed to `.with_before_response(bus)`. Handlers on a `TwoLaneEventBus` async lane must not
