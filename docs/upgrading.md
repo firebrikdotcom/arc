@@ -352,6 +352,8 @@ runs on 0.2.0. Types are renamed, and the new SQLite defaults can lose committed
 loss unless you set `synchronous=full`. Follow the steps in
 [Moving from Laravel for Rust 0.2](laravel.md#moving-from-laravel-for-rust-02).
 
+0.13.1 is compatible with 0.13.0. Bump the version numbers; nothing else changes.
+
 ### Transient-error retry (0.12.0) — breaking changes
 
 The command bus now runs a command again when the database was busy (SQLite

@@ -2,19 +2,6 @@
 
 ## Unreleased
 
-### Added
-
-- **`arc laravel install`** sets up `arc-laravel` in an existing Laravel for Rust 0.4 app: it adds
-  `arc-core` and `arc-laravel`, pins `laravel-rust` to `=0.4.0`, registers `ArcServiceProvider`
-  and adds optional `ARC_*` settings to `.env` and `.env.example`, commented out. Running it again
-  changes nothing. An app on another Laravel version, or with a file it can't edit safely, is
-  refused without changes. See [Arc on Laravel for Rust](docs/laravel.md#install).
-
-### Fixed
-
-- Commands that replace several files at once (`arc generate resource --ffi`) keep each file's
-  permissions.
-
 ### Logs
 
 - The `RUST_LOG` of new applications also lists `arc_core`, `arc_es` and `arc_auth`, so that errors and
@@ -194,6 +181,24 @@
   scroll sideways. Both need new rules in the stylesheet of an existing application; see
   docs/upgrading.md.
 - **Behavior change:** setting the roles a user already has keeps their browser sessions.
+
+## 0.13.1 - 2026-12-23
+
+A compatible release: no application needs changes. All fourteen crates and `arc-laravel` move
+to 0.13.1 together.
+
+### Added
+
+- **`arc laravel install`** sets up `arc-laravel` in an existing Laravel for Rust 0.4 app: it adds
+  `arc-core` and `arc-laravel`, pins `laravel-rust` to `=0.4.0`, registers `ArcServiceProvider`
+  and adds optional `ARC_*` settings to `.env` and `.env.example`, commented out. Running it again
+  changes nothing. An app on another Laravel version, or with a file it can't edit safely, is
+  refused without changes. See [Arc on Laravel for Rust](docs/laravel.md#install).
+
+### Fixed
+
+- Commands that replace several files at once (`arc generate resource --ffi`) keep each file's
+  permissions.
 
 ## 0.13.0 - 2026-12-22
 

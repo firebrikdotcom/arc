@@ -10,8 +10,8 @@ readme = "../../README.md"
 keywords = ["arc", "rbac", "authorization", "roles", "policy"]
 
 [dependencies]
-arc-auth-core = { path = "../arc-auth-core", version = "0.13.0" }
-arc-web = { path = "../arc-web", version = "0.13.0" }
+arc-auth-core = { path = "../arc-auth-core", version = "0.13.1" }
+arc-web = { path = "../arc-web", version = "0.13.1" }
 async-trait.workspace = true
 actix-session.workspace = true
 actix-web.workspace = true
@@ -20,10 +20,10 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-arc-auth-admin = { path = "../arc-auth-admin", version = "0.13.0" }
-arc-auth-db = { path = "../arc-auth-db", version = "0.13.0" }
-arc-auth-session = { path = "../arc-auth-session", version = "0.13.0" }
-arc-core = { path = "../arc-core", version = "0.13.0", features = ["test-utils"] }
+arc-auth-admin = { path = "../arc-auth-admin", version = "0.13.1" }
+arc-auth-db = { path = "../arc-auth-db", version = "0.13.1" }
+arc-auth-session = { path = "../arc-auth-session", version = "0.13.1" }
+arc-core = { path = "../arc-core", version = "0.13.1", features = ["test-utils"] }
 actix.workspace = true
 actix-http = "3"
 diesel.workspace = true

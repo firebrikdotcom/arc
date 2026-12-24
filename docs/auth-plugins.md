@@ -94,8 +94,8 @@ driver, so the libpq client library must be installed to build). `arc plugin add
 bundles enable it automatically in an application created with `--database postgres`; by hand:
 
 ```toml
-arc-auth-db = { version = "0.13.0", features = ["postgres"] }
-arc-web = { version = "0.13.0", features = ["postgres"] }
+arc-auth-db = { version = "0.13.1", features = ["postgres"] }
+arc-web = { version = "0.13.1", features = ["postgres"] }
 ```
 
 Without the feature, a PostgreSQL URL is never opened as a SQLite file: setup fails with an
