@@ -194,8 +194,9 @@ For your code:
 ### Several resources with an API
 
 In an app with more than one `arc generate resource ... --api`, only the first resource answered, and
-the others gave 404. New resources do not have this problem. To correct an existing one, change its
-`src/domain/<resource>/api.rs`. The addresses stay the same:
+the others gave 404. Correct every existing resource before you generate another one: an old one that
+is registered first also hides the new ones. Change its `src/domain/<resource>/api.rs`. The addresses
+stay the same:
 
 - in `config`: `web::scope("")` becomes `web::scope("/customers")`;
 - above the handlers: `"/customers"` becomes `""`, and `"/customers/{id}"` becomes `"/{id}"`.

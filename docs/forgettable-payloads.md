@@ -178,6 +178,12 @@ after `ARC_FORGETTABLE_PAYLOADS=true`.
    before you use this. If the function has `web::scope("")`, it is from Arc 0.13 or earlier: first see
    [Upgrading](upgrading.md#several-resources-with-an-api).
 
+   A rebuild that runs while the app saves events can put older rows back for a short time: a customer
+   who was just created can be missing from the read model until the next catch-up pass (every 60
+   seconds, unless you changed or turned off `ARC_PROJECTIONS_CATCH_UP_SECS`). No event is lost, and no
+   erased value comes back. To avoid it, rebuild while the app does not accept writes. After several
+   erasures, rebuild once at the end, not after each one.
+
    A rebuild reads all events of its projection. With very many events, rebuild later in a job, and
    say so in the answer.
 
@@ -364,7 +370,8 @@ Arc can erase its own table. It does not know which copies your app made. Work t
 8. **Logs and other copies**: your application logs, exports, e-mails, files, the
    [queue on a device](offline-queue.md), and the database server's log. PostgreSQL can log the values
    of slow or failed statements: set `log_parameter_max_length = 0`, and leave
-   `log_parameter_max_length_on_error` at `0`.
+   `log_parameter_max_length_on_error` at `0`. These settings do not cover the text of an error
+   itself, such as `invalid input syntax for type integer: "..."`, which repeats the value.
 
 Every step is safe to repeat.
 

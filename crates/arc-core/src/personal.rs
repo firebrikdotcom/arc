@@ -575,7 +575,7 @@ fn gone_fields(event: &Event) -> Option<(String, String)> {
         .collect();
     let id = event.event_id.to_string();
     let hint = format!(
-        "in event {} {id}, {}: a projector must read such a field as \
+        "in event {} {id}, {}: if that is the cause, read the field as \
          arc_core::personal::Personal<T>, not as a plain type",
         event.event_type,
         gone.join(" and ")

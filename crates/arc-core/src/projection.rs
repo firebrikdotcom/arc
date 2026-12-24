@@ -2371,6 +2371,9 @@ mod tests {
             .with_ansi(false)
             .with_max_level(tracing::Level::WARN)
             .finish();
+        // With only one subscriber alive, tracing can remember from a parallel test that has none
+        // that nobody wants this warning. A second one turns that shortcut off.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let result = {
             let _guard = tracing::subscriber::set_default(subscriber);
             handler.handle(&event("a", 2, "Renamed")).await
