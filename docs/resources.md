@@ -38,7 +38,8 @@ The command creates the aggregate, commands, event payloads, projector, read-mod
 focused tests, and JSON CRUD API, then registers them with the application. It refuses to overwrite
 an existing resource. `arc generate aggregate Product --api` is an alias. Installing the session
 plugin before generation protects browser routes automatically; API routes require the explicit
-`--api-auth jwt` option. See [Authentication Plugins](auth-plugins.md).
+`--api-auth jwt` option. Add `--roles viewer,editor --write-roles editor` to let `viewer` only read.
+See [Authentication Plugins](auth-plugins.md#protect-a-generated-resource).
 
 ## 2. Understand the generated Product aggregate
 

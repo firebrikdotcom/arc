@@ -528,6 +528,7 @@ mod tests {
         let ui_source = fs::read_to_string(root.join("src/ui.rs")).unwrap();
         assert!(ui_source.contains("pub fn host()->UiHost"));
         assert!(ui_source.contains("HOST_TEMPLATES"));
+        assert!(ui_source.contains("TemplateName(\"errors/403.html\")"));
         let mut tera = tera::Tera::default();
         tera.add_raw_templates([
             (
@@ -545,6 +546,10 @@ mod tests {
             (
                 "components/ui.html",
                 fs::read_to_string(root.join("resources/views/components/ui.html")).unwrap(),
+            ),
+            (
+                "errors/403.html",
+                fs::read_to_string(root.join("resources/views/errors/403.html")).unwrap(),
             ),
             (
                 "admin/dashboard.html",

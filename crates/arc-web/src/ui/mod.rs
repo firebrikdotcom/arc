@@ -140,11 +140,18 @@ pub enum UiError {
     ReservedContext(String),
 }
 
+/// Template name a host can register to replace Arc's 403 page.
+pub const HOST_FORBIDDEN_TEMPLATE: &str = "errors/403.html";
+/// Arc's own 403 page, drawn inside the host's public layout.
+const ARC_FORBIDDEN_TEMPLATE: &str = "arc/forbidden.html";
+const FORBIDDEN_TITLE: &str = "Access denied";
+
 #[derive(Debug)]
 pub struct UiRegistry {
     tera: Tera,
     admin_layout: TemplateName,
     public_layout: TemplateName,
+    forbidden: &'static str,
     navigation: Vec<AdminNavItem>,
     actions: Vec<AdminAction>,
 }
@@ -210,6 +217,19 @@ impl UiRegistry {
                 return Err(UiError::MissingCanonical(canonical.into()));
             }
         }
+        let forbidden = if names.contains(HOST_FORBIDDEN_TEMPLATE) {
+            HOST_FORBIDDEN_TEMPLATE
+        } else {
+            ARC_FORBIDDEN_TEMPLATE
+        };
+        let arc_forbidden = format!(
+            "{{% extends \"{}\" %}}{}",
+            host.public_layout.0,
+            include_str!("forbidden.html")
+        );
+        if names.insert(ARC_FORBIDDEN_TEMPLATE) {
+            defs.push((ARC_FORBIDDEN_TEMPLATE, arc_forbidden.as_str()));
+        }
         let mut tera = Tera::default();
         tera.add_raw_templates(defs)
             .map_err(|e| UiError::InvalidTemplate(e.to_string()))?;
@@ -232,6 +252,7 @@ impl UiRegistry {
             tera,
             admin_layout: host.admin_layout,
             public_layout: host.public_layout,
+            forbidden,
             navigation,
             actions,
         }))
@@ -262,7 +283,49 @@ impl UiRegistry {
                     .body(UiError::ReservedContext((*key).into()).to_string());
             }
         }
-        let mut context = page.context;
+        match self.render_body(
+            page.template.0,
+            page.context,
+            &page.breadcrumbs,
+            request,
+            session,
+        ) {
+            Ok(body) => HttpResponse::build(page.status)
+                .content_type("text/html; charset=utf-8")
+                .body(body),
+            Err(error) => {
+                tracing::error!(template=page.template.0, %error, "UI render failed");
+                HttpResponse::InternalServerError().body("The page could not be rendered.")
+            }
+        }
+    }
+
+    /// The page a browser gets when it may not do what it asked: status 403, in the host's
+    /// public layout.
+    ///
+    /// A host that registers a template named `errors/403.html` ([`HOST_FORBIDDEN_TEMPLATE`])
+    /// replaces the text. If the template cannot be rendered, the answer is
+    /// [`plain_forbidden_page`], so the status is 403 in every case.
+    pub fn render_forbidden(&self, request: &HttpRequest, session: &Session) -> HttpResponse {
+        let mut context = Context::new();
+        context.insert("title", FORBIDDEN_TITLE);
+        match self.render_body(self.forbidden, context, &[], request, session) {
+            Ok(body) => forbidden_html(body),
+            Err(error) => {
+                tracing::error!(template=self.forbidden, %error, "UI render failed");
+                plain_forbidden_page()
+            }
+        }
+    }
+
+    fn render_body(
+        &self,
+        template: &str,
+        mut context: Context,
+        breadcrumbs: &[Breadcrumb],
+        request: &HttpRequest,
+        session: &Session,
+    ) -> tera::Result<String> {
         let identity = session
             .get::<arc_auth_identity::SessionIdentity>("arc_auth_identity")
             .ok()
@@ -289,21 +352,27 @@ impl UiRegistry {
         context.insert("current_identity", &identity);
         context.insert("admin_navigation", &navigation);
         context.insert("admin_actions", &actions);
-        context.insert("breadcrumbs", &page.breadcrumbs);
+        context.insert("breadcrumbs", breadcrumbs);
         context.insert("csrf_token", &crate::helpers::csrf::get_csrf_token(session));
         context.insert("admin_layout", &self.admin_layout.0);
         context.insert("public_layout", &self.public_layout.0);
         context.insert("request_path", request.path());
-        match self.tera.render(page.template.0, &context) {
-            Ok(body) => HttpResponse::build(page.status)
-                .content_type("text/html; charset=utf-8")
-                .body(body),
-            Err(error) => {
-                tracing::error!(template=page.template.0, %error, "UI render failed");
-                HttpResponse::InternalServerError().body("The page could not be rendered.")
-            }
-        }
+        self.tera.render(template, &context)
     }
+}
+
+/// A complete 403 page that needs no templates or stylesheet, for applications without a UI
+/// host.
+pub fn plain_forbidden_page() -> HttpResponse {
+    forbidden_html(include_str!("forbidden_plain.html").to_owned())
+}
+
+fn forbidden_html(body: String) -> HttpResponse {
+    HttpResponse::Forbidden()
+        .content_type("text/html; charset=utf-8")
+        .insert_header(("Cache-Control", "no-store"))
+        .insert_header(("Vary", "Accept"))
+        .body(body)
 }
 
 fn unique<'a>(
@@ -580,5 +649,67 @@ mod tests {
     fn password_values_are_suppressed() {
         let field = FieldSpec::password("password", "Password").value("secret");
         assert!(matches!(field.value, FieldValue::Empty))
+    }
+
+    async fn forbidden(host: &UiHost) -> (HttpResponse<()>, String) {
+        use actix_session::SessionExt;
+        let registry = UiRegistry::build(Some(host), &[]).unwrap().unwrap();
+        let request = actix_web::test::TestRequest::post()
+            .uri("/admin/products/secret-id")
+            .to_http_request();
+        let response = registry.render_forbidden(&request, &request.get_session());
+        let (response, body) = response.into_parts();
+        let body = actix_web::body::to_bytes(body).await.unwrap();
+        (response, String::from_utf8(body.to_vec()).unwrap())
+    }
+    fn layouts(public: &'static str) -> Vec<TemplateDef> {
+        vec![
+            HOST[0],
+            TemplateDef {
+                name: TemplateName("layouts/public.html"),
+                source: public,
+            },
+        ]
+    }
+    fn host_with(templates: Vec<TemplateDef>) -> UiHost {
+        UiHost {
+            templates: TemplateBundle {
+                templates: templates.leak(),
+            },
+            ..host()
+        }
+    }
+
+    #[actix_web::test]
+    async fn forbidden_template_extends_host_layout() {
+        let host = host_with(layouts(
+            "<title>{{ title }}</title><body id=\"host\">{% block content %}{% endblock content %}",
+        ));
+        let (response, body) = forbidden(&host).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(response.headers().get("vary").unwrap(), "Accept");
+        assert!(body.starts_with("<title>Access denied</title><body id=\"host\">"));
+        assert!(body.contains("You do not have access to this operation."));
+        assert!(body.contains("href=\"/\""), "a way forward: {body}");
+        assert!(!body.contains("secret-id"));
+    }
+    #[actix_web::test]
+    async fn host_can_replace_the_forbidden_page() {
+        let mut templates = layouts("{% block content %}{% endblock content %}");
+        templates.push(TemplateDef {
+            name: TemplateName(HOST_FORBIDDEN_TEMPLATE),
+            source: "{% extends \"layouts/public.html\" %}{% block content %}ours{% endblock %}",
+        });
+        let (response, body) = forbidden(&host_with(templates)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body, "ours");
+    }
+    #[actix_web::test]
+    async fn a_layout_that_fails_still_answers_403() {
+        let (response, body) = forbidden(&host_with(layouts("{{ missing_value }}"))).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(body.starts_with("<!doctype html>"));
+        assert!(body.contains("You do not have access to this operation."));
     }
 }

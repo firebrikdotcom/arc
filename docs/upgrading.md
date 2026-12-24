@@ -125,6 +125,18 @@ variant needs an arm for each. Your own `AccessLogger` keeps compiling; its `sea
 
 ### Roles for reading and changing
 
+`RequireRoles` allows and refuses the same requests as before until you add `with_write_roles`. Two
+things around a refusal change:
+
+- The 403 now has a body: a page for browsers, JSON for API clients. Change tests that expect an
+  empty body. To write the page yourself, see [The access denied page](ui.md#the-access-denied-page).
+- Each refusal writes a `WARN` line with target `arc_web::roles`. Expect new lines if you alert on
+  warnings.
+
+To let some roles only read, see
+[Separate roles for reading and changing](auth-plugins.md#separate-roles-for-reading-and-changing).
+Look first for `GET` routes that change data: they count as reading.
+
 ### Role history
 
 ## Compatibility notes

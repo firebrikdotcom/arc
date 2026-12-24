@@ -45,6 +45,18 @@
 
 ### Roles for reading and changing
 
+- `RequireRoles::new(&["viewer", "editor"]).with_write_roles(&["editor"])` gives requests that
+  change data (every method except `GET`, `HEAD`, `OPTIONS` and `TRACE`) their own role list. An
+  empty write list means nobody may change data. With a single list, the same requests are allowed
+  and refused as before.
+- Every refusal by `RequireRoles` writes one `WARN` line (target `arc_web::roles`) with the user id,
+  method, route pattern, required roles and reason, and no request data.
+- **Behavior change:** a refusal used to have an empty body. Browsers now get a page in the app's
+  public layout, and API clients get `{"error":"Forbidden","message":"..."}`. The status is still 403.
+- `arc generate resource` accepts `--write-roles LIST` next to `--roles`.
+- New `UiRegistry::render_forbidden` and `arc_web::ui::plain_forbidden_page`. New `--ui` applications
+  can edit the page in `resources/views/errors/403.html`.
+
 ### Role history
 
 ## 0.13.0 - 2026-12-22

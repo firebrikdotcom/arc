@@ -33,7 +33,7 @@ Install authentication before generating the resource:
 
 ```bash
 arc generate resource Product --api --ui \
-  --api-auth jwt --ui-auth session --roles admin,user
+  --api-auth jwt --ui-auth session --roles viewer,editor --write-roles editor
 make migrate
 ```
 
@@ -41,7 +41,12 @@ make migrate
 - `--api-auth jwt` requires a valid bearer token.
 - `--ui` generates browser collection, detail, create, and edit pages.
 - `--ui-auth session` requires a signed-in browser session.
-- `--roles admin,user` accepts an active identity with either role.
+- `--roles viewer,editor` accepts an active identity with either role.
+- `--write-roles editor` (optional) lets only `editor` create, change or delete. Without it,
+  `--roles` applies to every request. A role that may do both belongs in both lists.
+
+A role must exist in the `roles` table and be assigned to a user. A new database has only
+`admin` and `user`.
 
 When `arc-auth-session` is installed, generated browser resources are session-protected
 automatically. API authentication remains explicit: installing `arc-auth-jwt` does not wrap every
@@ -171,15 +176,69 @@ Issued token IDs are recorded in the configured `SessionStore`; middleware rejec
 ## `arc-auth-rbac`
 
 `SimpleRbac` permits an active identity when any required role matches exactly. `RequireRoles`
-resolves the identity from the browser session or the actor ID installed by JWT middleware. A failed
-role check returns `403 Forbidden`.
+resolves the identity from the browser session or the actor ID installed by JWT middleware. A
+refused request gets `403 Forbidden` and never reaches your handler.
+
+### Separate roles for reading and changing
+
+```rust
+RequireRoles::new(&["viewer", "editor"])                                 // every request
+RequireRoles::new(&["viewer", "editor"]).with_write_roles(&["editor"])   // reading / changing
+RequireRoles::new(&["viewer", "editor"]).with_write_roles(&[])           // read-only for everyone
+```
+
+| Request | Without `with_write_roles` | With `with_write_roles` |
+|---|---|---|
+| `GET`, `HEAD`, `OPTIONS`, `TRACE` | first list | first list |
+| `POST`, `PUT`, `PATCH`, `DELETE` and any other method | first list | write list |
+
+- The lists are independent. A role that is only in the write list may change data but not read it.
+- **An empty write list means nobody may change data**, not even an administrator. An empty first
+  list still means any active user. The difference is deliberate: a write list left empty by mistake
+  closes writes instead of opening them.
+- **The HTTP method decides. A `GET` route that changes data counts as reading**, so anyone in the
+  first list can use it. Change data only in `POST`, `PUT`, `PATCH` or `DELETE` routes. The messages
+  sent over a WebSocket are not checked either; its opening request is a `GET`.
+- Arc ignores method override headers and `_method` form fields, so a `POST` cannot pass as a `GET`.
+  If you add middleware that rewrites the method, routing and `RequireRoles` both use the new one.
+- In a generated browser resource, opening the "new" and "edit" forms is reading; saving is changing.
+
+Rules about one record, such as "only this patient's doctor" or "not the person who created the
+payment", stay in your application.
+
+### What a refusal looks like
+
+| Request | Answer (status 403) |
+|---|---|
+| Authenticated by JWT, or `Accept` does not include `text/html` | `{"error":"Forbidden","message":"You do not have access to this operation."}` |
+| Browser | A page in your public layout, with a link home. See [change the page](ui.md#the-access-denied-page). |
+
+Neither names the roles required. Both send `Cache-Control: no-store`.
+
+Every refusal also writes one `WARN` line to the log:
+
+```text
+WARN arc_web::roles: request refused user_id="42" method="POST" route="/admin/products/{id}/edit" required_roles=["editor"] reason="missing_role"
+```
+
+| Field | Value |
+|---|---|
+| `user_id` | The user's id, or `none` if the request carries no user. |
+| `method` | The HTTP method. |
+| `route` | The route pattern, never the real path, which can hold record ids. `unmatched` if no route matches. |
+| `required_roles` | The list that applied to this request. |
+| `reason` | `missing_role`; `read_only` (the write list is empty); `inactive`; `unknown_user`; `store_unavailable` (users could not be read, or no identity store is installed). |
+
+The line holds no path, query, header or body. The target is `arc_web::roles`, so the
+`arc_web=info` in a generated `.env` already shows it. If you set your own `RUST_LOG`, keep
+`arc_web` at `warn` or lower.
 
 `ADMIN` and `USER` are convenience names, not a complete role catalog.
 
 ## Current policy limitations
 
 Roles are currently database rows assigned to identities. Route requirements are generated into
-Rust configuration. Arc does **not yet** load role definitions, permissions, or action policies from
+Rust configuration, with one list for reading and an optional one for changing data. Arc does **not yet** load role definitions, permissions, or action policies from
 JSON/YAML manifests, and it does not expose commands for managing such policy manifests. The
 built-in user-management pages currently require the literal `admin` role.
 

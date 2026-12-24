@@ -41,7 +41,7 @@ generate_and_check() {
         if [[ " $* " == *" --ui "* ]]; then
             ARC_CLI_TEST_LOCAL_ROOT="$repo_root" cargo run --quiet --manifest-path "$repo_root/crates/arc-cli/Cargo.toml" -- plugin add auth-db-session
             ARC_CLI_TEST_LOCAL_ROOT="$repo_root" cargo run --quiet --manifest-path "$repo_root/crates/arc-cli/Cargo.toml" -- plugin add auth-jwt
-            ARC_CLI_TEST_LOCAL_ROOT="$repo_root" cargo run --quiet --manifest-path "$repo_root/crates/arc-cli/Cargo.toml" -- generate resource Product "${resource_args[@]}" --api-auth jwt --roles admin
+            ARC_CLI_TEST_LOCAL_ROOT="$repo_root" cargo run --quiet --manifest-path "$repo_root/crates/arc-cli/Cargo.toml" -- generate resource Product "${resource_args[@]}" --api-auth jwt --ui-auth session --roles admin,viewer --write-roles admin
             export ARC_SETUP_ADMIN_NAME="Scaffold Administrator"
             export ARC_SETUP_ADMIN_EMAIL="admin@example.com"
             export ARC_SETUP_ADMIN_PASSWORD="change-me-now"
@@ -175,6 +175,19 @@ curl --silent --fail --cookie "$cookie_jar" \
     http://127.0.0.1:39082/admin/products/browser-product | grep -q 'Browser Notebook'
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
     http://127.0.0.1:39082/admin/settings)" = "404"
+# A role that may only read: the list opens, saving gets the 403 page, and the log says why.
+sqlite3 database/database.sqlite "INSERT INTO roles (id, name) VALUES ('viewer', 'viewer');
+    UPDATE user_roles SET role_id = 'viewer';"
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
+    http://127.0.0.1:39082/admin/products)" = "200"
+refused="$(curl --silent --write-out 'status=%{http_code}' --cookie "$cookie_jar" \
+    --header 'accept: text/html' --request POST --data-urlencode 'id=refused-product' \
+    http://127.0.0.1:39082/admin/products/new)"
+grep -q 'status=403' <<<"$refused"
+grep -q 'class="focused-panel"' <<<"$refused"
+grep -q 'You do not have access to this operation.' <<<"$refused"
+grep -q 'missing_role' server.log
+if grep -q 'refused-product' server.log; then exit 1; fi
 kill "$server_pid"
 wait "$server_pid" 2>/dev/null || true
 server_pid=""
