@@ -69,6 +69,10 @@ Use `PostgresEventStore::new_with_integrity_key` or
 load/stream. Existing unsigned data must be replayed or migrated before enabling integrity
 verification.
 
+`with_actor_signing(true)` makes the signatures of new events also cover `actor_id`. Upgrade every
+process on the database first, and read the limits in `docs/integrity-chain.md`: a signed `actor_id`
+can never be changed.
+
 ## Write Guard
 
 `PostgresEventStore::with_write_guard` installs a `WriteGuard` that makes every write

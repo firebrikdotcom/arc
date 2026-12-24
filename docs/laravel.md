@@ -92,7 +92,8 @@ pub fn configure() -> ApplicationBuilder {
   | `ARC_PUBLICATION_ACK_FLUSH_MS` | How long a delivery acknowledgement may stay only in memory before a background flush persists it, batched, in a transaction of its own. Default `250`. Must be below a non-zero grace window, or boot fails. |
   | `ARC_EVENT_INTEGRITY_KEY` | HMAC key (at least 32 bytes, raw) that signs events and is verified on every load. Falls back to `EVENT_INTEGRITY_KEY`. Both unset: no signing. |
   | `ARC_EVENT_INTEGRITY_KEY_ID` | Stored with each signature. Falls back to `EVENT_INTEGRITY_KEY_ID`, then `default`. |
-  | `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` | The variables Arc's own stack reads. Used only when the `ARC_` variable is unset, so an Arc process and a Laravel app sharing one file sign with the same key. |
+  | `ARC_EVENT_INTEGRITY_SIGN_ACTOR` | `true` makes the signatures of new events also cover `actor_id`, which can then never be changed. Default `false`. Falls back to `EVENT_INTEGRITY_SIGN_ACTOR`. Without a key, or with a value that is not true or false, boot fails. Upgrade every process on the database first: see [Sign the actor](integrity-chain.md#sign-the-actor). |
+  | `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID`, `EVENT_INTEGRITY_SIGN_ACTOR` | The variables Arc's own stack reads. Used only when the `ARC_` variable is unset, so an Arc process and a Laravel app sharing one file sign with the same key. |
 
 - **register** adds Arc's migration (`events`, `snapshots`, `event_publications`,
   `event_publication_cursors`, `event_publication_acks`) to `migrate`, and binds `LaravelEventStore` and

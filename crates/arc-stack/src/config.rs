@@ -5,6 +5,7 @@
 //! is an optional assertion, a generated application's pinned backend must
 //! agree with both, and every disagreement is an error before any connection
 //! is opened.
+use arc_core::integrity::parse_sign_actor;
 use std::{borrow::Cow, env, io};
 
 /// SQLite database used when `DATABASE_URL` is unset and nothing asks for
@@ -344,6 +345,33 @@ pub fn event_integrity_key() -> Option<Vec<u8>> {
 /// distinguish which key signed a row.
 pub fn event_integrity_key_id() -> String {
     env::var("EVENT_INTEGRITY_KEY_ID").unwrap_or_else(|_| "default".to_string())
+}
+
+/// Whether the signatures of new events also cover their `actor_id`:
+/// `EVENT_INTEGRITY_SIGN_ACTOR`, `false` when unset. Reading events does not depend on it.
+///
+/// # Errors
+///
+/// A value other than `true`, `false`, `1` or `0`.
+pub fn event_integrity_sign_actor() -> io::Result<bool> {
+    const NAME: &str = "EVENT_INTEGRITY_SIGN_ACTOR";
+    let value = env::var_os(NAME).map(|value| value.to_string_lossy().into_owned());
+    parse_sign_actor(NAME, value.as_deref())
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+/// The key, its id and whether to sign the actor; `None` when events are not signed.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn event_integrity() -> io::Result<Option<(Vec<u8>, String, bool)>> {
+    let sign_actor = event_integrity_sign_actor()?;
+    match event_integrity_key() {
+        Some(key) => Ok(Some((key, event_integrity_key_id(), sign_actor))),
+        None if sign_actor => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "EVENT_INTEGRITY_SIGN_ACTOR needs EVENT_INTEGRITY_KEY",
+        )),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]
