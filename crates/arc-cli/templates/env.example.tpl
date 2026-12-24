@@ -30,8 +30,8 @@ JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
 # With arc-auth-db: true refuses an administrator's change to their own roles.
 # AUTH_BLOCK_OWN_ROLE_CHANGE=false
-# A name also covers longer ones: arc_es is arc_es_sqlite and arc_es_postgres, arc_auth is every
-# arc-auth-* crate. Errors of a crate that is not listed are not shown.
+# A name also covers longer ones: arc_es is every arc-es-* crate, arc_auth every arc-auth-* crate.
+# Errors of a crate that is not listed are not shown.
 RUST_LOG={{crate-name}}=info,arc_web=info,arc_core=info,arc_es=info,arc_auth=info,actix_web=info
 
 # Optional log of who read sensitive data, for handlers that call the access logger:
