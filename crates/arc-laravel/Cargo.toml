@@ -1,6 +1,6 @@
 [package]
 name = "arc-laravel"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Savio Resende <savio@savioresende.com>"]
@@ -24,7 +24,7 @@ sqlite = ["laravel-rust/database-sqlite", "laravel-core/database-sqlite", "dep:l
 postgres = ["laravel-rust/database-postgres", "laravel-core/database-postgres"]
 
 [dependencies]
-arc-core = { path = "../arc-core", version = "0.13.0" }
+arc-core = { path = "../arc-core", version = "0.13.1" }
 # Exact: Laravel for Rust is in beta and each minor version may change its public API (0.3
 # replaced sqlx with its own driver layer; 0.4 begins SQLite transactions with BEGIN
 # IMMEDIATE). An application must require the same version.
@@ -47,7 +47,7 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-arc-core = { path = "../arc-core", version = "0.13.0", features = ["test-utils"] }
+arc-core = { path = "../arc-core", version = "0.13.1", features = ["test-utils"] }
 arc-es-sqlite = { path = "../arc-es-sqlite" }
 # Postgres schema parity and cross-store reads (`--features postgres`), on the sqlx 0.9 driver
 # crates (not a dependency of Laravel for Rust since its 0.3).

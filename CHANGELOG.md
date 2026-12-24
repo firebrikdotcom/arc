@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 - 2026-12-23
+
+A compatible release: no application needs changes. All fourteen crates and `arc-laravel` move
+to 0.13.1 together.
 
 ### Added
 
