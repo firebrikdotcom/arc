@@ -172,7 +172,8 @@ let changes = store.role_history(&user_id, 50).await?;
 Set `AUTH_BLOCK_OWN_ROLE_CHANGE=true`. A change where the actor is the user themself, adding or
 removing a role, then fails with `AuthError::OwnRoleChange` ("you cannot change your own roles; ask
 another administrator"). It is off by default, is read once at start, and any value other than
-`true`, `1`, `false` or `0` counts as `true` and logs an error. `RoleActor::System` is never refused.
+`true`, `1`, `false` or `0` counts as `true` and logs an error
+(with `arc_auth=info` in `RUST_LOG`: see [Logs](upgrading.md#logs)). `RoleActor::System` is never refused.
 
 With one administrator, nobody can change that administrator's roles in the admin pages while it is
 on. An administrator can still create a second account and use it to change the first; the history

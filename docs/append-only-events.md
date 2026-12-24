@@ -55,8 +55,9 @@ own schema upgrades.
    INFO ARC_EVENTS_APPEND_ONLY is true: installed the trigger that refuses UPDATE, DELETE and TRUNCATE on events
    ```
 
-   The line comes from `arc_es_sqlite` or `arc_es_postgres`. If your `RUST_LOG` lists targets, add
-   `arc_es=info` to see it. Apps created with an earlier version do not have that yet.
+   The line comes from `arc_es_sqlite` or `arc_es_postgres`. If your `RUST_LOG` lists targets, it
+   needs `arc_es=info` to show it. Apps created with an earlier version do not have that yet: see
+   [Logs](upgrading.md#logs).
 
 4. Check it. This statement must fail with the error above:
 

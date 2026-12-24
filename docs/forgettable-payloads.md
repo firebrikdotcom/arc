@@ -267,7 +267,8 @@ DELETE FROM event_personal_data WHERE event_id = 'EVENT-ID';
 COMMIT;
 ```
 
-**A lost row** reads as `Missing`, and Arc logs an error with the event's id. **A changed marker** in
+**A lost row** reads as `Missing`, and Arc logs an error with the event's id (with
+`arc_core=info` in `RUST_LOG`: see [Logs](upgrading.md#logs)). **A changed marker** in
 the event itself is an error too, also without `EVENT_INTEGRITY_KEY`.
 
 **Errors and logs.** Arc's own errors, logs and `Debug` texts never hold a value or the person's id.

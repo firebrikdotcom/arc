@@ -434,6 +434,46 @@ mod tests {
         std::env::temp_dir().join(format!("arc-cli-test-{}-{nonce}", std::process::id()))
     }
 
+    /// `RUST_LOG` of a new application drops the log lines of every crate that it does not name.
+    #[test]
+    fn generated_log_filter_shows_every_arc_crate_that_logs() {
+        fn logs(path: &Path) -> bool {
+            if path.is_dir() {
+                return fs::read_dir(path)
+                    .unwrap()
+                    .any(|entry| logs(&entry.unwrap().path()));
+            }
+            path.extension().is_some_and(|extension| extension == "rs")
+                && fs::read_to_string(path).unwrap().contains("tracing::")
+        }
+        let filter = include_str!("../templates/env.example.tpl")
+            .lines()
+            .find_map(|line| line.strip_prefix("RUST_LOG="))
+            .unwrap();
+        let names: Vec<_> = filter
+            .split(',')
+            .filter_map(|directive| directive.strip_suffix("=info"))
+            .collect();
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut checked = 0;
+        for entry in fs::read_dir(crates).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().replace('-', "_");
+            // Not libraries of a generated web application.
+            if ["arc_app", "arc_cli", "arc_ffi", "arc_laravel"].contains(&name.as_str())
+                || !logs(&entry.path().join("src"))
+            {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                names.iter().any(|listed| name.starts_with(listed)),
+                "{name} logs, but RUST_LOG={filter} hides it"
+            );
+        }
+        assert!(checked >= 5, "only {checked} crates found");
+    }
+
     #[test]
     fn git_init_ignores_inherited_repository_environment() {
         struct Cleanup(Vec<PathBuf>);

@@ -15,8 +15,13 @@ EVENT_BUS=inprocess
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
-RUST_LOG=my_app=info,arc_web=info,arc_es=info,actix_web=info
+RUST_LOG=my_app=info,arc_web=info,arc_core=info,arc_es=info,arc_auth=info,actix_web=info
 ```
+
+`RUST_LOG` shows only the names that it lists, errors included. A name also covers longer ones:
+`arc_es` is `arc_es_sqlite` and `arc_es_postgres`, and `arc_auth` is every `arc-auth-*` crate. Keep
+the Arc names at `warn` or lower, or Arc's warnings do not appear. Without `RUST_LOG`, everything is
+logged at `info`.
 
 The `generate-me` placeholders appear only in `.env.example`; `make setup` replaces them in `.env`.
 

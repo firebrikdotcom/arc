@@ -15,6 +15,12 @@
 - Commands that replace several files at once (`arc generate resource --ffi`) keep each file's
   permissions.
 
+### Logs
+
+- The `RUST_LOG` of new applications also lists `arc_core`, `arc_es` and `arc_auth`, so that errors and
+  warnings of these crates are shown. **Existing applications: add them to `.env`**, or the new errors
+  and warnings stay hidden. See docs/upgrading.md.
+
 ### Duplicate events
 
 - **Breaking for exhaustive matches: new variant `EventStoreError::DuplicateEvent { event_id }`.**

@@ -82,6 +82,24 @@ void the upgrade promise.
 
 ## To the next release
 
+### Logs
+
+Add `arc_core=info,arc_es=info,arc_auth=info` to `RUST_LOG` in the `.env` of every environment:
+
+```dotenv
+RUST_LOG=my_app=info,arc_web=info,arc_core=info,arc_es=info,arc_auth=info,actix_web=info
+```
+
+`RUST_LOG` shows only the names that it lists, and applications created with 0.13 or earlier list only
+their own name, `arc_web` and `actix_web`. Without the new names, these errors and warnings are not
+shown:
+
+- `arc_core`: the personal fields of an event are missing, or a delivery failed;
+- `arc_es`: the append-only trigger is still on although the setting is missing, or a start waits for
+  another server's schema lock and looks as if it hangs;
+- `arc_auth`: `AUTH_BLOCK_OWN_ROLE_CHANGE` has a value that is not allowed, or a browser session could
+  not be read, saved or ended.
+
 ### Duplicate events
 
 `EventStoreError` has a new variant, `DuplicateEvent { event_id }`: the append carries an event id
