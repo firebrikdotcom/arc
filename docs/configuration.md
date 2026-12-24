@@ -233,6 +233,13 @@ An invalid value, or a `sqlite` or `postgres` log that cannot be opened, stops s
 
 ## Block changes to your own roles
 
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUTH_BLOCK_OWN_ROLE_CHANGE` | `false` | `true` refuses an administrator's change to their own roles (with `arc-auth-db`) |
+
+An invalid value counts as `true` and logs an error. See
+[Stop administrators from changing their own roles](auth-plugins.md#stop-administrators-from-changing-their-own-roles).
+
 ## Projection names
 
 A projection's name (`Projector::name()`) is its checkpoint identity. `arc serve` fails at

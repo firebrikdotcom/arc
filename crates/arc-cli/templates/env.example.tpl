@@ -23,6 +23,8 @@ EVENT_BUS=inprocess
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
+# With arc-auth-db: true refuses an administrator's change to their own roles.
+# AUTH_BLOCK_OWN_ROLE_CHANGE=false
 RUST_LOG={{crate-name}}=info,arc_web=info,arc_es=info,actix_web=info
 
 # Optional log of who read sensitive data, for handlers that call the access logger:

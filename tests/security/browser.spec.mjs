@@ -160,6 +160,61 @@ test('API viewer gets JSON 403 on POST', async ({request}) => {
   const alice = await (await request.get('/fixture/login/alice')).json();
   expect((await request.post('/api/records', {headers: {Authorization: `Bearer ${alice.token}`}})).status()).toBe(201);
 });
+// Opens a user's page the way an administrator does: from the list.
+async function openUser(page, name) {
+  await page.setViewportSize({width: 390, height: 844});
+  await page.goto('/fixture/login/alice');
+  await page.goto('/admin/users');
+  await page.getByRole('link', {name, exact: true}).click();
+  await expect(page.getByRole('heading', {name, level: 1})).toBeVisible();
+}
+async function saveRoles(page, roles) {
+  await page.getByLabel('Roles').fill(roles);
+  const [answer] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === 'POST'),
+    page.getByRole('button', {name: 'Update roles'}).click(),
+  ]);
+  return answer.status();
+}
+test('admin changes a role and sees it in the history', async ({page}) => {
+  await openUser(page, 'rosa');
+  expect(await saveRoles(page, 'user, viewer')).toBe(303);
+  await expect(page.getByRole('status')).toHaveText('Roles updated.');
+  await expect(page.getByRole('status')).toBeInViewport();
+  const newest = page.locator('.data-table tbody tr').first();
+  await expect(newest.getByRole('link', {name: 'alice'})).toBeVisible();
+  await expect(newest.locator('[data-label="Before"] .badge')).toHaveText(['user']);
+  await expect(newest.locator('[data-label="After"] .badge')).toHaveText(['user', 'viewer']);
+  await expect(newest.locator('time')).toHaveText(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
+  await expect(page.locator('.data-table tbody tr').last()).toContainText('System');
+  // Readable on a phone: no sideways scrolling, of the page or of the table.
+  for (const selector of ['html', '.data-wrap']) {
+    expect(await page.locator(selector).evaluate(e => e.scrollWidth - e.clientWidth)).toBe(0);
+  }
+  await expect(page.locator('.data-wrap')).toBeVisible();
+});
+test('unknown role shows an error beside the field and changes nothing', async ({page}) => {
+  await openUser(page, 'vera');
+  const rows = await page.locator('.data-table tbody tr').count();
+  expect(await saveRoles(page, 'viewer, boss')).toBe(422);
+  await expect(page.locator('#roles-error')).toHaveText('roles do not exist: boss');
+  await expect(page.locator('#roles-error')).toBeInViewport();
+  await expect(page.locator('label[for="roles"]')).toBeInViewport();
+  await expect(page.getByLabel('Roles')).toHaveValue('viewer, boss');
+  await expect(page.getByLabel('Roles')).toHaveAttribute('aria-describedby', 'roles-error');
+  await expect(page.locator('.data-table tbody tr')).toHaveCount(rows);
+});
+test('admin is refused a change to their own roles', async ({page}) => {
+  await openUser(page, 'alice');
+  const rows = await page.locator('.data-table tbody tr').count();
+  expect(await saveRoles(page, 'admin, viewer')).toBe(403);
+  await expect(page.locator('#roles-error')).toHaveText('you cannot change your own roles; ask another administrator');
+  await expect(page.locator('#roles-error')).toBeInViewport();
+  await expect(page.getByLabel('Roles')).toHaveValue('admin, viewer');
+  await expect(page.locator('.data-table tbody tr')).toHaveCount(rows);
+  // Still signed in, with the same role.
+  expect((await page.goto('/browser/admin')).status()).toBe(200);
+});
 async function openSocket(page) {
   await page.evaluate(() => {
     window.messages = [];

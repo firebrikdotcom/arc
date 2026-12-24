@@ -71,6 +71,15 @@ and [coverage](security-test-coverage.md). TM-01/04 still require HTTPS, cookie 
 object/tenant authorization and review of application routes outside these plugins.
 The source-pinned observations below describe the earlier reviewed snapshot.
 
+## Role history mitigation update (2026-12-23)
+
+For TM-04, `arc-auth-db` records who changed whose roles in the same transaction, refuses roles that
+do not exist, and can refuse a user's change to their own roles (`AUTH_BLOCK_OWN_ROLE_CHANGE`, off by
+default). Role changes and deactivations run one at a time, so two administrators acting on each other
+at the same moment cannot leave the application without one. The history is a normal table: changes made directly in the database are not recorded, and
+anyone who can write to the database can edit it. See
+[Role history](auth-plugins.md#role-history).
+
 ## WebSocket authorization mitigation update (2026-10-24)
 
 The current implementation validates the request origin and resolves an
