@@ -1,414 +1,342 @@
 # Sending offline work
 
 **Arc on Android stores events only in a database on the device. Arc does not sync them
-with a server or another device.** `arc-ffi` has no function to export, import or
-replicate events.
+with a server or another device.** Arc has no queue, no background sender and no conflict
+resolution, and `arc-ffi` has nothing to export, import or replicate events.
 
-This guide shows how your app can send work done offline to your own server. It is code
-that your app owns, not an Arc feature.
+This guide shows how your app can send offline work to your own server, with note editing as the
+example. Your app owns all of this code. Arc helps on the server only: it stores each `event_id`
+once and returns `DuplicateEvent` for a second append ([Safe retries](command-bus.md#safe-retries)).
 
-## What you get from Arc, and what you write
+The device queues **commands** (what the user asked for), not events: the server decides again
+with its own data and makes its own events.
 
-| Arc gives | Your app writes |
-|---|---|
-| An `event_id` that is stored only once ([Safe retries](command-bus.md#safe-retries)) | The queue on the device |
-| A `DuplicateEvent` error for a second append with that id | The sending, the network checks and the HTTP client |
-| One ordered stream with version numbers for each record | The server route and its answers |
-| | What happens when two devices disagree |
+## The rule that keeps edits safe
 
-Arc has no queue, no background sender and no conflict resolution.
+**Every text on the screen has the id of the change it came from. An edit carries that id
+as `seen_event_id`, and the server saves the edit only if that is still the note's last
+change.**
 
-## 1. Queue commands, not events
+- Two offline edits in a row work: the second names the first.
+- If another device's change came between them, or the first was rejected, the second is
+  rejected too. It never replaces a text that its author did not see.
+- Do not count queued items to guess a version number. After a lost answer an item is counted
+  twice, and the next edit overwrites another device's change.
 
-Keep what the user asked for (the command). Do not send the events that the device
-saved: the server decides again, with its own data and rules, and makes its own events.
-
-The queue is a table in your app's own database on the device. Create it the same way you
-create your other tables.
+## 1. Store the queue on the device
 
 ```sql
+-- tables
+CREATE TABLE server_notes (             -- the last copy from the server
+    user_id       TEXT NOT NULL,
+    note_id       TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    last_event_id TEXT NOT NULL,        -- the change this text came from
+    PRIMARY KEY (user_id, note_id)
+);
 CREATE TABLE offline_queue (
     device_seq           INTEGER PRIMARY KEY AUTOINCREMENT, -- order on this device
     event_id             TEXT    NOT NULL UNIQUE,           -- random UUID, made once
-    user_id              TEXT    NOT NULL,                  -- who did it
-    record_id            TEXT    NOT NULL,                  -- for example the note id
-    command_json         TEXT    NOT NULL,
+    user_id              TEXT    NOT NULL,
+    note_id              TEXT    NOT NULL,                  -- a random UUID for a new note
+    seen_event_id        TEXT,                              -- NULL for a new note
+    text                 TEXT    NOT NULL,
     written_at_device_ms INTEGER NOT NULL,
     state                TEXT    NOT NULL DEFAULT 'waiting'
-        CHECK (state IN ('waiting', 'sent', 'rejected')),
+        CHECK (state IN ('waiting', 'rejected')),
     reason               TEXT                               -- why it was rejected
 );
 ```
 
-- Write the row when the user saves, before you tell the user that it is saved.
-- Make the `event_id` then, **once**. Every later send uses the same one.
-- Make a random `device_id` when the app is installed, and keep it.
-- A record created offline needs an id made on the device (a random UUID).
-- Store the version of the record that the user was looking at (`seen_version`). It is
-  the version that the **server** gave you, plus the number of items already in the queue
-  for this record. It is not the version of a local Arc stream.
+In a generated app, save this as `rust/migrations/20260101000000_offline_queue/up.sql` and add
+one line to `MIGRATIONS` in `rust/src/schema.rs`, above the `arc:schema-migrations` marker:
 
-If your app also runs the command on the device with Arc, so that the screen shows the
-change at once, write the queue row first and give the local event the same `event_id`.
-Arc writes its events in its own database transaction, so after a crash, look for queued
-items that have no local event and apply them.
+```rust,ignore
+("20260101000000_offline_queue", include_str!("../migrations/20260101000000_offline_queue/up.sql")),
+```
+
+Call `schema::initialize(path)` before you use the tables. Write the queue functions in the
+app's Rust code and export them in `rust/src/ffi.rs`.
+
+The screen shows the newest queued text, or else the server's copy. Keep the `event_id` from
+this query while the user edits. Do not read it again when the user saves.
+
+```sql
+-- what the screen shows
+SELECT text, event_id FROM (
+    SELECT text, event_id, device_seq FROM offline_queue
+    WHERE user_id = ?1 AND note_id = ?2
+    UNION ALL
+    SELECT text, last_event_id, 0 FROM server_notes
+    WHERE user_id = ?1 AND note_id = ?2
+) ORDER BY device_seq DESC LIMIT 1;
+```
+
+When the user saves, make a new `event_id` and write the row before you say "saved". `?4` is
+the id from the screen. If the screen stays open, the new `event_id` is now its id.
+
+```sql
+-- save
+INSERT INTO offline_queue
+    (event_id, user_id, note_id, seen_event_id, text, written_at_device_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6);
+```
+
+If the app also saves a local Arc event for the edit, write the queue row first and give the
+event the same `event_id`. The app can die between the two, so **before each send** look for
+queued rows whose event is not in the local stream, and save those events. After the send it
+is too late: the row is gone.
 
 ## 2. Send when the connection returns
 
-- One sender at a time.
-- Oldest first (`device_seq`), in small batches.
-- Send only the items of the signed-in user.
-- Do not send a record that has a rejected item. Its later changes were made on top of
-  the rejected one.
+A generated app has no network permission. Add this line to
+`app/src/main/AndroidManifest.xml`, above `<application>`:
 
-```sql
--- ?1 is the signed-in user.
-SELECT device_seq, event_id, command_json, written_at_device_ms
-FROM offline_queue
-WHERE user_id = ?1
-  AND state IN ('waiting', 'sent')
-  AND record_id NOT IN (
-      SELECT record_id FROM offline_queue WHERE user_id = ?1 AND state = 'rejected')
-ORDER BY device_seq
-LIMIT 50;
+```xml
+<uses-permission android:name="android.permission.INTERNET" />
 ```
 
-Mark the rows `sent` before the request. `sent` means "no answer yet": send these rows
-again, for example after the app was killed.
+Add `implementation("androidx.work:work-runtime-ktx:2.9.1")` to `app/build.gradle.kts`.
+WorkManager starts the sender when there is a network, also after the app was closed. The unique
+name allows one sender at a time. Call `sendQueueSoon` after each save, when the app starts and
+after sign-in.
 
-Send the batch to one route on your server, for example `POST /api/queue`, with the
-user's token. The server takes the user from the token, never from an item.
+```kotlin
+fun sendQueueSoon(context: Context) {
+    val request = OneTimeWorkRequestBuilder<SendQueueWorker>()
+        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+        .build()
+    // Not KEEP: it would drop a request made just as the running sender finishes.
+    WorkManager.getInstance(context)
+        .enqueueUniqueWork("send-queue", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+}
+
+class SendQueueWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val app = applicationContext as NotesApp // your Application class
+        // The user id and the token are read together, once. Signed out: the rows wait.
+        val session = app.currentSession() ?: return Result.success()
+        var limit = 50
+        while (true) {
+            val items = app.queue.nextItems(session.userId, limit)
+            if (items.isEmpty()) break
+            val answer = try {
+                app.server.sendQueue(session.token, items)
+            } catch (e: IOException) {
+                return Result.retry()
+            }
+            when (answer.status) {
+                // `saveResults` returns how many of these items got a result.
+                200 -> if (app.queue.saveResults(answer.results) < items.size) return Result.retry()
+                // Every row stays. Sign-in calls `sendQueueSoon`.
+                401 -> { app.askToSignIn(); return Result.success() }
+                // Too large: send fewer items.
+                413 -> if (items.size > 1) limit = items.size / 2
+                       else app.queue.reject(items[0].eventId, "too large to send")
+                408, 429, in 500..599 -> return Result.retry()
+                // 400, 422 and other 4xx: the app and the server do not match. The rows stay.
+                else -> { app.reportSendProblem(answer.status); return Result.success() }
+            }
+        }
+        // After sending, never during it: an older copy would hide what was just saved.
+        return if (app.downloadNotes(session)) Result.success() else Result.retry()
+    }
+}
+```
+
+`?1` is the user id of that session. Never send one user's rows with another user's token: the
+server would save them under the wrong name.
+
+```sql
+-- next items to send
+SELECT event_id, note_id, seen_event_id, text, written_at_device_ms
+FROM offline_queue
+WHERE user_id = ?1
+  AND note_id NOT IN (
+      SELECT note_id FROM offline_queue WHERE user_id = ?1 AND state = 'rejected')
+ORDER BY device_seq
+LIMIT ?2;
+```
+
+Send them to one route, for example `POST /api/queue`:
 
 ```json
 {
-  "device_now_ms": 1800000000000,
-  "items": [
-    {
-      "note_id": "8d9c0f4e-1b55-4c2a-9a0e-3f6f1c2b7d10",
-      "event_id": "6f1d2c3a-9b7e-4f10-8a55-0c9d4e2b1a77",
-      "seen_version": 0,
-      "text": "Call the supplier",
-      "device_id": "2b7e1516-28ae-4d2a-abf7-158809cf4f3c",
-      "device_seq": 1,
-      "written_at_device_ms": 1799999940000
-    }
-  ]
+  "device_now_ms": 1800000005000,
+  "items": [{
+    "note_id": "8d9c0f4e-1b55-4c2a-9a0e-3f6f1c2b7d10",
+    "event_id": "6f1d2c3a-9b7e-4f10-8a55-0c9d4e2b1a77",
+    "seen_event_id": null,
+    "text": "Call the supplier",
+    "written_at_device_ms": 1799999940000
+  }]
 }
 ```
 
 ## 3. Save on the server
 
-The command carries the `event_id`, and `handle` puts it on the event. For each item the
-server dispatches the command. If that fails because the id is taken, or because a rule
-refused it, the server looks for the stored event and compares it with the item. This is
-the pattern in [Safe retries](command-bus.md#safe-retries).
+These are the parts that matter; the
+[tested file](https://github.com/firebrikdotcom/arc/blob/master/crates/arc-core/tests/offline_queue_guide.rs)
+has the rest. The aggregate compares the id and remembers its last event:
 
 ```rust
-use arc_core::aggregate::{Aggregate, Command};
-use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
-use arc_core::event::{Event, NewEvent};
-use arc_core::event_store::EventStoreError;
-use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashSet;
-use uuid::Uuid;
-
-/// One queued item, as the device sends it.
-#[derive(Debug, Clone, Deserialize)]
-struct EditNote {
-    note_id: String,
-    /// Made once by the device, when the user saved.
-    event_id: Uuid,
-    /// The note's version that the user was looking at. 0 for a new note.
-    seen_version: i64,
-    text: String,
-    device_id: String,
-    device_seq: i64,
-    /// The device's clock when the user saved. It can be wrong.
-    written_at_device_ms: i64,
-    /// Filled in by the server, never read from the request.
-    #[serde(skip)]
-    clock_offset_ms: i64,
-}
-
-impl Command for EditNote {
-    fn aggregate_id(&self) -> &str {
-        &self.note_id
+async fn handle(&self, command: EditNote) -> Result<Vec<Event>, NoteError> {
+    if command.seen_event_id != self.last_event_id {
+        return Err(NoteError::Changed);
     }
+    let mut event = Event::new(NewEvent {
+        aggregate_type: "Note",
+        aggregate_id: &command.note_id,
+        sequence: self.version + 1,
+        event_type: "NoteEdited",
+        payload: command.payload(),
+    });
+    event.event_id = command.event_id;
+    Ok(vec![event])
 }
 
-impl EditNote {
-    fn payload(&self) -> Value {
-        json!({
-            "text": self.text,
-            "device_id": self.device_id,
-            "device_seq": self.device_seq,
-            "written_at_device_ms": self.written_at_device_ms,
-            "clock_offset_ms": self.clock_offset_ms,
-        })
+fn apply(&mut self, event: &Event) {
+    self.version = event.sequence;
+    self.last_event_id = Some(event.event_id);
+    if let Some(text) = event.payload["text"].as_str() {
+        self.text = text.to_string();
     }
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Note {
-    version: i64,
-    text: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum NoteError {
-    #[error("the note changed: you saw version {seen}, it is now version {current}")]
-    Changed { seen: i64, current: i64 },
-}
-
-#[async_trait]
-impl Aggregate for Note {
-    type Command = EditNote;
-    type Event = ();
-    type Error = NoteError;
-
-    fn aggregate_type() -> &'static str {
-        "Note"
-    }
-
-    fn version(&self) -> i64 {
-        self.version
-    }
-
-    async fn handle(&self, command: EditNote) -> Result<Vec<Event>, NoteError> {
-        if command.seen_version != self.version {
-            return Err(NoteError::Changed {
-                seen: command.seen_version,
-                current: self.version,
-            });
-        }
-        let mut event = Event::new(NewEvent {
-            aggregate_type: "Note",
-            aggregate_id: &command.note_id,
-            sequence: self.version + 1,
-            event_type: "NoteEdited",
-            payload: command.payload(),
-        });
-        event.event_id = command.event_id;
-        Ok(vec![event])
-    }
-
-    fn apply(&mut self, event: &Event) {
-        self.version = event.sequence;
-        if let Some(text) = event.payload["text"].as_str() {
-            self.text = text.to_string();
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-#[serde(tag = "result", rename_all = "lowercase")]
-enum Answer {
-    Accepted,
-    Duplicate,
-    Rejected { reason: String },
-}
-
-#[derive(Debug, Serialize)]
-struct ItemResult {
-    event_id: Uuid,
-    #[serde(flatten)]
-    answer: Answer,
-}
-
-/// Whether the stored event is this item, sent before by this user. `clock_offset_ms`
-/// is not compared: the server measures it again on every send.
-fn same_item(stored: &Event, item: &EditNote, actor_id: &str) -> bool {
-    let sent = item.payload();
-    stored.event_type == "NoteEdited"
-        && stored.audit.actor_id == actor_id
-        && ["text", "device_id", "device_seq", "written_at_device_ms"]
-            .iter()
-            .all(|field| stored.payload[*field] == sent[*field])
-}
-
-/// Saves one item. `Err` means "no answer": the device keeps the item and sends it again.
-async fn save_item(
-    bus: &CommandBus<Note>,
-    actor_id: &str,
-    item: EditNote,
-) -> Result<Answer, CommandBusError> {
-    // Check here that this user may change this note. Return `Rejected` if not.
-    let context = CommandContext::for_actor(actor_id);
-    let error = match bus.dispatch(item.clone(), context).await {
-        // `PublishFailed`: the event is saved, only a handler failed.
-        Ok(_) | Err(CommandBusError::PublishFailed { .. }) => return Ok(Answer::Accepted),
-        Err(error) => error,
-    };
-    let duplicate = matches!(
-        error,
-        CommandBusError::AppendFailed {
-            source: EventStoreError::DuplicateEvent { .. },
-            ..
-        }
-    );
-    // On a resend, the version check usually refuses before anything is appended.
-    let refused = matches!(error, CommandBusError::HandleFailed { .. });
-    if !duplicate && !refused {
-        return Err(error);
-    }
-
-    let stream = bus
-        .event_store()
-        .load_stream("Note", &item.note_id)
-        .await
-        .map_err(|source| CommandBusError::LoadFailed {
-            aggregate_id: item.note_id.clone(),
-            source,
-        })?;
-    match stream.iter().find(|event| event.event_id == item.event_id) {
-        Some(stored) if same_item(stored, &item, actor_id) => Ok(Answer::Duplicate),
-        None if !duplicate => Ok(Answer::Rejected {
-            reason: match error {
-                CommandBusError::HandleFailed { message, .. } => message,
-                other => other.to_string(),
-            },
-        }),
-        _ => Ok(Answer::Rejected {
-            reason: "this event id is already used".to_string(),
-        }),
-    }
-}
-
-/// Saves a batch in the order sent. The list can be shorter than the batch: the items
-/// without a result stay on the device.
-async fn save_batch(
-    bus: &CommandBus<Note>,
-    actor_id: &str,
-    device_now_ms: i64,
-    server_now_ms: i64,
-    items: Vec<EditNote>,
-) -> Vec<ItemResult> {
-    let mut results = Vec::new();
-    let mut held: HashSet<String> = HashSet::new();
-    for mut item in items {
-        let event_id = item.event_id;
-        let note_id = item.note_id.clone();
-        item.clock_offset_ms = device_now_ms.saturating_sub(server_now_ms);
-        let answer = if held.contains(&note_id) {
-            Answer::Rejected {
-                reason: "an earlier change to this note was rejected".to_string(),
-            }
-        } else {
-            match save_item(bus, actor_id, item).await {
-                Ok(answer) => answer,
-                Err(error) => {
-                    tracing::warn!(%error, %event_id, "offline queue: batch stopped");
-                    break;
-                }
-            }
-        };
-        if matches!(answer, Answer::Rejected { .. }) {
-            held.insert(note_id);
-        }
-        results.push(ItemResult { event_id, answer });
-    }
-    results
 }
 ```
 
-Your route reads the body, takes the user from the token, limits the number of items, and
-calls `save_batch` with the server's clock. It answers HTTP 200 with the results in the
-body, in order:
+`find_saved` looks for the item's id in the note's stream. It answers `duplicate` if the stored
+event has the same user, text, `seen_event_id` and time, and `rejected` if not.
+
+```rust
+/// Saves one item. `Err` means "no answer": the device sends the item again later.
+async fn save_item(
+    bus: &CommandBus<Note>,
+    actor_id: &str,
+    may_edit: impl Fn(&str) -> bool,
+    item: EditNote,
+) -> Result<Answer, CommandBusError> {
+    // Before the permission check: the user may have lost the right after the first send.
+    if let Some(answer) = find_saved(bus, actor_id, &item).await? {
+        return Ok(answer);
+    }
+    if !may_edit(&item.note_id) {
+        return Ok(rejected("you may not change this note"));
+    }
+    let context = CommandContext::for_actor(actor_id);
+    let reason = match bus.dispatch(item.clone(), context).await {
+        // `PublishFailed`: the event is saved, only a handler failed.
+        Ok(_) | Err(CommandBusError::PublishFailed { .. }) => return Ok(Answer::Accepted),
+        Err(CommandBusError::HandleFailed { message, .. }) => message,
+        Err(CommandBusError::AppendFailed {
+            source: EventStoreError::DuplicateEvent { .. },
+            ..
+        }) => "this event id is already used".to_string(),
+        Err(error) => return Err(error),
+    };
+    // The same item, sent twice at the same moment, can be saved since the first look.
+    let saved = find_saved(bus, actor_id, &item).await?;
+    Ok(saved.unwrap_or_else(|| rejected(reason)))
+}
+```
+
+`save_batch` calls it for each item, in order. Two things matter there:
+
+- It reads each item from raw JSON. A bad id or a text that is too long is `rejected`, so that one
+  bad item does not fail the request or block the queue.
+- After an error it gives no result for that note's later items and goes on with other notes.
+
+Your route takes the user from the token, never from the body. It limits the number of items
+(413), loads the user's permissions (503 if that fails) and answers HTTP 200:
 
 ```json
 { "results": [ { "event_id": "6f1d2c3a-9b7e-4f10-8a55-0c9d4e2b1a77", "result": "accepted" } ] }
 ```
 
-If one command makes several events, each one needs an id that is the same on every send.
-Derive the others from the item's id, for example
-`Uuid::new_v5(&item.event_id, b"1")` (the `v5` feature of `uuid`). An append saves all
-events or none, so finding the first one is enough.
+- Your read model must give the device each note's text and last `event_id` together.
+- Every event of the note must set `last_event_id`, also events from your website.
+- If you add `last_event_id` to an aggregate that already exists, raise its
+  `SNAPSHOT_REVISION`.
+- If one command makes several events, put the item's `event_id` on the **last** one and derive
+  the others from it, for example `Uuid::new_v5(&item.event_id, b"1")` (feature `v5` of `uuid`).
 
-## 4. One result for each item
+## 4. Handle the answer
 
-| Result | When | The device |
+| Result | Meaning | The device |
 |---|---|---|
-| `accepted` | The server saved it now | removes the row |
-| `duplicate` | An earlier send saved it: same id, same content, same user | removes the row |
-| `rejected` | A rule refused it, the version is old, the id is used by something else, or an earlier item of the same record was rejected | keeps the row as `rejected`, stores the reason and shows it to the user |
+| `accepted` | Saved now | updates its copy and removes the row |
+| `duplicate` | An earlier send saved it: same id, content and user | the same |
+| `rejected` | It can never be saved as it is | keeps the row and shows the reason |
+| no result | The server failed on this note | keeps the row and sends it again |
+
+Write all results of an answer in one transaction, in order. For `accepted` and `duplicate`
+run both statements. The first one leaves the copy alone if a newer one was downloaded.
 
 ```sql
-DELETE FROM offline_queue WHERE event_id = ?1;                                 -- accepted, duplicate
-UPDATE offline_queue SET state = 'rejected', reason = ?2 WHERE event_id = ?1;  -- rejected
+-- accepted or duplicate
+INSERT INTO server_notes (user_id, note_id, text, last_event_id)
+SELECT user_id, note_id, text, event_id FROM offline_queue WHERE event_id = ?1
+ON CONFLICT (user_id, note_id) DO UPDATE
+SET text = excluded.text, last_event_id = excluded.last_event_id
+WHERE last_event_id = (SELECT seen_event_id FROM offline_queue WHERE event_id = ?1);
+DELETE FROM offline_queue WHERE event_id = ?1;
 ```
 
-- Write all results of a batch to the queue in one transaction.
-- **No result is not a rejection.** After a timeout, a lost connection or a 5xx answer, or
-  for an item that has no result in the list, keep the row and send it again later, with
-  the same `event_id`.
-- One rejected item does not stop the other records.
-- A server error stops the batch, so that a later change is never saved before an earlier
-  one. An error that happens on every try blocks the queue: log it on the server and fix
-  it.
-- `DuplicateEvent` alone does not mean "saved": it means that the id is taken. Always
-  compare.
+```sql
+-- rejected
+UPDATE offline_queue SET state = 'rejected', reason = ?2 WHERE event_id = ?1;
+```
 
-## 5. Wrong device clocks
+If the whole request fails (a timeout, 401, 413, 5xx), **keep all rows and their `event_id`s**. The
+sender above shows what to do for each status. An item that never gets a result is a server
+fault: watch for the `item not answered` log line.
 
-A device clock can be wrong by minutes or years. Do not use it to order or to decide.
+A download replaces the note's row in `server_notes`.
 
-- Order by `device_seq` (one device) and by the order in which the server saves.
-- The time of the server event (`timestamp`, `audit.timestamp_utc_us`) is the server's time
-  when it saved, not when the user did the work.
-- If you need the time of the work, keep `written_at_device_ms` in the payload. The device
-  also sends its time at sending, and the server stores the difference
-  (`clock_offset_ms`). `written_at_device_ms - clock_offset_ms` is an estimate in server
-  time. It is wrong if the clock was changed between saving and sending.
+## 5. When two devices disagree
 
-The offset changes from one send to the next, so the comparison in `same_item` leaves it
-out.
+A tablet and a phone change the same note offline. The tablet sends first and is accepted. The
+phone's edit is `rejected`, and the phone holds its later edits of that note.
 
-## 6. Two devices disagree
+Download the note, show the server's text and all queued texts, and let the user or your app's
+rule decide: take one text, merge them if they touch different fields, or keep the phone's text
+as a new note.
 
-A tablet and a phone both show a note at version 1. Both change it offline.
+In one transaction, remove the note's queued rows, then save the chosen text (if any) as a new
+item: a new `event_id`, and the `last_event_id` of the server text that was shown.
 
-1. The tablet sends first: `accepted`. The note is now at version 2.
-2. The phone sends `seen_version: 1`: `rejected`, "the note changed".
+```sql
+-- the user decided
+DELETE FROM offline_queue WHERE user_id = ?1 AND note_id = ?2;
+```
 
-This check is in `handle`. The command bus cannot do it for you: it loads the newest
-version before it calls `handle`, so it does not know what the user saw. Its own
-`ConcurrencyConflict` happens only when another write lands while the command runs; in the
-code above that item gets no result and is sent again.
+Do this only for a note with a rejected row. A row that is only waiting may already be saved on
+the server.
 
-What your app can do next:
+## 6. Wrong device clocks
 
-| Choice | Meaning |
-|---|---|
-| Ask the user | Show both texts and let the user choose or edit |
-| Last one wins | Send again on top of the new version; the other change is replaced |
-| Merge fields | If the two changed different fields, apply both |
-| Keep both | Save the second text as a new note or as an added line |
+A device clock can be wrong by years. Never use it to order edits or to choose a winner: use
+`device_seq` on the device and the order of saving on the server. The time of the server's event
+is when the server saved it. For the time of the work, `written_at_device_ms - clock_offset_ms`
+(`clock_offset_ms` is `device_now_ms` minus the server's clock) is an estimate. It is wrong if
+the clock was changed between saving and sending.
 
-The new choice is a new item: new `event_id`, new `seen_version`. Remove the rejected item,
-and handle the later items of that record in the same way.
-
-## Decisions your app must make
+## Decisions for your app
 
 - **How to resolve conflicts.** Arc does not decide this.
-- What to do with the change on the screen after a rejection. Events are never deleted: if
-  your app saved a local event for a rejected item, it corrects it with a new event.
-- How long to keep items, and what to tell a user who has unsent work.
-- What happens when a user signs out, or loses the right to act while offline. Check
-  permissions on the server when the item arrives, also before answering `duplicate`.
-- How to protect the queue on the device (it can hold personal data).
-- The batch size and the largest item the server takes.
-- How an updated server reads items written by an older version of your app.
+- How to correct a local Arc event whose item was rejected. Events are never deleted, so save a
+  new one.
+- What to tell a user who signs out with unsent work, and how long to keep it.
+- How to protect the queue on the device. It can hold personal data.
+- How long the server accepts items written by old versions of the app.
 
-## Test it
+## Test your app
 
-- [ ] Work in airplane mode, then reconnect.
-- [ ] Kill the app during a send, then open it again.
-- [ ] Send the same batch twice: the second time every saved item is `duplicate`.
-- [ ] Set the device clock one day ahead, and one year behind.
-- [ ] Change the same record on two devices while both are offline.
-- [ ] Stop the server in the middle of a batch.
+- [ ] Kill the app during a send, and stop the server in the middle of a batch.
+- [ ] Lose an answer, download, edit again, and change the same note on a second device.
+- [ ] Reject an edit while a later edit of the same note waits.
+- [ ] Sign out with unsent work and sign in as another user.
+- [ ] Set the device clock one day ahead and one year behind.
 
-The server code above is compiled and tested in
-[`crates/arc-core/tests/offline_queue_guide.rs`](https://github.com/firebrikdotcom/arc/blob/master/crates/arc-core/tests/offline_queue_guide.rs).
+The tested file runs this page's Rust and SQL together with random faults. The Kotlin is an
+example to adapt.

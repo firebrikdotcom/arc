@@ -9,6 +9,7 @@ published to crates.io).
 Arc on Android stores events only in a database on the device. Arc does not sync them
 with a server or another device.
 To send offline work to a server, see [Sending offline work](offline-queue.md).
+A generated app has no `INTERNET` permission; that guide shows what to add.
 
 ## Before you start
 
