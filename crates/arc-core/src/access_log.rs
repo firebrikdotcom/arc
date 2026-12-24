@@ -25,12 +25,15 @@
 //!
 //! Default implementations in tests and non-regulated apps use
 //! [`NoOpAccessLogger`] which validates inputs but discards them. Real
-//! deployments can select the dedicated `arc-es-sqlite::SqliteAccessLogger`.
+//! deployments can select `arc-es-sqlite::SqliteAccessLogger` (one file per
+//! server) or `arc-es-postgres::PostgresAccessLogger` (one table shared by
+//! every server, with [`AccessLogger::search`]).
 //! Coverage remains opt-in at each disclosure boundary.
 
 use crate::audit::now_us;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -41,6 +44,9 @@ pub enum AccessLogError {
     Validation(String),
     #[error("access log sink failed: {0}")]
     Sink(String),
+    /// This logger cannot search its entries.
+    #[error("this access logger does not support searching")]
+    Unsupported,
 }
 
 /// Identity of the entity performing the read.
@@ -216,6 +222,176 @@ impl AccessLogEntry {
     }
 }
 
+/// Largest serialized entry [`AccessLogPrivacy::prepare`] accepts, in bytes.
+pub const MAX_ACCESS_LOG_ENTRY_BYTES: usize = 16_384;
+
+/// Which optional request metadata a durable sink keeps. Both are omitted by
+/// default. Actor/resource identifiers and field names remain caller-owned:
+/// pass opaque IDs, never response values or tokens.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AccessLogPrivacy {
+    pub include_source_ip: bool,
+    pub include_user_agent: bool,
+}
+
+impl AccessLogPrivacy {
+    /// Build the entry a durable sink stores, and its JSON document. The
+    /// session identifier is always dropped (the caller may have supplied a
+    /// token), and the source IP and User-Agent unless they are included.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessLogError::Validation`] for a blank actor or resource, or a
+    /// document larger than [`MAX_ACCESS_LOG_ENTRY_BYTES`].
+    pub fn prepare(
+        self,
+        mut actor: Identity,
+        resource: AccessedResource,
+        purpose: PurposeOfUse,
+        correlation_id: Option<Uuid>,
+    ) -> Result<(AccessLogEntry, String), AccessLogError> {
+        actor.session_id = None;
+        if !self.include_source_ip {
+            actor.source_ip = None;
+        }
+        if !self.include_user_agent {
+            actor.user_agent = None;
+        }
+        let entry = AccessLogEntry::new(actor, resource, purpose, correlation_id)?;
+        let json = serde_json::to_string(&entry)
+            .map_err(|_| AccessLogError::Sink("access log entry is not serializable".into()))?;
+        if json.len() > MAX_ACCESS_LOG_ENTRY_BYTES {
+            return Err(AccessLogError::Validation(format!(
+                "access journal entry exceeds {MAX_ACCESS_LOG_ENTRY_BYTES} bytes"
+            )));
+        }
+        Ok((entry, json))
+    }
+}
+
+/// Entries per page when [`AccessLogQuery::limit`] is not set.
+pub const DEFAULT_ACCESS_LOG_PAGE: u32 = 50;
+
+/// Largest [`AccessLogQuery::limit`].
+pub const MAX_ACCESS_LOG_PAGE: u32 = 200;
+
+/// Filters and page for [`AccessLogger::search`]. Filters that are set must
+/// all match; with none set every entry matches.
+///
+/// ```
+/// use arc_core::access_log::AccessLogQuery;
+///
+/// // Who opened patient 42?
+/// let query = AccessLogQuery {
+///     resource: Some(("Patient".into(), "42".into())),
+///     ..AccessLogQuery::default()
+/// };
+/// assert!(query.validate().is_ok());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessLogQuery {
+    /// The record that was read: resource kind and identifier.
+    pub resource: Option<(String, String)>,
+    /// The person who read it.
+    pub actor_id: Option<String>,
+    /// Earliest time, inclusive, in UTC microseconds.
+    pub from_us: Option<i64>,
+    /// Latest time, exclusive, in UTC microseconds.
+    pub to_us: Option<i64>,
+    /// Entries per page, `1..=`[`MAX_ACCESS_LOG_PAGE`].
+    pub limit: u32,
+    /// [`AccessLogPage::next`] of the previous page.
+    pub after: Option<AccessLogCursor>,
+}
+
+impl Default for AccessLogQuery {
+    fn default() -> Self {
+        Self {
+            resource: None,
+            actor_id: None,
+            from_us: None,
+            to_us: None,
+            limit: DEFAULT_ACCESS_LOG_PAGE,
+            after: None,
+        }
+    }
+}
+
+impl AccessLogQuery {
+    /// Check the limit and the date range. Implementations of
+    /// [`AccessLogger::search`] call this first.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessLogError::Validation`] naming the invalid part.
+    pub fn validate(&self) -> Result<(), AccessLogError> {
+        if self.limit == 0 || self.limit > MAX_ACCESS_LOG_PAGE {
+            return Err(AccessLogError::Validation(format!(
+                "limit must be 1..={MAX_ACCESS_LOG_PAGE}"
+            )));
+        }
+        if let (Some(from), Some(to)) = (self.from_us, self.to_us) {
+            if from >= to {
+                return Err(AccessLogError::Validation(
+                    "from_us must be before to_us".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One page of [`AccessLogger::search`], newest entry first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessLogPage {
+    pub entries: Vec<AccessLogEntry>,
+    /// Where the next page starts; `None` on the last page.
+    pub next: Option<AccessLogCursor>,
+}
+
+/// Position of an entry in the search order. Send it to clients as text
+/// (`Display`) and read it back with `parse()`; the format is not a contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessLogCursor {
+    timestamp_utc_us: i64,
+    id: i64,
+}
+
+impl AccessLogCursor {
+    /// For implementations of [`AccessLogger::search`]: the entry's timestamp
+    /// and the sink's own id, which orders entries with the same timestamp.
+    pub fn new(timestamp_utc_us: i64, id: i64) -> Self {
+        Self {
+            timestamp_utc_us,
+            id,
+        }
+    }
+
+    pub fn timestamp_utc_us(&self) -> i64 {
+        self.timestamp_utc_us
+    }
+
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+}
+
+impl fmt::Display for AccessLogCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.timestamp_utc_us, self.id)
+    }
+}
+
+impl FromStr for AccessLogCursor {
+    type Err = AccessLogError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.split_once('.')
+            .and_then(|(timestamp, id)| Some(Self::new(timestamp.parse().ok()?, id.parse().ok()?)))
+            .ok_or_else(|| AccessLogError::Validation("invalid access log cursor".into()))
+    }
+}
+
 /// Sink for read-access audit events.
 ///
 /// Implementations:
@@ -223,6 +399,7 @@ impl AccessLogEntry {
 /// - `RecordingAccessLogger` — keeps entries in memory for assertions (test-utils)
 ///
 /// - `arc-es-sqlite::SqliteAccessLogger` — dedicated durable SQLite journal
+/// - `arc-es-postgres::PostgresAccessLogger` — one Postgres table shared by every server
 #[async_trait]
 pub trait AccessLogger: Send + Sync {
     /// Log a read. Implementations validate the input, record it (or not),
@@ -242,6 +419,23 @@ pub trait AccessLogger: Send + Sync {
         purpose: PurposeOfUse,
         correlation_id: Option<Uuid>,
     ) -> Result<(), AccessLogError>;
+
+    /// Find entries by record, person and time, newest first. Pass
+    /// [`AccessLogPage::next`] as [`AccessLogQuery::after`] for the next page.
+    ///
+    /// The result is itself sensitive: callers must check that the reader may
+    /// see the access log before calling this.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessLogError::Validation`] for an invalid query,
+    /// [`AccessLogError::Sink`] when the search fails, and
+    /// [`AccessLogError::Unsupported`] from loggers that cannot search, which
+    /// is the default.
+    async fn search(&self, query: &AccessLogQuery) -> Result<AccessLogPage, AccessLogError> {
+        let _ = query;
+        Err(AccessLogError::Unsupported)
+    }
 }
 
 /// Validates inputs and discards the entry. Default for test apps and any
@@ -282,6 +476,10 @@ mod recording {
         entries: Arc<Mutex<Vec<AccessLogEntry>>>,
     }
 
+    fn position(cursor: &AccessLogCursor) -> (i64, i64) {
+        (cursor.timestamp_utc_us, cursor.id)
+    }
+
     impl RecordingAccessLogger {
         pub fn new() -> Self {
             Self::default()
@@ -304,6 +502,37 @@ mod recording {
             let entry = AccessLogEntry::new(actor, resource, purpose, correlation_id)?;
             self.entries.lock().await.push(entry);
             Ok(())
+        }
+
+        async fn search(&self, query: &AccessLogQuery) -> Result<AccessLogPage, AccessLogError> {
+            query.validate()?;
+            let entries = self.entries.lock().await;
+            let mut found: Vec<(AccessLogCursor, &AccessLogEntry)> = (1_i64..)
+                .zip(entries.iter())
+                .map(|(id, entry)| (AccessLogCursor::new(entry.timestamp_utc_us, id), entry))
+                .filter(|(cursor, entry)| {
+                    let time = entry.timestamp_utc_us;
+                    query.resource.as_ref().is_none_or(|(kind, identifier)| {
+                        entry.resource.kind == *kind && entry.resource.identifier == *identifier
+                    }) && query
+                        .actor_id
+                        .as_ref()
+                        .is_none_or(|actor| entry.actor.actor_id == *actor)
+                        && query.from_us.is_none_or(|from| time >= from)
+                        && query.to_us.is_none_or(|to| time < to)
+                        && query
+                            .after
+                            .is_none_or(|after| position(cursor) < position(&after))
+                })
+                .collect();
+            found.sort_by_key(|(cursor, _)| std::cmp::Reverse(position(cursor)));
+            let limit = query.limit as usize;
+            let next = (found.len() > limit).then(|| found[limit - 1].0);
+            found.truncate(limit);
+            Ok(AccessLogPage {
+                entries: found.into_iter().map(|(_, entry)| entry.clone()).collect(),
+                next,
+            })
         }
     }
 }
@@ -457,5 +686,119 @@ mod tests {
                 s
             );
         }
+    }
+
+    #[test]
+    fn query_rejects_bad_limits_ranges_and_cursors() {
+        assert!(AccessLogQuery::default().validate().is_ok());
+        for limit in [0, MAX_ACCESS_LOG_PAGE + 1] {
+            let query = AccessLogQuery {
+                limit,
+                ..AccessLogQuery::default()
+            };
+            assert!(matches!(
+                query.validate(),
+                Err(AccessLogError::Validation(_))
+            ));
+        }
+        for (from, to) in [(5, 5), (6, 5)] {
+            let query = AccessLogQuery {
+                from_us: Some(from),
+                to_us: Some(to),
+                ..AccessLogQuery::default()
+            };
+            assert!(matches!(
+                query.validate(),
+                Err(AccessLogError::Validation(_))
+            ));
+        }
+        for text in ["", "1", "1.", ".1", "a.b", "1.2.3"] {
+            assert!(matches!(
+                text.parse::<AccessLogCursor>(),
+                Err(AccessLogError::Validation(_))
+            ));
+        }
+        for cursor in [
+            AccessLogCursor::new(1_700_000_000_000_000, 7),
+            AccessLogCursor::new(-5, i64::MAX),
+        ] {
+            assert_eq!(
+                cursor.to_string().parse::<AccessLogCursor>().unwrap(),
+                cursor
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn noop_search_is_unsupported() {
+        assert!(matches!(
+            NoOpAccessLogger.search(&AccessLogQuery::default()).await,
+            Err(AccessLogError::Unsupported)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recording_logger_searches_and_pages_newest_first() {
+        let logger = RecordingAccessLogger::new();
+        for (actor, record) in [("alice", "1"), ("bob", "1"), ("alice", "2"), ("alice", "1")] {
+            logger
+                .log_access(
+                    Identity::new(actor),
+                    AccessedResource::new("Order", record, Sensitivity::Pii),
+                    PurposeOfUse::Operations,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let ids: Vec<Uuid> = logger.entries().await.iter().map(|e| e.access_id).collect();
+        let mut query = AccessLogQuery {
+            resource: Some(("Order".into(), "1".into())),
+            limit: 2,
+            ..AccessLogQuery::default()
+        };
+        let first = logger.search(&query).await.unwrap();
+        let found: Vec<Uuid> = first.entries.iter().map(|e| e.access_id).collect();
+        assert_eq!(found, [ids[3], ids[1]]);
+        query.after = first.next;
+        let second = logger.search(&query).await.unwrap();
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].access_id, ids[0]);
+        assert_eq!(second.next, None);
+
+        let query = AccessLogQuery {
+            actor_id: Some("bob".into()),
+            ..AccessLogQuery::default()
+        };
+        assert_eq!(logger.search(&query).await.unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn prepare_applies_privacy_and_size_limit() {
+        let mut actor = ok_actor();
+        actor.session_id = Some("SECRET-TOKEN".into());
+        actor.source_ip = Some("192.0.2.1".into());
+        actor.user_agent = Some("agent".into());
+        let prepare = |privacy: AccessLogPrivacy, actor: Identity| {
+            privacy.prepare(actor, ok_resource(), PurposeOfUse::Other, None)
+        };
+        let (entry, json) = prepare(AccessLogPrivacy::default(), actor.clone()).unwrap();
+        assert_eq!(entry.actor, ok_actor());
+        assert_eq!(
+            serde_json::from_str::<AccessLogEntry>(&json).unwrap(),
+            entry
+        );
+        let all = AccessLogPrivacy {
+            include_source_ip: true,
+            include_user_agent: true,
+        };
+        let (entry, _) = prepare(all, actor).unwrap();
+        assert_eq!(entry.actor.session_id, None);
+        assert_eq!(entry.actor.source_ip.as_deref(), Some("192.0.2.1"));
+        assert_eq!(entry.actor.user_agent.as_deref(), Some("agent"));
+        assert!(matches!(
+            prepare(all, Identity::new("x".repeat(MAX_ACCESS_LOG_ENTRY_BYTES))),
+            Err(AccessLogError::Validation(_))
+        ));
     }
 }

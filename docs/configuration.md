@@ -58,9 +58,9 @@ See [Troubleshooting](troubleshooting.md#database-backend-errors) for every mess
 
 A PostgreSQL application keeps everything in that one database, including the JWT
 session-revocation registry (`jwt_sessions`). `SESSION_DATABASE_URL` and the separate
-`database/sessions.sqlite` it used to default to have been removed. The opt-in durable access-log
-journal (`ACCESS_LOG_DRIVER=sqlite`, off by default) is still SQLite only; a PostgreSQL application
-logs a startup warning when it is enabled.
+`database/sessions.sqlite` it used to default to have been removed. The optional [access
+log](#access-log) can use the same database (`ACCESS_LOG_DRIVER=postgres`); a PostgreSQL application
+that chooses the SQLite journal instead logs a startup warning.
 
 ## Retrying busy databases
 
@@ -191,6 +191,20 @@ never block writers.
 ## Append-only events table
 
 ## Access log
+
+Records who read sensitive data, in the handlers that call the logger. Off by default. See
+[Access logging](access-logging.md) for the limits and for searching the entries.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ACCESS_LOG_DRIVER` | `noop` | `noop` saves nothing; `sqlite` uses a file on each server; `postgres` uses one table in the `DATABASE_URL` database, shared by every server |
+| `ACCESS_LOG_REQUIRED` | `false` | `true` refuses to start with `noop` |
+| `ACCESS_LOG_SQLITE_PATH` | none | The file; required for `sqlite` |
+| `ACCESS_LOG_BUSY_TIMEOUT_MS` | `1000` | Longest wait for the database, 1 to 30000 |
+| `ACCESS_LOG_INCLUDE_SOURCE_IP` | `false` | Save the reader's IP address |
+| `ACCESS_LOG_INCLUDE_USER_AGENT` | `false` | Save the reader's User-Agent |
+
+An invalid value, or a `sqlite` or `postgres` log that cannot be opened, stops startup.
 
 ## Forgettable payloads
 

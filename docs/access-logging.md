@@ -2,13 +2,127 @@
 
 `AccessLogger` is an explicit read-audit interface, separate from write-side
 [Audit Metadata](audit-metadata.md). **The default runtime discards access-log
-records unless configured with `ACCESS_LOG_DRIVER=sqlite`.** The shipped dedicated
-SQLite journal acknowledges committed inserts. Selecting Postgres,
-NATS, or Benthos does not enable read-audit persistence. These primitives and
+records unless configured with `ACCESS_LOG_DRIVER=sqlite` or
+`ACCESS_LOG_DRIVER=postgres`.** Both shipped drivers acknowledge committed inserts.
+Using Postgres as the application database, NATS, or Benthos does not by itself
+enable read-audit persistence. These primitives and
 classification names do not establish regulatory compliance.
 
 See the [production review and operator runbook](access-logging-production-review.md)
 for evidence, deployment gates, and unresolved decisions.
+
+## Choose a driver
+
+| `ACCESS_LOG_DRIVER` | Where entries go | Search |
+|---|---|---|
+| `noop` (default) | Nowhere | No |
+| `sqlite` | A file on each server (`ACCESS_LOG_SQLITE_PATH`) | No |
+| `postgres` | One `access_log` table in the application's database, shared by every server | Yes |
+
+## Save entries in Postgres
+
+The application must use Postgres (a `postgres://` `DATABASE_URL`, and arc-web's
+`postgres` feature, which `arc new --database postgres` enables):
+
+```dotenv
+ACCESS_LOG_DRIVER=postgres
+ACCESS_LOG_REQUIRED=true
+ACCESS_LOG_BUSY_TIMEOUT_MS=1000
+ACCESS_LOG_INCLUDE_SOURCE_IP=false
+ACCESS_LOG_INCLUDE_USER_AGENT=false
+```
+
+The server creates the `access_log` table and its indexes when it starts, then checks that
+it can write and read an entry. If any of this fails, the server does not start; it never falls
+back to `noop`. The database role needs the right to create tables in its schema, or, when the
+table and its indexes already exist, `SELECT` and `INSERT` on the table and `USAGE` on its
+sequence. Entries of an existing SQLite journal are not copied.
+
+The other settings work as with SQLite. `ACCESS_LOG_BUSY_TIMEOUT_MS` (1 to 30000) limits the wait
+for a connection and the time of each statement. The logger has its own pool of at most four
+connections per server, so it cannot use up the application's connections; count them when you
+size Postgres.
+
+Know the limits before you turn it on:
+
+- **Every logged read adds a database write**, and the response waits for it.
+- **The table grows quickly**: one row for each logged read, and nothing is deleted
+  automatically. Plan how long to keep entries and [delete old ones](#delete-old-entries).
+- **Handlers that do not call the logger are not recorded.** Turning on the driver does not
+  add logging to any handler; see [Controller integration](#controller-integration).
+- The table is in the application's database, so anyone who can change that database can
+  change or delete entries. Entries are not signed.
+- When an entry cannot be saved, PHI and PCI reads fail with 503 and other reads continue with
+  a warning, as in the table [below](#read-lifecycle-and-failure-behavior).
+- The actor id, and the resource kind and identifier together, can have at most 2048 bytes each.
+  A longer one is a logging error.
+
+### Search the entries
+
+`AccessLogger::search` finds entries by record, by person and by date, newest first. It works on
+the logger that handlers already receive. Filters that you set must all match.
+
+```rust
+use actix_web::{web, HttpResponse};
+use arc_core::access_log::{AccessLogError, AccessLogQuery, AccessLogger};
+
+/// Who opened this patient's record? Check first that the user may see the access log.
+async fn patient_access(
+    logger: web::Data<dyn AccessLogger>,
+    patient_id: web::Path<String>,
+    page: web::Query<std::collections::HashMap<String, String>>,
+) -> Result<HttpResponse, actix_web::Error> {
+    let failed = |error: AccessLogError| match error {
+        AccessLogError::Validation(message) => actix_web::error::ErrorBadRequest(message),
+        _ => actix_web::error::ErrorServiceUnavailable("access log unavailable"),
+    };
+    let after = page.get("after").map(|text| text.parse()).transpose().map_err(failed)?;
+    let found = logger
+        .search(&AccessLogQuery {
+            resource: Some(("Patient".into(), patient_id.into_inner())),
+            limit: 50,
+            after,
+            ..AccessLogQuery::default()
+        })
+        .await
+        .map_err(failed)?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "entries": found.entries,
+        "next": found.next.map(|cursor| cursor.to_string()),
+    })))
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `resource` | Resource kind and identifier, exactly as logged |
+| `actor_id` | The person, exactly as logged |
+| `from_us`, `to_us` | UTC microseconds; the start is included, the end is not |
+| `limit` | Entries per page, 1 to 200 (default 50) |
+| `after` | `next` of the previous page |
+
+`next` is `None` on the last page. Entries that arrive while someone pages do not repeat or move
+the older ones. A bad limit, date range or cursor is `AccessLogError::Validation`. The `noop` and
+`sqlite` drivers return `AccessLogError::Unsupported`.
+
+Search results say who read what, so they are sensitive too: protect the route, and record the
+reading of them with `PurposeOfUse::AuditReview` if your policy asks for it.
+
+### Delete old entries
+
+Run this from your own maintenance command, with the period your organization approved:
+
+```rust
+use arc_core::access_log::AccessLogPrivacy;
+use arc_es_postgres::PostgresAccessLogger;
+use std::time::Duration;
+
+let log = PostgresAccessLogger::open(&url, AccessLogPrivacy::default(), Duration::from_secs(10)).await?;
+let deleted = log.purge_before(cutoff_utc_microseconds).await?;
+```
+
+It deletes in batches of 1000, each committed on its own. After an error, run it again to
+continue. Backups keep their copies.
 
 ## Read lifecycle and failure behavior
 
@@ -31,7 +145,8 @@ controllers can still return raw values without using either wrapper.
 
 The **wrapper's** classification overrides `AccessedResource.sensitivity`. Both
 validation and sink errors follow this table. There is no automatic fallback,
-retry, timeout, or durable buffer. Async calls are awaited and can stall a read.
+retry, or durable buffer. Async calls are awaited and can stall a read; the shipped
+drivers limit the wait with `ACCESS_LOG_BUSY_TIMEOUT_MS`, custom loggers must set their own.
 These are framework defaults; assess them against the application's requirements.
 A successful no-op call releases even PHI/PCI without persisting a record.
 
@@ -95,8 +210,8 @@ Debug-printable; do not dump them into general diagnostics.
 
 ## Runtime integration
 
-`arc-web/src/commands/serve.rs` selects the logger at startup. Set
-`ACCESS_LOG_DRIVER=sqlite`, `ACCESS_LOG_REQUIRED=true` and
+`arc-web/src/commands/serve.rs` selects the logger at startup. For Postgres see
+[above](#save-entries-in-postgres). For SQLite set `ACCESS_LOG_DRIVER=sqlite`, `ACCESS_LOG_REQUIRED=true` and
 `ACCESS_LOG_SQLITE_PATH` to a dedicated persistent disk file. Invalid or unavailable
 configured sinks abort startup. See the [operations guide](access-logging-production-review.md)
 for migration, acknowledgement, metadata flags, lock bounds and retention hooks.

@@ -23,7 +23,8 @@ storage adapters. It has no web framework or database dependency.
   read-model change commits with its checkpoint through the staged `ReadModelTransaction` and
   `ReadModelStore::commit_batch`, so readers never see an empty or half-built table. A custom
   `Projection`, or a store without checkpoint support, keeps clear-and-replay. See ADR 0006.
-- Audit, access-log, session, snapshot, and integrity-chain primitives.
+- Audit, access-log, session, snapshot, and integrity-chain primitives. `AccessLogger::search`
+  finds access log entries by record, person and date where the logger supports it.
 
 ## Minimal Example
 

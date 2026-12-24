@@ -585,7 +585,8 @@ pub(crate) async fn run(
     {
         warn!(
             "ACCESS_LOG_DRIVER=sqlite keeps the durable access journal in a SQLite file \
-             although this application stores everything else in PostgreSQL"
+             of this server although this application stores everything else in PostgreSQL; \
+             ACCESS_LOG_DRIVER=postgres keeps the entries of every server in the database"
         );
     }
 

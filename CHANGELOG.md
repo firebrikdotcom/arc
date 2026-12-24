@@ -12,6 +12,16 @@
 
 ### Access log in PostgreSQL
 
+- `ACCESS_LOG_DRIVER=postgres` saves access log entries in one `access_log` table of the
+  application's database, shared by every server (`arc_es_postgres::PostgresAccessLogger`). Off
+  by default. If the table cannot be prepared, the server does not start. Every logged read adds
+  a database write, and the table grows until you delete old entries (`purge_before`).
+- `AccessLogger::search` finds entries by record, person and date range, with paging. The
+  `noop` and `sqlite` drivers and custom loggers without their own `search` return the new
+  `AccessLogError::Unsupported` (breaking for a `match` that lists every variant).
+- `AccessLogPrivacy` moved to `arc_core::access_log`; `arc_es_sqlite` still exports it.
+- Startup errors for access log settings now name the setting.
+
 ### Forgettable payloads
 
 ### Android and offline work

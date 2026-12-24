@@ -139,6 +139,8 @@ unreviewed network filesystem. New Unix journal files use mode 0600; existing
 file permissions, directory ownership, Windows ACLs, encryption and backups are
 operator responsibilities. The journal is not encrypted or tamper-evident.
 
+The `postgres` driver was added later; see [below](#postgres-driver).
+
 ### Acknowledgement, migration and failures
 
 `Ok(())` means the INSERT completed in SQLite autocommit with `synchronous=FULL`
@@ -186,6 +188,29 @@ periods, legal holds, approved identifiers, encryption, reader permissions,
 archival, backup erasure and restore/reconciliation procedures remain deployment
 owned. Use a separate maintenance process with the approved cutoff and bounded
 batches; avoid competing with critical read traffic.
+
+### Postgres driver
+
+`ACCESS_LOG_DRIVER=postgres` selects `arc_es_postgres::PostgresAccessLogger`. It uses the same
+stored JSON, privacy flags, 16384-byte limit, required mode and startup rules as the SQLite
+journal. The differences:
+
+- Entries of every server are in one `access_log` table of the `DATABASE_URL` database, not in a
+  separate file. An administrator of that database can change them, and they share its backups,
+  load and outages.
+- `Ok(())` means the INSERT is committed, as durable as the server's `synchronous_commit` setting.
+- Up to four operations run at once per server; others wait up to `ACCESS_LOG_BUSY_TIMEOUT_MS`
+  for a connection, then fail. Each statement has the same limit. A call that times out or is
+  cancelled can still have saved its entry.
+- Startup creates the table and indexes under an advisory lock and proves with a rolled-back
+  insert that the role can write. With the table already complete it runs no DDL.
+- Errors contain a fixed text and the SQLSTATE code, never SQL, values or the URL.
+- `purge_before(cutoff_utc_us)` deletes everything older, in committed batches of 1000. It is not
+  scheduled.
+- Entries can be [searched](access-logging.md#search-the-entries) by record, person and date.
+
+Its tests are in `crates/arc-es-postgres/src/access_log.rs` and
+`crates/arc-web/tests/durable_access_http.rs`, and need `ARC_POSTGRES_TEST_DATABASE_URL`.
 
 ### Reproducible checks
 
