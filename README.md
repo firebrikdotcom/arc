@@ -24,9 +24,10 @@ adapter.
 
 It uses Actix Web, Tera, SQLite or Postgres, NATS JetStream, and Benthos. Browser routes use cookie sessions; API routes use JWT bearer authentication.
 
-Version **0.13.0** is published across all fourteen Arc crates, plus `arc-laravel`; see the
-[package guide](docs/packages.md) and [changelog](CHANGELOG.md). It breaks only applications that
-use `arc-laravel`, which now needs Laravel for Rust 0.4.0: see
+Version **0.13.1** is published across all fourteen Arc crates, plus `arc-laravel`; see the
+[package guide](docs/packages.md) and [changelog](CHANGELOG.md). It adds
+`arc laravel install` and breaks nothing. Coming from 0.12 with `arc-laravel`, which needs Laravel
+for Rust 0.4.0 since 0.13.0, see
 [how to move from 0.2](docs/laravel.md#moving-from-laravel-for-rust-02).
 
 ## Quality checks
