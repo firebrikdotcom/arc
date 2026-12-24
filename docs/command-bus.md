@@ -202,6 +202,83 @@ Arc does not store request ids or first answers of its own; the event is the rec
 `arc-web`'s `AppError` answers a `DuplicateEvent` with 409 and
 `{"error":"DuplicateEvent","message":"This event id is already used.","event_id":"..."}`.
 
+## Several aggregates in one transaction
+
+`dispatch` saves one aggregate. **That is enough for most work**, and it is the default to keep: an
+aggregate is the boundary inside which a rule must always hold, and other parts of the application
+can follow its events a moment later, through a projection or an event handler.
+
+Use `bus.transaction` when two histories would be wrong without each other even for a moment, such as
+a withdrawal from one account and the deposit to another. If you need it for most commands, the
+aggregates are probably split in the wrong place.
+
+```rust
+use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
+
+async fn transfer(
+    accounts: &CommandBus<Account>,
+    ledger: &CommandBus<Ledger>,
+    order: &Transfer,
+    context: &CommandContext,
+) -> Result<(), CommandBusError> {
+    accounts
+        .transaction(|tx| async move {
+            tx.dispatch(accounts, order.withdrawal(), context.clone()).await?;
+            tx.dispatch(accounts, order.deposit(), context.clone()).await?;
+            tx.dispatch(ledger, order.record(), context.clone()).await?;
+            Ok(())
+        })
+        .await
+}
+```
+
+Each command names the command bus of its own aggregate. The closure uses references (`accounts`,
+`order`), because it can run more than once; with an owned `Arc`, take `let accounts = &accounts;`
+first. The closure can return any value, and any error type that implements `From<CommandBusError>`.
+
+**What it guarantees**
+
+- All events are saved, or none are. Nothing is saved when a command is refused, when the closure
+  returns an error, or on a `ConcurrencyConflict` or a `DuplicateEvent` of any of the aggregates.
+- A failed command stops the transaction even if the closure ignores its error: the first error is
+  returned. A command that the closure cancels (a timeout) or leaves running counts as failed too.
+- A later command on the same aggregate sees the events of the earlier one.
+- Projections, handlers and publication start only after the commit. The events of each command go
+  through its own bus, in the order of the commands, with that bus's
+  [delivery timing](#delivery-timing).
+
+**After the commit, a delivery can still fail.** The events stay saved and the other deliveries still
+run. Without durable publication the first failure is returned as `PublishFailed`. As with `dispatch`,
+that means *saved*: do not send the commands again. With durable publication the events stay pending
+and the relay delivers them.
+
+**Retries.** A [transient database error](#retrying-transient-database-errors) runs the whole closure
+again, under the retry policy of the bus that `transaction` was called on. Keep emails, calls to other
+systems and other side effects out of the closure. A `ConcurrencyConflict` is not retried: load the
+new state and decide again. Two transactions that use the same aggregates in opposite orders wait for
+each other in line; the later one then gets a conflict.
+
+**Limits**
+
+- Every bus must save to the same database and schema with the same signing key and, on PostgreSQL,
+  the same `WriteGuard` (one `Arc`, shared). Another bus is refused before anything is written. Stacks
+  that `arc_stack` built on one database URL fit together. An in-memory SQLite database fits only with
+  clones of the same store.
+- The events that `tx.dispatch` returns are not saved yet, and queries inside the closure do not see
+  them.
+- `bus.dispatch` inside the closure is not part of the transaction: it saves on its own.
+- A command that returns no events writes nothing, so nothing checks that its aggregate stayed the
+  same until the commit. If the others depend on it, let it record an event.
+- The SQLite, PostgreSQL and in-memory stores support it. A custom store must implement
+  `EventStore::append_batch` and `transaction_scope`; until then the first command fails with
+  `EventStoreError::Unsupported`. Laravel for Rust applications use
+  [`arc_laravel::transaction`](laravel.md#one-transaction-retried-arc_laraveltransaction), which also
+  covers model writes.
+- It is not a saga: it cannot include another database, a payment provider or a message broker.
+
+The reasons are in
+[ADR 0007](architecture-decisions/0007-multi-aggregate-transactions.md).
+
 ## Delivery timing
 
 By default (`Delivery::BeforeResponse`) every handler runs before `dispatch`

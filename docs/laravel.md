@@ -191,6 +191,10 @@ let widget = arc_laravel::transaction(async |_| {
 .await?;
 ```
 
+Commands on several aggregates in that closure are saved together too. The `bus.transaction` of the
+other stores ([Several aggregates in one transaction](command-bus.md#several-aggregates-in-one-transaction))
+is not available on arc-laravel's store: this one covers model writes as well.
+
 Also `arc_laravel::transaction_with_policy(policy, ..)`, `LaravelEventStore::transaction(..)`
 and `LaravelCommandBus::transaction(..)` (the bus's own policy). The free function resolves the
 `LaravelEventStore` the provider registered, so it runs on the store's connection and under its

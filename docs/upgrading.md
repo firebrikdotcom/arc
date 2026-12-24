@@ -104,6 +104,16 @@ To let clients send a request again safely, see [Safe retries](command-bus.md#sa
 
 ### Several aggregates in one transaction
 
+Nothing to change: `CommandBus::transaction` is new and opt-in, `dispatch` works as before, and there
+is no database change.
+
+- A custom `EventStore` keeps compiling. To support transactions, implement `append_batch` and
+  `transaction_scope` together. A wrapper around another store must forward both; without that,
+  transactions through it fail with `EventStoreError::Unsupported`.
+- Code that saves two aggregates with two `dispatch` calls and repairs a half-finished result can use
+  it instead: see
+  [Several aggregates in one transaction](command-bus.md#several-aggregates-in-one-transaction).
+
 ### Signing the actor
 
 ### Append-only events table

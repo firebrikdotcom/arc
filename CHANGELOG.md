@@ -20,6 +20,20 @@
 
 ### Several aggregates in one transaction
 
+- New `CommandBus::transaction`: several commands, on different aggregates and command buses, are
+  saved in one database transaction, or none of them is. Works on the SQLite, PostgreSQL and
+  in-memory stores. Projections, handlers and publication run only after the commit; a version
+  conflict or a duplicate event id on any aggregate saves nothing; a transient database error runs
+  the whole closure again. `dispatch` is unchanged and still saves one aggregate at a time.
+- New optional `EventStore` methods `append_batch` and `transaction_scope`, with defaults, so custom
+  stores keep compiling (a transaction on them fails with `EventStoreError::Unsupported`). Helpers for
+  them: `event_store::{BatchAppendError, TransactionScope, validate_batch}` and
+  `integrity::signing_fingerprint`.
+- PostgreSQL: losing a race while a publication cursor is first written is now a `Transient` error,
+  which is retried, instead of a `DatabaseError`.
+- `AuditError` and `EventBusError` implement `Clone`.
+- New guide "Several aggregates in one transaction" in docs/command-bus.md, and ADR 0007.
+
 ### Signing the actor
 
 ### Append-only events table

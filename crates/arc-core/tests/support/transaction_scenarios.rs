@@ -855,6 +855,45 @@ pub async fn crash_before_delivery_is_relayed<B: Backend>(db: B) {
     }
 }
 
+/// The second request is refused after the first one was written inside the transaction: its
+/// events, snapshot and new publication cursor go with it, and the store does not remember a
+/// cursor that was never saved.
+pub async fn a_refused_batch_leaves_no_rows<B: Backend>(db: B) {
+    if !B::SQL {
+        return;
+    }
+    let store = db.store().await;
+    let first = |id| {
+        let events = vec![moved("Ledger", "l", 1, id)];
+        let mut request = request("Ledger", "l", events, true);
+        request.snapshot = Some(Snapshot::new("l", "Ledger", 1, json!({"revision": 1})));
+        request
+    };
+    let mut stale = request(
+        "Account",
+        "a",
+        vec![moved("Account", "a", 6, Uuid::new_v4())],
+        true,
+    );
+    stale.version_check = VersionCheck::Expected(5);
+    let error = store
+        .append_batch(vec![first(Uuid::new_v4()), stale])
+        .await
+        .unwrap_err();
+    assert_eq!(error.index, 1);
+    assert!(
+        matches!(error.source, EventStoreError::ConcurrencyConflict { .. }),
+        "{error:?}"
+    );
+    for table in ["events", "snapshots", "event_publication_cursors"] {
+        assert_eq!(db.count(table).await, 0, "{table}");
+    }
+    let id = Uuid::new_v4();
+    store.append_request(first(id)).await.unwrap();
+    let pending = store.pending_publications("Ledger", 10).await.unwrap();
+    assert_eq!(pending.iter().map(|e| e.event_id).collect::<Vec<_>>(), [id]);
+}
+
 pub async fn another_database_or_key_is_refused<B: Backend>(db: B) {
     let elsewhere = B::new().await.unwrap();
     let store = db.signed_store(1).await;
@@ -1008,6 +1047,7 @@ macro_rules! all_transaction_tests {
             a_failed_durable_delivery_is_relayed,
             batch_events_are_acknowledged_by_their_own_bus,
             crash_before_delivery_is_relayed,
+            a_refused_batch_leaves_no_rows,
             another_database_or_key_is_refused,
             a_transaction_without_events_writes_nothing,
             opposite_order_transactions_all_finish,

@@ -8,7 +8,8 @@ It is intended for production deployments and multi-process Arc applications.
 ## What It Provides
 
 - `PostgresEventStore`: append-only event store with optimistic concurrency. An `event_id` that is
-  already stored fails the append with `EventStoreError::DuplicateEvent`.
+  already stored fails the append with `EventStoreError::DuplicateEvent`. Supports
+  `CommandBus::transaction`: several aggregates in one database transaction.
 - `PostgresReadModelStore`: JSONB read-model storage for projections. Event-log
   payloads use PostgreSQL `JSON` so numeric JSON text round-trips exactly for
   strict persisted-event equality.
@@ -115,7 +116,8 @@ drivers out of its `Cargo.lock`.
 Semantics:
 
 - The guard runs once per write transaction: once per `append`, `append_to` or
-  `append_to_with_publication` call regardless of event count, once per publication
+  `append_to_with_publication` call regardless of event count, once per `append_batch` (the
+  commit of a `CommandBus::transaction`, whose stores must all share one guard `Arc`), once per publication
   flush (acknowledgements are buffered and flushed in the background, or by
   `flush_publication_cursor`), and once per `save_snapshot`.
 - It is not called for empty batches, or batches rejected by audit validation or for the same
