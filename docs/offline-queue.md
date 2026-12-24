@@ -98,7 +98,8 @@ run when no screen is open. Change `app/src/main/AndroidManifest.xml`:
 ```
 
 Android blocks plain `http://`. For a development server, set `android:usesCleartextTraffic="true"`
-on `<application>` in `app/src/debug/AndroidManifest.xml`, so that only debug builds allow it.
+on `<application>` in a new file, `app/src/debug/AndroidManifest.xml`, so that only debug builds
+allow it.
 
 Add `implementation("androidx.work:work-runtime:2.9.1")` to `app/build.gradle.kts`.
 WorkManager starts the sender when there is a network, also after the app was closed. You write
@@ -357,6 +358,9 @@ UPDATE offline_queue SET state = 'rejected', reason = ?2 WHERE event_id = ?1;
 
 If the whole request fails, **keep the rows and their `event_id`s**, as the sender above does. An
 item that never gets a result is a server fault: watch for the `item not answered` log line.
+
+One limit remains: if an item makes the server answer the **whole request** with 5xx, 408 or 429, or
+not answer at all, the sender repeats the same batch and later items wait until the server is fixed.
 
 A download replaces the note's row in `server_notes`. After `PublishFailed` the read model can
 miss an accepted edit, so the download brings back an older text. Nothing is lost: an edit made on

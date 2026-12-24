@@ -731,7 +731,10 @@ impl World {
     ) -> HashSet<String> {
         let fault = failing.map_or(Fault::None, Fault::NoteFails);
         let mut skip_notes = HashSet::new();
+        let mut requests = 0;
         while !device.next_items(&skip_notes, limit).is_empty() {
+            requests += 1;
+            assert!(requests <= 1000, "the sender repeats the same items");
             let unanswered = self.send(device, &skip_notes, limit, fault, true).await;
             if !skip && !unanswered.is_empty() {
                 return unanswered; // `Result.retry()`
