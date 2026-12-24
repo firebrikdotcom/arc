@@ -642,6 +642,97 @@ backend_tests! {
     }
 }
 
+fn user_event(id: &str, sequence: i64) -> Event {
+    stamped_event("User", id, sequence, "Changed", json!({}))
+}
+
+fn is_duplicate(result: &Result<(), EventStoreError>, id: Uuid) -> bool {
+    matches!(result, Err(EventStoreError::DuplicateEvent { event_id }) if *event_id == id)
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn duplicate_event_id() {
+        with_store(true, async |store| {
+            let first = user_event("dup-a", 1);
+            let taken = first.event_id;
+            store
+                .append("dup-a", VersionCheck::New, vec![first])
+                .await
+                .unwrap();
+
+            // Another stream, after a new event; then the same stream; then one new id twice.
+            let mut copy = user_event("dup-b", 2);
+            copy.event_id = taken;
+            let other = store
+                .append("dup-b", VersionCheck::New, vec![user_event("dup-b", 1), copy])
+                .await;
+            let mut copy = user_event("dup-a", 2);
+            copy.event_id = taken;
+            let same = store
+                .append("dup-a", VersionCheck::Expected(1), vec![copy])
+                .await;
+            for result in [other, same] {
+                assert!(is_duplicate(&result, taken), "{result:?}");
+            }
+            let twice = user_event("dup-c", 1);
+            let id = twice.event_id;
+            let mut copy = user_event("dup-c", 2);
+            copy.event_id = id;
+            let repeated = store
+                .append("dup-c", VersionCheck::New, vec![twice, copy])
+                .await;
+            assert!(is_duplicate(&repeated, id), "{repeated:?}");
+            assert_eq!(store.stream_all(0).await.unwrap().len(), 1);
+        })
+        .await;
+    }
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn resend_with_stale_version_reports_duplicate() {
+        with_store(false, async |store| {
+            let sent = vec![user_event("resend", 1), user_event("resend", 2)];
+            let first = sent[0].event_id;
+            store
+                .append("resend", VersionCheck::New, sent.clone())
+                .await
+                .unwrap();
+            // A taken sequence, an invalid sequence, and a version past the stream's head.
+            for (check, events) in [
+                (VersionCheck::New, sent.clone()),
+                (VersionCheck::Auto, sent.clone()),
+                (VersionCheck::Expected(5), {
+                    let mut event = user_event("resend", 6);
+                    event.event_id = first;
+                    vec![event]
+                }),
+            ] {
+                let result = store.append("resend", check, events).await;
+                assert!(is_duplicate(&result, first), "{check:?}: {result:?}");
+            }
+            // New ids with the old version are still a conflict.
+            let stale = store
+                .append("resend", VersionCheck::New, vec![user_event("resend", 1)])
+                .await;
+            assert!(
+                matches!(
+                    stale,
+                    Err(EventStoreError::ConcurrencyConflict {
+                        expected: 0,
+                        actual: 2,
+                        ..
+                    })
+                ),
+                "{stale:?}"
+            );
+            assert_eq!(store.stream_all(0).await.unwrap().len(), 2);
+        })
+        .await;
+    }
+}
+
 backend_tests! {
     #[tokio::test]
     async fn test_invalid_sequence() {

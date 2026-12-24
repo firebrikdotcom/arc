@@ -8,7 +8,8 @@ storage adapters. It has no web framework or database dependency.
 ## What It Provides
 
 - `Event`: immutable domain event envelope with audit metadata.
-- `EventStore`: append/load/stream/snapshot persistence trait.
+- `EventStore`: append/load/stream/snapshot persistence trait. An append with an `event_id` that is
+  already stored fails with `EventStoreError::DuplicateEvent`, so a client can resend safely.
 - `EventBus`: publish/subscribe trait plus in-process implementations.
 - `Aggregate`: command handling and state reconstruction contract.
 - `CommandBus`: load aggregate, handle command, append events, publish events.

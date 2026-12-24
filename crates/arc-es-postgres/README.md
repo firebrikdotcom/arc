@@ -7,7 +7,8 @@ It is intended for production deployments and multi-process Arc applications.
 
 ## What It Provides
 
-- `PostgresEventStore`: append-only event store with optimistic concurrency.
+- `PostgresEventStore`: append-only event store with optimistic concurrency. An `event_id` that is
+  already stored fails the append with `EventStoreError::DuplicateEvent`.
 - `PostgresReadModelStore`: JSONB read-model storage for projections. Event-log
   payloads use PostgreSQL `JSON` so numeric JSON text round-trips exactly for
   strict persisted-event equality.
@@ -121,14 +122,15 @@ Semantics:
   `append_to_with_publication` call regardless of event count, once per publication
   flush (acknowledgements are buffered and flushed in the background, or by
   `flush_publication_cursor`), and once per `save_snapshot`.
-- It is not called for empty batches or batches rejected by audit validation (no
-  transaction is opened), for reads, or for `initialize_schema`.
+- It is not called for empty batches, or batches rejected by audit validation or for the same
+  `event_id` twice (no transaction is opened), for reads, or for `initialize_schema`.
   `PostgresReadModelStore` is not guarded.
 - It runs right after `BEGIN` and `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` on the write's own connection (every write transaction is READ COMMITTED whatever `default_transaction_isolation` says). Locks it takes are
   held until Arc commits or rolls back, and anything it writes commits or rolls back with
   the write.
 - On `Err` nothing is persisted and the guard's error is returned unchanged. A guard
-  failure takes precedence over `ConcurrencyConflict` and `InvalidSequence`.
+  failure takes precedence over `ConcurrencyConflict` and `InvalidSequence`, and over the
+  `DuplicateEvent` of an id that is already stored.
 - With a guard installed, publication acknowledgements and snapshot saves run in an
   explicit transaction (guard, statement, commit) rather than one auto-commit statement.
 - A guard must not commit, roll back, issue `SET TRANSACTION`, or leave session state

@@ -84,6 +84,24 @@ void the upgrade promise.
 
 ### Duplicate events
 
+`EventStoreError` has a new variant, `DuplicateEvent { event_id }`: the append carries an event id
+that is already stored. No database change is needed.
+
+- A `match` on `EventStoreError` without a `_` arm needs a new one:
+
+  ```rust
+  EventStoreError::DuplicateEvent { event_id } => { /* already stored: compare, then answer */ }
+  ```
+
+- Code that recognised a repeated id by a `DatabaseError` and its text, or by a
+  `ConcurrencyConflict` after sending the same event again, should match `DuplicateEvent`.
+- Tests that append one `Event` value twice (a clone keeps its `event_id`) now get
+  `DuplicateEvent`, also from `InMemoryEventStore`: create a new event for the second append.
+- A custom `EventStore` should return it too; `arc_core::event_store::first_repeated_id` finds an
+  id repeated inside one batch.
+
+To let clients send a request again safely, see [Safe retries](command-bus.md#safe-retries).
+
 ### Several aggregates in one transaction
 
 ### Signing the actor

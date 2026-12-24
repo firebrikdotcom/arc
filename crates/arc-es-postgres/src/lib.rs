@@ -3,8 +3,8 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    validate_audit_batch, EventStore, EventStoreError, EventStoreResult, ProjectionRead,
-    VersionCheck,
+    first_repeated_id, validate_audit_batch, EventStore, EventStoreError, EventStoreResult,
+    ProjectionRead, VersionCheck,
 };
 use arc_core::integrity::{
     open_sealed_snapshot, seal_snapshot, EventSignature, HmacSha256Chain, IntegrityChain,
@@ -525,11 +525,49 @@ const EVENTS_STREAM_SEQUENCE_KEY: &str = "events_aggregate_type_aggregate_id_seq
 
 /// Whether `error` is a unique violation (SQLSTATE 23505) of
 /// [`EVENTS_STREAM_SEQUENCE_KEY`]. Other unique violations (for example a
-/// duplicate `event_id`) are not concurrency conflicts.
+/// [duplicate `event_id`](is_duplicate_event_id)) are not concurrency conflicts.
 fn is_stream_sequence_conflict(error: &sqlx::Error) -> bool {
     error.as_database_error().is_some_and(|db| {
         db.code().as_deref() == Some("23505") && db.constraint() == Some(EVENTS_STREAM_SEQUENCE_KEY)
     })
+}
+
+/// The name PostgreSQL gives the `event_id` column's inline `UNIQUE` in [`EVENTS_SCHEMA`].
+const EVENTS_EVENT_ID_KEY: &str = "events_event_id_key";
+
+/// Whether `error` is a unique violation (SQLSTATE 23505) of [`EVENTS_EVENT_ID_KEY`]: the
+/// inserted event's id is already stored.
+fn is_duplicate_event_id(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some("23505") && db.constraint() == Some(EVENTS_EVENT_ID_KEY)
+    })
+}
+
+/// [`EventStoreError::DuplicateEvent`] for the first of `events` whose id is stored, else
+/// `error`: a duplicate wins over a version conflict, because a client that resends a request
+/// usually resends its old expected version too. When the lookup itself fails, its error is
+/// returned: nobody can tell then whether the events are stored.
+async fn duplicate_or(
+    executor: impl sqlx::PgExecutor<'_>,
+    events: &[Event],
+    error: EventStoreError,
+) -> EventStoreError {
+    let ids: Vec<String> = events.iter().map(|e| e.event_id.to_string()).collect();
+    let stored =
+        sqlx::query_scalar::<_, String>("SELECT event_id FROM events WHERE event_id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(executor)
+            .await;
+    match stored {
+        Ok(stored) => events
+            .iter()
+            .map(|event| event.event_id)
+            .find(|id| stored.contains(&id.to_string()))
+            .map_or(error, |event_id| EventStoreError::DuplicateEvent {
+                event_id,
+            }),
+        Err(lookup) => sqlx_error(lookup),
+    }
 }
 
 /// Forward migration for databases created before event payloads retained JSON
@@ -700,7 +738,8 @@ impl EventRow {
 /// - once per `save_snapshot` call.
 ///
 /// It is **not** called for an empty append batch, for a batch rejected by
-/// audit-metadata validation (both return before any transaction is opened),
+/// audit-metadata validation or because it has one `event_id` twice (these return
+/// before any transaction is opened),
 /// for any read (`load*`, `stream_all`, `get_*version`, `pending_publications`,
 /// `load_snapshot*`), or for `initialize_schema`.
 ///
@@ -713,8 +752,9 @@ impl EventRow {
 /// - locks the guard takes are held until Arc commits or rolls back the write;
 /// - anything the guard writes commits or rolls back together with the write;
 /// - a guard failure takes precedence over
-///   [`EventStoreError::ConcurrencyConflict`] and
-///   [`EventStoreError::InvalidSequence`], which are detected later.
+///   [`EventStoreError::ConcurrencyConflict`],
+///   [`EventStoreError::InvalidSequence`] and the
+///   [`EventStoreError::DuplicateEvent`] of a stored id, which are detected later.
 ///
 /// When `check` returns `Err`, Arc rolls the transaction back, persists
 /// nothing, and returns the guard's error to the caller unchanged.
@@ -837,6 +877,9 @@ impl PostgresEventStore {
 
         // Defense-in-depth: reject any event with invalid audit before touching the DB.
         validate_audit_batch(aggregate_id, &new_events)?;
+        if let Some(event_id) = first_repeated_id(&new_events) {
+            return Err(EventStoreError::DuplicateEvent { event_id });
+        }
 
         let mut tx = self.begin_write().await?;
         let mut inserted_ids: Vec<(Uuid, i64)> = Vec::new();
@@ -855,21 +898,23 @@ impl PostgresEventStore {
 
         if let Some(expected) = version_check.version() {
             if current_version != expected {
-                return Err(EventStoreError::ConcurrencyConflict {
+                let conflict = EventStoreError::ConcurrencyConflict {
                     aggregate_id: aggregate_id.to_string(),
                     expected,
                     actual: current_version,
-                });
+                };
+                return Err(duplicate_or(&mut *tx, &new_events, conflict).await);
             }
         }
 
         for (expected_sequence, event) in (current_version + 1..).zip(new_events.iter()) {
             if event.sequence != expected_sequence {
-                return Err(EventStoreError::InvalidSequence {
+                let invalid = EventStoreError::InvalidSequence {
                     aggregate_id: aggregate_id.to_string(),
                     expected: expected_sequence,
                     actual: event.sequence,
-                });
+                };
+                return Err(duplicate_or(&mut *tx, &new_events, invalid).await);
             }
         }
 
@@ -945,6 +990,12 @@ impl PostgresEventStore {
                 Ok(Some(row)) => Some(row),
                 Ok(None) => None,
                 Err(error) if is_stream_sequence_conflict(&error) => None,
+                Err(error) if is_duplicate_event_id(&error) => {
+                    let _ = tx.rollback().await;
+                    return Err(EventStoreError::DuplicateEvent {
+                        event_id: event.event_id,
+                    });
+                }
                 Err(error) => return Err(sqlx_error(error)),
             };
             let Some(row) = won else {
@@ -955,11 +1006,14 @@ impl PostgresEventStore {
                     // Best effort: the conflicting row proves the head is at least one
                     // past the version this writer read.
                     .unwrap_or(current_version + 1);
-                return Err(EventStoreError::ConcurrencyConflict {
+                let conflict = EventStoreError::ConcurrencyConflict {
                     aggregate_id: aggregate_id.to_string(),
                     expected: version_check.version().unwrap_or(current_version),
                     actual,
-                });
+                };
+                // The winner may be the same request, sent twice. Asked after the rollback:
+                // inside it, this append's own earlier rows would look stored.
+                return Err(duplicate_or(self.pool(), &new_events, conflict).await);
             };
             if queue_publication {
                 // The event is pending because it sits after its type's cursor; nothing is
@@ -5334,27 +5388,247 @@ mod tests {
         }
     }
 
-    // Other unique violations keep their Database mapping.
+    fn user_event(id: &str, sequence: i64) -> Event {
+        stamped_event("User", id, sequence, "Changed", json!({}))
+    }
+
+    fn with_id(mut event: Event, event_id: Uuid) -> Event {
+        event.event_id = event_id;
+        event
+    }
+
+    fn is_duplicate(result: &EventStoreResult<()>, id: Uuid) -> bool {
+        matches!(result, Err(EventStoreError::DuplicateEvent { event_id }) if *event_id == id)
+    }
+
+    // The `event_id` column is unique across streams.
     #[tokio::test]
     #[serial_test::serial]
-    async fn test_live_duplicate_event_id_stays_database_error() {
+    async fn test_live_duplicate_event_id_reports_duplicate_event() {
         let Some(store) = setup_test_store().await else {
             return;
         };
-        let first = stamped_event("User", "dup-a", 1, "Created", json!({}));
-        let mut duplicate = stamped_event("User", "dup-b", 1, "Created", json!({}));
-        duplicate.event_id = first.event_id;
+        let first = user_event("dup-a", 1);
+        let taken = first.event_id;
         store
             .append("dup-a", VersionCheck::New, vec![first])
             .await
             .unwrap();
-        let error = store
-            .append("dup-b", VersionCheck::New, vec![duplicate])
+
+        let copy = with_id(user_event("dup-b", 1), taken);
+        let other_stream = store.append("dup-b", VersionCheck::New, vec![copy]).await;
+        let copy = with_id(user_event("dup-a", 2), taken);
+        let same_stream = store
+            .append("dup-a", VersionCheck::Expected(1), vec![copy])
+            .await;
+        for result in [other_stream, same_stream] {
+            assert!(is_duplicate(&result, taken), "{result:?}");
+        }
+        assert_eq!(count_rows(store.pool(), "events").await, 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_duplicate_in_batch_stores_nothing() {
+        use arc_core::event_store::AppendRequest;
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let request = |sequence: i64, events: Vec<Event>| AppendRequest {
+            aggregate_type: "User",
+            aggregate_id: "batch",
+            version_check: VersionCheck::Expected(sequence),
+            snapshot: Some(Snapshot::new(
+                "batch",
+                "User",
+                sequence + events.len() as i64,
+                json!({}),
+            )),
+            events,
+            queue_publication: true,
+        };
+        let first = user_event("batch", 1);
+        let taken = first.event_id;
+        store.append_request(request(0, vec![first])).await.unwrap();
+        let cursor =
+            sqlx::query_scalar::<_, i64>("SELECT last_event_id FROM event_publication_cursors")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+
+        // New event first, stored id second; and one new id twice.
+        let copy = with_id(user_event("batch", 3), taken);
+        let stored = store
+            .append_request(request(1, vec![user_event("batch", 2), copy]))
+            .await;
+        assert!(is_duplicate(&stored, taken), "{stored:?}");
+        let twice = user_event("batch", 2);
+        let copy = with_id(user_event("batch", 3), twice.event_id);
+        let id = twice.event_id;
+        let repeated = store.append_request(request(1, vec![twice, copy])).await;
+        assert!(is_duplicate(&repeated, id), "{repeated:?}");
+
+        assert_eq!(count_rows(store.pool(), "events").await, 1);
+        let cursor_after =
+            sqlx::query_scalar::<_, i64>("SELECT last_event_id FROM event_publication_cursors")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(cursor_after, cursor);
+        assert_eq!(
+            store.pending_publications("User", 10).await.unwrap().len(),
+            1
+        );
+        let snapshot = store.load_snapshot_for("User", "batch").await.unwrap();
+        assert_eq!(snapshot.unwrap().version, 1);
+
+        // The stream goes on from where it was.
+        store
+            .append_request(request(1, vec![user_event("batch", 2)]))
             .await
-            .unwrap_err();
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_resend_with_stale_version_reports_duplicate() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let sent = vec![user_event("resend", 1), user_event("resend", 2)];
+        let (first, second) = (sent[0].event_id, sent[1].event_id);
+        store
+            .append("resend", VersionCheck::New, sent.clone())
+            .await
+            .unwrap();
+
+        // The same request again (a conflict), and with `Auto` (an invalid sequence).
+        for check in [VersionCheck::New, VersionCheck::Auto] {
+            let result = store.append("resend", check, sent.clone()).await;
+            assert!(is_duplicate(&result, first), "{check:?}: {result:?}");
+        }
+        // The first stored id in batch order, not in stored order.
+        let batch = vec![
+            user_event("resend", 1),
+            with_id(user_event("resend", 2), second),
+            with_id(user_event("resend", 3), first),
+        ];
+        let result = store.append("resend", VersionCheck::New, batch).await;
+        assert!(is_duplicate(&result, second), "{result:?}");
+        assert_eq!(count_rows(store.pool(), "events").await, 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_stale_version_with_new_ids_stays_conflict() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        store
+            .append("stale", VersionCheck::New, vec![user_event("stale", 1)])
+            .await
+            .unwrap();
+        let stale = store
+            .append("stale", VersionCheck::New, vec![user_event("stale", 1)])
+            .await;
         assert!(
-            matches!(error, EventStoreError::DatabaseError { .. }),
-            "unexpected error: {error:?}"
+            matches!(
+                stale,
+                Err(EventStoreError::ConcurrencyConflict {
+                    expected: 0,
+                    actual: 1,
+                    ..
+                })
+            ),
+            "{stale:?}"
+        );
+        let gap = store
+            .append(
+                "stale",
+                VersionCheck::Expected(1),
+                vec![user_event("stale", 3)],
+            )
+            .await;
+        assert!(
+            matches!(
+                gap,
+                Err(EventStoreError::InvalidSequence {
+                    expected: 2,
+                    actual: 3,
+                    ..
+                })
+            ),
+            "{gap:?}"
+        );
+    }
+
+    // The same request sent twice at once: one is stored, the other hears that it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn test_live_simultaneous_duplicate_requests_store_one() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        for round in 0..20 {
+            let id = format!("twice-{round}");
+            let event = user_event(&id, 1);
+            let send = || {
+                let (store, id, event) = (store.clone(), id.clone(), event.clone());
+                tokio::spawn(async move { store.append(&id, VersionCheck::New, vec![event]).await })
+            };
+            let (one, two) = (send(), send());
+            let results = [one.await.unwrap(), two.await.unwrap()];
+            assert_eq!(
+                results.iter().filter(|r| r.is_ok()).count(),
+                1,
+                "{results:?}"
+            );
+            assert!(
+                results.iter().any(|r| is_duplicate(r, event.event_id)),
+                "{results:?}"
+            );
+        }
+    }
+
+    // Only the `event_id` constraint is a duplicate event.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_other_unique_violations_are_not_duplicate_events() {
+        let Some((store, schema)) = isolated_store("other_unique").await else {
+            return;
+        };
+        store.initialize_schema().await.unwrap();
+        sqlx::query("CREATE UNIQUE INDEX one_per_type ON events (event_type)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store
+            .append("a", VersionCheck::New, vec![user_event("a", 1)])
+            .await
+            .unwrap();
+        let result = store
+            .append("b", VersionCheck::New, vec![user_event("b", 1)])
+            .await;
+        drop_isolated_schema(&store, &schema).await;
+        assert!(
+            matches!(result, Err(EventStoreError::DatabaseError { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_closed_pool_stays_database_error() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        store.pool().close().await;
+        let result = store
+            .append("closed", VersionCheck::New, vec![user_event("closed", 1)])
+            .await;
+        assert!(
+            matches!(result, Err(EventStoreError::DatabaseError { .. })),
+            "{result:?}"
         );
     }
 
