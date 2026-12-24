@@ -27,7 +27,7 @@ async-trait.workspace = true
 thiserror.workspace = true
 
 # Async runtime
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync"] }
 
 # Logging
 tracing.workspace = true

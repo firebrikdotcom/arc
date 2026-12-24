@@ -183,6 +183,46 @@ impl CommandBusError {
         }
     }
 
+    /// The same error again, for a transaction that both returns it to its closure and keeps
+    /// it (`std::io::Error` cannot be cloned).
+    pub(crate) fn replica(&self) -> Self {
+        match self {
+            Self::LoadFailed {
+                aggregate_id,
+                source,
+            } => Self::LoadFailed {
+                aggregate_id: aggregate_id.clone(),
+                source: source.replica(),
+            },
+            Self::HandleFailed {
+                aggregate_id,
+                message,
+            } => Self::handle_failed(aggregate_id, message),
+            Self::AppendFailed {
+                aggregate_id,
+                source,
+            } => Self::AppendFailed {
+                aggregate_id: aggregate_id.clone(),
+                source: source.replica(),
+            },
+            Self::PublishFailed {
+                aggregate_id,
+                source,
+            } => Self::PublishFailed {
+                aggregate_id: aggregate_id.clone(),
+                source: source.clone(),
+            },
+            Self::InvalidAudit {
+                aggregate_id,
+                source,
+            } => Self::InvalidAudit {
+                aggregate_id: aggregate_id.clone(),
+                source: source.clone(),
+            },
+            Self::Other { message } => Self::other(message),
+        }
+    }
+
     /// Whether the command failed only because the database lost a race (a transient store
     /// error while loading or appending), so dispatching it again can succeed. A
     /// [`EventStoreError::ConcurrencyConflict`] is never transient.
@@ -289,6 +329,11 @@ impl<A: Aggregate> CommandBus<A> {
     pub fn with_retry_guard(mut self, guard: fn() -> bool) -> Self {
         self.retry_guard = Some(guard);
         self
+    }
+
+    /// Whether the event store and the retry guard let a command run again now.
+    pub(crate) fn retry_allowed(&self) -> bool {
+        self.outlet.event_store.retry_allowed() && self.retry_guard.is_none_or(|allowed| allowed())
     }
 
     /// The retry policy for transient database errors.
@@ -435,13 +480,11 @@ impl<A: Aggregate> CommandBus<A> {
             return self.dispatch_once(command, context).await;
         }
         let aggregate_id = command.aggregate_id().to_string();
-        let guard = self.retry_guard;
-        let store = &self.outlet.event_store;
         self.retry_policy
             .run(
                 A::aggregate_type(),
                 &aggregate_id,
-                || store.retry_allowed() && guard.is_none_or(|allowed| allowed()),
+                || self.retry_allowed(),
                 || self.dispatch_once(command.clone(), context.clone()),
             )
             .await

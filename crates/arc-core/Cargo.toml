@@ -42,3 +42,7 @@ tracing-subscriber.workspace = true
 [[test]]
 name = "projection_checkpoints"
 required-features = ["test-utils"]
+
+[[test]]
+name = "command_transactions"
+required-features = ["test-utils"]

@@ -13,12 +13,12 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::{
-    first_repeated_id, validate_audit_batch, AppendRequest, BatchAppendError, EventStore,
-    EventStoreError, EventStoreResult, ProjectionRead, VersionCheck,
+    first_repeated_id, validate_audit_batch, validate_batch, AppendRequest, BatchAppendError,
+    EventStore, EventStoreError, EventStoreResult, ProjectionRead, TransactionScope, VersionCheck,
 };
 use arc_core::integrity::{
-    open_sealed_snapshot, seal_snapshot, EventSignature, HmacSha256Chain, IntegrityChain,
-    IntegrityError,
+    open_sealed_snapshot, seal_snapshot, signing_fingerprint, EventSignature, HmacSha256Chain,
+    IntegrityChain, IntegrityError,
 };
 use arc_core::publication::{
     FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
@@ -402,6 +402,10 @@ impl SqliteEventStore {
                 |conn| {
                     let mut inserted = Vec::with_capacity(requests.len());
                     for index in 0..requests.len() {
+                        if requests[index].events.is_empty() {
+                            inserted.push(Vec::new());
+                            continue;
+                        }
                         inserted.push(
                             append_in(conn, integrity.as_deref(), &requests[index..], seed)
                                 .map_err(|error| BatchAppendError {
@@ -1400,6 +1404,42 @@ impl EventStore for SqliteEventStore {
     /// Events, publication markers, and the snapshot commit in one transaction.
     async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
         self.append_internal(request).await
+    }
+
+    /// Every request in one `BEGIN IMMEDIATE` transaction, snapshots included. The transaction
+    /// holds SQLite's write lock from its start, so two of them never wait for each other in a
+    /// circle.
+    async fn append_batch(&self, requests: Vec<AppendRequest<'_>>) -> Result<(), BatchAppendError> {
+        validate_batch(&requests)?;
+        if requests.iter().all(|request| request.events.is_empty()) {
+            return Ok(());
+        }
+        // The ids are not remembered in this store's ledger: each type's own command bus
+        // acknowledges them, through its own store, which finds them in `events`. For the same
+        // reason the ledger cannot say that a type has its cursor (only the type's relay would
+        // notice a missing one), so every transaction makes sure of it.
+        let requests = requests.into_iter().map(OwnedAppend::from).collect();
+        self.write_appends(requests, true).await.map(drop)
+    }
+
+    async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
+        let (gate, pool) = (self.gate.clone(), self.pool.clone());
+        let file = tokio::task::spawn_blocking(move || gate.file_identity(&pool))
+            .await
+            .map_err(|e| EventStoreError::other(format!("Task join error: {}", e)))?
+            .map_err(database_error)?;
+        // A database in memory belongs to its pool.
+        let database = match file {
+            Some(file) => format!("file:{file:x}"),
+            None => format!("memory:{:p}", Arc::as_ptr(&self.pool)),
+        };
+        let signing = match &self.integrity {
+            Some(integrity) => signing_fingerprint(integrity.chain.as_ref(), &integrity.key_id)?,
+            None => String::new(),
+        };
+        Ok(Some(TransactionScope::new(format!(
+            "sqlite|{database}|{signing}"
+        ))))
     }
 
     /// Buffers the acknowledgements in memory and schedules a batched background flush.
