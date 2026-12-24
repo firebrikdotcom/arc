@@ -89,64 +89,129 @@ is too late: the row is gone.
 
 ## 2. Send when the connection returns
 
-A generated app has no network permission. Add this line to
-`app/src/main/AndroidManifest.xml`, above `<application>`:
+A generated app has no network permission and no `Application` class. The sender needs both: it can
+run when no screen is open. Change `app/src/main/AndroidManifest.xml`:
 
 ```xml
 <uses-permission android:name="android.permission.INTERNET" />
+<application android:name=".NotesApp" ...> <!-- add the name, keep the rest -->
 ```
 
-Add `implementation("androidx.work:work-runtime-ktx:2.9.1")` to `app/build.gradle.kts`.
-WorkManager starts the sender when there is a network, also after the app was closed. The unique
-name allows one sender at a time. Call `sendQueueSoon` after each save, when the app starts and
-after sign-in.
+Android blocks plain `http://`. For a development server, set `android:usesCleartextTraffic="true"`
+on `<application>` in `app/src/debug/AndroidManifest.xml`, so that only debug builds allow it.
+
+Add `implementation("androidx.work:work-runtime:2.9.1")` to `app/build.gradle.kts`.
+WorkManager starts the sender when there is a network, also after the app was closed. You write
+`ArcNoteSync`, which calls your Rust functions and your HTTP client. It runs on a background
+thread, so it may block; call `suspend` functions inside `runBlocking`.
 
 ```kotlin
+import android.app.Application
+import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class NotesApp : Application() {
+    val sync: NoteSync by lazy { ArcNoteSync(this) }
+}
+
+class Session(val userId: String, val token: String)
+class QueuedItem(
+    val eventId: String, val noteId: String, val seenEventId: String?,
+    val text: String, val writtenAtDeviceMs: Long,
+)
+class Answer(val status: Int, val body: String)
+
+interface NoteSync {
+    /** The user id and the token, read together. Null: signed out. */
+    fun currentSession(): Session?
+    /** Runs "next items to send". */
+    fun nextItems(userId: String, skipNotes: Set<String>, limit: Int): List<QueuedItem>
+    /** Set a connect and a read timeout: without them one dead connection blocks the queue. */
+    @Throws(IOException::class)
+    fun sendQueue(token: String, items: List<QueuedItem>): Answer
+    /** Section 4. Returns the event ids it wrote a result for. Null: the body is not our JSON. */
+    fun saveResults(body: String): Set<String>?
+    fun reject(eventId: String, reason: String)
+    /** False: failed, try again later. */
+    fun downloadNotes(session: Session): Boolean
+    fun askToSignIn()
+    fun reportSendProblem(status: Int, eventId: String)
+}
+
 fun sendQueueSoon(context: Context) {
     val request = OneTimeWorkRequestBuilder<SendQueueWorker>()
         .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+        .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
         .build()
-    // Not KEEP: it would drop a request made just as the running sender finishes.
+    // REPLACE: a sender that waits for its next retry must not hold up this one.
     WorkManager.getInstance(context)
-        .enqueueUniqueWork("send-queue", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+        .enqueueUniqueWork("send-queue", ExistingWorkPolicy.REPLACE, request)
 }
 
-class SendQueueWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result {
-        val app = applicationContext as NotesApp // your Application class
-        // The user id and the token are read together, once. Signed out: the rows wait.
-        val session = app.currentSession() ?: return Result.success()
+class SendQueueWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    // One sender at a time: a replaced sender first finishes the request it is in.
+    override fun doWork(): Result = synchronized(SendQueueWorker::class.java) { sendAll() }
+
+    private fun sendAll(): Result {
+        val sync = (applicationContext as NotesApp).sync
+        val session = sync.currentSession() ?: return Result.success() // the rows wait
+        val skipNotes = mutableSetOf<String>() // no result in this run
         var limit = 50
         while (true) {
-            val items = app.queue.nextItems(session.userId, limit)
+            if (isStopped) return Result.retry() // replaced, or the network is gone
+            val items = sync.nextItems(session.userId, skipNotes, limit)
             if (items.isEmpty()) break
             val answer = try {
-                app.server.sendQueue(session.token, items)
+                sync.sendQueue(session.token, items)
             } catch (e: IOException) {
                 return Result.retry()
             }
             when (answer.status) {
-                // `saveResults` returns how many of these items got a result.
-                200 -> if (app.queue.saveResults(answer.results) < items.size) return Result.retry()
+                200 -> {
+                    // Not our JSON, such as a Wi-Fi login page: every row stays.
+                    val saved = sync.saveResults(answer.body) ?: return Result.retry()
+                    items.filter { it.eventId !in saved }.forEach { skipNotes += it.noteId }
+                }
                 // Every row stays. Sign-in calls `sendQueueSoon`.
-                401 -> { app.askToSignIn(); return Result.success() }
-                // Too large: send fewer items.
+                401 -> { sync.askToSignIn(); return Result.success() }
+                408, 429 -> return Result.retry()
                 413 -> if (items.size > 1) limit = items.size / 2
-                       else app.queue.reject(items[0].eventId, "too large to send")
-                408, 429, in 500..599 -> return Result.retry()
-                // 400, 422 and other 4xx: the app and the server do not match. The rows stay.
-                else -> { app.reportSendProblem(answer.status); return Result.success() }
+                       else sync.reject(items[0].eventId, "too large to send")
+                // Refused as a whole: go on one by one, to find the item that causes it.
+                in 400..499 -> if (items.size > 1) limit = 1 else {
+                    sync.reportSendProblem(answer.status, items[0].eventId)
+                    skipNotes += items[0].noteId
+                }
+                else -> return Result.retry()
             }
         }
         // After sending, never during it: an older copy would hide what was just saved.
-        return if (app.downloadNotes(session)) Result.success() else Result.retry()
+        val downloaded = sync.downloadNotes(session)
+        return if (downloaded && skipNotes.isEmpty()) Result.success() else Result.retry()
     }
 }
 ```
 
+Call `sendQueueSoon` after each save, after sign-in and in `MainActivity.onStart`. Do not call it
+in `Application.onCreate`: that also runs when Android starts the sender, and would replace it.
+
+**The longest delay.** With a network, each of these calls sends at once, or as soon as the
+request that is already running ends. If nobody opens the app, the wait between tries grows by
+30 seconds each time: about 22 minutes after 8 hours of failures, and never more than 5 hours.
+Android can add its own delay to background work (Doze, battery saver, an app that is rarely used).
+
 `?1` is the user id of that session. Never send one user's rows with another user's token: the
-server would save them under the wrong name.
+server would save them under the wrong name. `?2` is a JSON array of the `skipNotes` ids: one
+note that the server cannot answer must not hold up the others.
 
 ```sql
 -- next items to send
@@ -155,8 +220,9 @@ FROM offline_queue
 WHERE user_id = ?1
   AND note_id NOT IN (
       SELECT note_id FROM offline_queue WHERE user_id = ?1 AND state = 'rejected')
+  AND note_id NOT IN (SELECT value FROM json_each(?2))
 ORDER BY device_seq
-LIMIT ?2;
+LIMIT ?3;
 ```
 
 Send them to one route, for example `POST /api/queue`:
@@ -254,7 +320,9 @@ Your route takes the user from the token, never from the body. It limits the num
 ```
 
 - Your read model must give the device each note's text and last `event_id` together.
-- Every event of the note must set `last_event_id`, also events from your website.
+- Every event of the note must set `last_event_id`, also events from your website. The website's
+  edit form must send back the id it was opened with, as `seen_event_id`, and the server must
+  check it too. If not, the website replaces offline edits that nobody saw.
 - If you add `last_event_id` to an aggregate that already exists, raise its
   `SNAPSHOT_REVISION`.
 - If one command makes several events, put the item's `event_id` on the **last** one and derive
@@ -267,7 +335,7 @@ Your route takes the user from the token, never from the body. It limits the num
 | `accepted` | Saved now | updates its copy and removes the row |
 | `duplicate` | An earlier send saved it: same id, content and user | the same |
 | `rejected` | It can never be saved as it is | keeps the row and shows the reason |
-| no result | The server failed on this note | keeps the row and sends it again |
+| no result | The server failed on this note | keeps the row, sends other notes, tries again later |
 
 Write all results of an answer in one transaction, in order. For `accepted` and `duplicate`
 run both statements. The first one leaves the copy alone if a newer one was downloaded.
@@ -287,11 +355,13 @@ DELETE FROM offline_queue WHERE event_id = ?1;
 UPDATE offline_queue SET state = 'rejected', reason = ?2 WHERE event_id = ?1;
 ```
 
-If the whole request fails (a timeout, 401, 413, 5xx), **keep all rows and their `event_id`s**. The
-sender above shows what to do for each status. An item that never gets a result is a server
-fault: watch for the `item not answered` log line.
+If the whole request fails, **keep the rows and their `event_id`s**, as the sender above does. An
+item that never gets a result is a server fault: watch for the `item not answered` log line.
 
-A download replaces the note's row in `server_notes`.
+A download replaces the note's row in `server_notes`. After `PublishFailed` the read model can
+miss an accepted edit, so the download brings back an older text. Nothing is lost: an edit made on
+that text is `rejected`, and the user decides (section 5). On the server, bring the read model up to
+date with `projection_engine.sync_all()`, then let the app download again.
 
 ## 5. When two devices disagree
 
@@ -319,7 +389,7 @@ A device clock can be wrong by years. Never use it to order edits or to choose a
 `device_seq` on the device and the order of saving on the server. The time of the server's event
 is when the server saved it. For the time of the work, `written_at_device_ms - clock_offset_ms`
 (`clock_offset_ms` is `device_now_ms` minus the server's clock) is an estimate. It is wrong if
-the clock was changed between saving and sending.
+the clock was changed in between.
 
 ## Decisions for your app
 
@@ -333,10 +403,9 @@ the clock was changed between saving and sending.
 ## Test your app
 
 - [ ] Kill the app during a send, and stop the server in the middle of a batch.
+- [ ] Make the server fail on one note, and answer 200 with an HTML page.
 - [ ] Lose an answer, download, edit again, and change the same note on a second device.
-- [ ] Reject an edit while a later edit of the same note waits.
 - [ ] Sign out with unsent work and sign in as another user.
-- [ ] Set the device clock one day ahead and one year behind.
 
-The tested file runs this page's Rust and SQL together with random faults. The Kotlin is an
-example to adapt.
+The tested file runs this page's Rust and SQL together with random faults. Arc's tests do not run
+the Kotlin.

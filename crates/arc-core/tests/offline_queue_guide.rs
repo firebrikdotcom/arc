@@ -242,7 +242,7 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Nullable, Text};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const NOTES: [&str; 2] = [
     "8d9c0f4e-1b55-4c2a-9a0e-3f6f1c2b7d10",
@@ -429,16 +429,32 @@ async fn bad_items_are_rejected_and_do_not_block_the_batch() {
     assert_eq!(results[4].answer, Answer::Accepted);
 }
 
-/// Fails every access to the first note, like a damaged stream does.
-struct BrokenNote(InMemoryEventStore);
+/// The note that the server cannot read or change at the moment, shared with the test.
+type Damaged = Arc<Mutex<Option<&'static str>>>;
 
-fn check(note_id: &str) -> EventStoreResult<()> {
-    if note_id == NOTES[0] {
-        return Err(EventStoreError::DatabaseError {
-            message: "damaged".to_string(),
-        });
+/// Fails every access to the damaged note, like a damaged stream does.
+struct BrokenNote {
+    store: InMemoryEventStore,
+    damaged: Damaged,
+}
+
+impl BrokenNote {
+    fn check(&self, note_id: &str) -> EventStoreResult<()> {
+        if *self.damaged.lock().unwrap() == Some(note_id) {
+            return Err(EventStoreError::DatabaseError {
+                message: "damaged".to_string(),
+            });
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+fn bus_with(damaged: Damaged) -> CommandBus<Note> {
+    let store = InMemoryEventStore::new();
+    CommandBus::new(
+        Box::new(BrokenNote { store, damaged }),
+        Box::new(InProcessEventBus::new()),
+    )
 }
 
 #[async_trait]
@@ -449,32 +465,29 @@ impl EventStore for BrokenNote {
         version: VersionCheck,
         events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        check(id)?;
-        self.0.append(id, version, events).await
+        self.check(id)?;
+        self.store.append(id, version, events).await
     }
     async fn load(&self, id: &str) -> EventStoreResult<Vec<Event>> {
-        check(id)?;
-        self.0.load(id).await
+        self.check(id)?;
+        self.store.load(id).await
     }
     async fn load_from(&self, id: &str, from: i64) -> EventStoreResult<Vec<Event>> {
-        check(id)?;
-        self.0.load_from(id, from).await
+        self.check(id)?;
+        self.store.load_from(id, from).await
     }
     async fn stream_all(&self, from: i64) -> EventStoreResult<Vec<Event>> {
-        self.0.stream_all(from).await
+        self.store.stream_all(from).await
     }
     async fn get_version(&self, id: &str) -> EventStoreResult<i64> {
-        check(id)?;
-        self.0.get_version(id).await
+        self.check(id)?;
+        self.store.get_version(id).await
     }
 }
 
 #[tokio::test]
 async fn a_server_failure_gives_no_answer_for_that_note_only() {
-    let bus = CommandBus::<Note>::new(
-        Box::new(BrokenNote(InMemoryEventStore::new())),
-        Box::new(InProcessEventBus::new()),
-    );
+    let bus = bus_with(Arc::new(Mutex::new(Some(NOTES[0]))));
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let items = [
         item(NOTES[0], a, None, "fails"),
@@ -561,11 +574,15 @@ enum Fault {
     AnswerLost,
     /// The app was killed while it wrote the results.
     KilledWritingResults,
+    /// The server cannot read or change this note.
+    NoteFails(usize),
 }
 
 struct World {
     rule: Rule,
     server: CommandBus<Note>,
+    /// The note that the server cannot answer. Set only while it handles a request.
+    damaged: Damaged,
     /// The text that the author of each text was looking at.
     shown_to_author: HashMap<String, Option<String>>,
     /// Texts that the user gave up after a rejection.
@@ -634,9 +651,10 @@ impl Device {
         event_id
     }
 
-    fn next_items(&mut self, limit: i64) -> Vec<Queued> {
+    fn next_items(&mut self, skip_notes: &HashSet<String>, limit: i64) -> Vec<Queued> {
         diesel::sql_query(sql("next items to send"))
             .bind::<Text, _>(self.user)
+            .bind::<Text, _>(json!(skip_notes).to_string())
             .bind::<BigInt, _>(limit)
             .load(&mut self.db)
             .unwrap()
@@ -645,9 +663,11 @@ impl Device {
 
 impl World {
     fn new(rule: Rule) -> Self {
+        let damaged = Damaged::default();
         Self {
             rule,
-            server: bus(),
+            server: bus_with(damaged.clone()),
+            damaged,
             shown_to_author: HashMap::new(),
             given_up: HashSet::new(),
             claimed: HashMap::new(),
@@ -699,16 +719,46 @@ impl World {
         }
     }
 
-    /// Sends one batch. The old rule sends one item at a time, because the version it
-    /// claims is turned into the id of the change with that version just before sending.
-    async fn send(&mut self, device: &mut Device, limit: i64, fault: Fault, may_edit: bool) {
+    /// One run of the page's sender, with a server that fails on one note. Returns the notes
+    /// that got no result. `skip` is false for the sender that the page had before: it asked
+    /// for the oldest rows again.
+    async fn run(
+        &mut self,
+        device: &mut Device,
+        limit: i64,
+        failing: Option<usize>,
+        skip: bool,
+    ) -> HashSet<String> {
+        let fault = failing.map_or(Fault::None, Fault::NoteFails);
+        let mut skip_notes = HashSet::new();
+        while !device.next_items(&skip_notes, limit).is_empty() {
+            let unanswered = self.send(device, &skip_notes, limit, fault, true).await;
+            if !skip && !unanswered.is_empty() {
+                return unanswered; // `Result.retry()`
+            }
+            skip_notes.extend(unanswered);
+        }
+        skip_notes
+    }
+
+    /// Sends one batch and returns the notes that got no result. The old rule sends one item
+    /// at a time, because the version it claims is turned into the id of the change with that
+    /// version just before sending.
+    async fn send(
+        &mut self,
+        device: &mut Device,
+        skip_notes: &HashSet<String>,
+        limit: i64,
+        fault: Fault,
+        may_edit: bool,
+    ) -> HashSet<String> {
         let limit = if self.rule == Rule::CountedVersion {
             1
         } else {
             limit
         };
         let mut items = Vec::new();
-        for row in device.next_items(limit) {
+        for row in device.next_items(skip_notes, limit) {
             let mut seen = row.seen_event_id;
             if self.rule == Rule::CountedVersion {
                 let stream = stored(&self.server, &row.note_id).await;
@@ -731,10 +781,20 @@ impl World {
         if let Fault::ServerStopped(after) = fault {
             items.truncate(after);
         }
-        let results = save_batch(&self.server, device.user, |_: &str| may_edit, 0, &items).await;
-        if matches!(fault, Fault::ServerStopped(_) | Fault::AnswerLost) {
-            return;
+        if let Fault::NoteFails(note) = fault {
+            *self.damaged.lock().unwrap() = Some(NOTES[note]);
         }
+        let results = save_batch(&self.server, device.user, |_: &str| may_edit, 0, &items).await;
+        *self.damaged.lock().unwrap() = None;
+        if matches!(fault, Fault::ServerStopped(_) | Fault::AnswerLost) {
+            return HashSet::new();
+        }
+        let answered: HashSet<_> = results.iter().map(|result| &result.event_id).collect();
+        let unanswered = items
+            .iter()
+            .filter(|item| !answered.contains(&item["event_id"]))
+            .map(|item| item["note_id"].as_str().unwrap().to_string())
+            .collect();
         device.db.batch_execute("BEGIN IMMEDIATE").unwrap();
         for result in &results {
             let event_id = result.event_id.as_str().unwrap();
@@ -764,6 +824,7 @@ impl World {
         let killed = fault == Fault::KilledWritingResults;
         let end = if killed { "ROLLBACK" } else { "COMMIT" };
         device.db.batch_execute(end).unwrap();
+        unanswered
     }
 
     /// The user settles each rejected note: writes a new text after seeing the server's
@@ -874,7 +935,8 @@ struct Totals {
     rejections: usize,
 }
 
-/// Random work with random faults, then a good connection until every queue is empty.
+/// Random work with random faults. Then a good connection until every queue is empty, first
+/// with a server that still fails on one note: that note must not hold up the other one.
 async fn simulate(rule: Rule, seed: u64, device_count: usize) -> Totals {
     const USERS: [&str; 2] = ["ana", "ben"];
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -890,10 +952,11 @@ async fn simulate(rule: Rule, seed: u64, device_count: usize) -> Totals {
             }
             6 => world.download(device).await,
             7..=8 => {
-                let fault = match random.below(5) {
+                let fault = match random.below(6) {
                     0 => Fault::ServerStopped(random.below(3)),
                     1 => Fault::AnswerLost,
                     2 => Fault::KilledWritingResults,
+                    3 => Fault::NoteFails(random.below(2)),
                     _ => Fault::None,
                 };
                 if fault == Fault::KilledWritingResults {
@@ -901,7 +964,8 @@ async fn simulate(rule: Rule, seed: u64, device_count: usize) -> Totals {
                 }
                 let limit = 1 + random.below(3) as i64;
                 let may_edit = alone || random.below(8) != 0;
-                world.send(device, limit, fault, may_edit).await;
+                let none = HashSet::new();
+                world.send(device, &none, limit, fault, may_edit).await;
             }
             // The app is killed, or another user signs in on this device.
             9 => {
@@ -928,12 +992,18 @@ async fn simulate(rule: Rule, seed: u64, device_count: usize) -> Totals {
     for device in &mut devices {
         for user in USERS {
             device.user = user;
+            let failing = random.below(2);
+            let unanswered = world
+                .run(device, 1 + failing as i64, Some(failing), true)
+                .await;
+            assert!(unanswered.iter().all(|note_id| note_id == NOTES[failing]));
+            assert!(device.next_items(&unanswered, 50).is_empty());
             for _ in 0..100 {
                 if device.unsent() == 0 {
                     break;
                 }
                 world.settle(device, None).await;
-                world.send(device, 50, Fault::None, true).await;
+                world.run(device, 50, None, true).await;
             }
             totals.unsent += device.unsent();
         }
@@ -981,14 +1051,16 @@ async fn lost_answer(rule: Rule) -> usize {
     let mut world = World::new(rule);
     let (mut phone, mut tablet) = (Device::new("ana"), Device::new("ana"));
     world.edit(&mut phone, 0, "phone 1").await;
-    world.send(&mut phone, 50, Fault::AnswerLost, true).await;
+    world
+        .send(&mut phone, &HashSet::new(), 50, Fault::AnswerLost, true)
+        .await;
     world.download(&mut phone).await;
     world.edit(&mut phone, 0, "phone 2").await;
     world.download(&mut tablet).await;
     world.edit(&mut tablet, 0, "tablet").await;
-    world.send(&mut tablet, 50, Fault::None, true).await;
+    world.run(&mut tablet, 50, None, true).await;
     for _ in 0..2 {
-        world.send(&mut phone, 50, Fault::None, true).await;
+        world.run(&mut phone, 50, None, true).await;
     }
     world.silent_overwrites().await
 }
@@ -998,17 +1070,23 @@ async fn rejection_with_later_edit(rule: Rule) -> usize {
     let mut world = World::new(rule);
     let (mut phone, mut tablet) = (Device::new("ana"), Device::new("ana"));
     world.edit(&mut phone, 0, "start").await;
-    world.send(&mut phone, 50, Fault::None, true).await;
+    world.run(&mut phone, 50, None, true).await;
     world.download(&mut phone).await;
     world.download(&mut tablet).await;
     world.edit(&mut tablet, 0, "tablet").await;
-    world.send(&mut tablet, 50, Fault::None, true).await;
+    world.run(&mut tablet, 50, None, true).await;
     world.edit(&mut phone, 0, "phone 1").await;
     world.edit(&mut phone, 0, "phone 2").await;
-    world.send(&mut phone, 1, Fault::None, true).await;
-    assert_eq!(phone.next_items(50).len(), 0, "the later edit is held");
+    world
+        .send(&mut phone, &HashSet::new(), 1, Fault::None, true)
+        .await;
+    assert_eq!(
+        phone.next_items(&HashSet::new(), 50).len(),
+        0,
+        "the later edit is held"
+    );
     world.settle(&mut phone, None).await;
-    world.send(&mut phone, 50, Fault::None, true).await;
+    world.run(&mut phone, 50, None, true).await;
     world.silent_overwrites().await
 }
 
@@ -1027,7 +1105,54 @@ fn another_user_on_the_device_sees_and_sends_only_their_own_rows() {
     device.user = "ben";
     device.open(0);
     assert!(device.screen.take().unwrap().1.is_none());
-    assert!(device.next_items(50).is_empty());
+    assert!(device.next_items(&HashSet::new(), 50).is_empty());
     device.user = "ana";
-    assert_eq!(device.next_items(50).len(), 1);
+    assert_eq!(device.next_items(&HashSet::new(), 50).len(), 1);
+}
+
+/// 55 waiting edits of a note that the server cannot answer, then one edit of another note.
+async fn healthy_note_is_sent(skip: bool) -> bool {
+    let mut world = World::new(Rule::SeenChange);
+    let mut phone = Device::new("ana");
+    for step in 0..55 {
+        world.edit(&mut phone, 0, &format!("bad {step}")).await;
+    }
+    world.edit(&mut phone, 1, "healthy").await;
+    for _ in 0..10 {
+        let unanswered = world.run(&mut phone, 50, Some(0), skip).await;
+        assert_eq!(unanswered, HashSet::from([NOTES[0].to_string()]));
+    }
+    let sent = stored(&world.server, NOTES[1]).await.len() == 1;
+    // The server is repaired: the next run sends the rest, in order and without a conflict.
+    assert!(world.run(&mut phone, 50, None, skip).await.is_empty());
+    assert_eq!((phone.unsent(), world.rejections), (0, 0));
+    assert_eq!(stored(&world.server, NOTES[0]).await.len(), 55);
+    sent
+}
+
+#[tokio::test]
+async fn a_note_without_an_answer_does_not_hold_up_other_notes() {
+    assert!(healthy_note_is_sent(true).await);
+    assert!(!healthy_note_is_sent(false).await, "the old sender");
+}
+
+/// After `PublishFailed` a download can bring back a text that is older than the saved one.
+#[tokio::test]
+async fn an_edit_on_an_older_download_is_rejected_and_overwrites_nothing() {
+    let mut world = World::new(Rule::SeenChange);
+    let mut phone = Device::new("ana");
+    world.edit(&mut phone, 0, "first").await;
+    world.run(&mut phone, 50, None, true).await;
+    let old = device_copy(&mut phone, 0).unwrap();
+    world.edit(&mut phone, 0, "second").await;
+    world.run(&mut phone, 50, None, true).await;
+    diesel::sql_query("UPDATE server_notes SET text = 'first', last_event_id = ?1")
+        .bind::<Text, _>(old)
+        .execute(&mut phone.db)
+        .unwrap();
+    world.edit(&mut phone, 0, "on the older text").await;
+    world.run(&mut phone, 50, None, true).await;
+    assert_eq!((world.rejections, phone.unsent()), (1, 1));
+    assert_eq!(world.silent_overwrites().await, 0);
+    assert_eq!(stored(&world.server, NOTES[0]).await.len(), 2);
 }
