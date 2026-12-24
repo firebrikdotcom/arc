@@ -56,6 +56,11 @@ require "make benthos-config-check" .github/workflows/ci.yml "Benthos freshness 
 forbid "NATS publishing and Benthos (Redpanda Connect) event routing are still being completed" docs "obsolete routing work-in-progress claim"
 forbid "The remaining routing integration test should publish" docs "obsolete routing test claim"
 
+# Arc has no device sync: the pages a mobile developer reads first must say so.
+for page in README.md docs/android.md docs/ffi.md crates/arc-ffi/README.md; do
+  require "does not sync" "$page" "storage is local to the device"
+done
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi

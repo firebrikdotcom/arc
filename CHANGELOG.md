@@ -43,6 +43,11 @@
 
 ### Android and offline work
 
+- The documentation now says that Arc on Android stores events only on the device and does not
+  sync them with a server or another device.
+- New guide "Sending offline work" (docs/offline-queue.md): how your app can queue commands on
+  the device and send them to your server. It is application code; Arc's behavior is unchanged.
+
 ### Roles for reading and changing
 
 ### Role history

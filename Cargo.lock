@@ -599,7 +599,9 @@ name = "arc-core"
 version = "0.13.0"
 dependencies = [
  "async-trait",
+ "diesel",
  "hmac 0.12.1",
+ "libsqlite3-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",
