@@ -20,8 +20,8 @@ members = [
 # Built on its own (edition 2024, Rust 1.99, above the workspace MSRV); see its Cargo.toml.
 exclude = ["crates/arc-laravel", "crates/arc-workbench-rune"]
 
+# No shared version: each crate sets its own and is released on its own (docs/publishing-crates.md).
 [workspace.package]
-version = "0.13.1"
 edition = "2021"
 # sqlx 0.9 requires Rust 1.94.
 rust-version = "1.94"

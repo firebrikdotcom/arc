@@ -4,6 +4,8 @@ use std::{
     process::Command,
 };
 
+use crate::versions::{arc_version, is_supported};
+
 const IMPORT: &str = "// arc:plugin-imports";
 const REGISTER: &str = "        // arc:plugin-registrations";
 
@@ -69,6 +71,7 @@ pub fn add_plugin(root: PathBuf, requested: &str) -> Result<(), String> {
     if !main.contains(IMPORT) || !main.contains(REGISTER) {
         return Err("generated application lacks Arc plugin markers".into());
     }
+    check_arc_versions(&manifest, capabilities)?;
     let database = crate::scaffold::Database::of_manifest(&manifest);
     for capability in capabilities {
         let crate_name = capability.replace('-', "_");
@@ -143,6 +146,48 @@ pub fn add_plugin(root: PathBuf, requested: &str) -> Result<(), String> {
     } else {
         Err("cargo fmt failed after plugin installation".into())
     }
+}
+
+/// Refuse an application on another Arc release line: its plugins would bring a second copy of
+/// `arc-web` that the application's own one does not accept. Path and git sources are left alone.
+fn check_arc_versions(manifest: &str, capabilities: &[&str]) -> Result<(), String> {
+    let manifest: toml::Table = manifest
+        .parse()
+        .map_err(|error| format!("invalid Cargo.toml: {error}"))?;
+    let Some(dependencies) = manifest.get("dependencies").and_then(|d| d.as_table()) else {
+        return Ok(());
+    };
+    for (name, entry) in dependencies {
+        // Only what the new plugins share types with; other `arc-*` crates may be anyone's.
+        let installed = name
+            .strip_prefix("arc-")
+            .is_some_and(|name| capabilities.contains(&name));
+        if !(installed || matches!(name.as_str(), "arc-core" | "arc-web" | "arc-auth-core"))
+            || entry.get("path").is_some()
+            || entry.get("git").is_some()
+        {
+            continue;
+        }
+        let version = entry.as_str().or_else(|| entry.get("version")?.as_str());
+        if let Some(version) = version.filter(|version| !is_supported(name, version)) {
+            if version.contains([',', '<', '>', '*']) {
+                return Err(format!(
+                    "this command can't tell which release line `{name} = \"{version}\"` is on. \
+                     No files were changed. If it is the line of {0}, write it as one version: \
+                     `{name} = \"{0}\"`.",
+                    arc_version(name)
+                ));
+            }
+            return Err(format!(
+                "this application uses {name} {version}, but this CLI installs plugins for {name} {}. \
+                 No files were changed. Upgrade the application's arc-* crates together \
+                 (https://github.com/firebrikdotcom/arc/blob/master/docs/upgrading.md), or install \
+                 the arc-web-cli release that matches the application.",
+                arc_version(name)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn remove_duplicate_registration(mut source: String, marker: &str) -> String {
@@ -228,7 +273,7 @@ fn dependency(package: &str, database: crate::scaffold::Database) -> String {
     } else {
         ""
     };
-    let version = env!("CARGO_PKG_VERSION");
+    let version = arc_version(package);
     match std::env::var("ARC_CLI_TEST_LOCAL_ROOT") {
         Ok(root) => format!("{package} = {{ path = \"{root}/crates/{package}\"{features} }}"),
         Err(_) if features.is_empty() => format!("{package} = \"{version}\""),
@@ -254,6 +299,15 @@ mod tests {
             database: crate::scaffold::Database::Sqlite,
         })
         .unwrap();
+        let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+        let (manifest, main) = (read("Cargo.toml"), read("src/main.rs"));
+        let older = manifest.replace(arc_version("arc-web"), "0.1.0");
+        fs::write(root.join("Cargo.toml"), &older).unwrap();
+        let refused = add_plugin(root.clone(), "auth-db-session").unwrap_err();
+        assert!(refused.contains("arc-web 0.1.0"), "{refused}");
+        assert_eq!((read("Cargo.toml"), read("src/main.rs")), (older, main));
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+
         add_plugin(root.clone(), "auth-db-session").unwrap();
         add_plugin(root.clone(), "auth-db-session").unwrap();
         let ui = fs::read_to_string(root.join("src/ui.rs")).unwrap();
@@ -282,14 +336,41 @@ mod tests {
         ));
         assert!(!main.contains("database/database.sqlite"));
         let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-        assert!(manifest.contains(&format!("arc-auth-db = \"{}\"", env!("CARGO_PKG_VERSION"))));
+        assert!(manifest.contains(&format!("arc-auth-db = \"{}\"", arc_version("arc-auth-db"))));
         fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn plugins_are_refused_for_another_arc_release_line() {
+        let check =
+            |line: &str| check_arc_versions(&format!("[dependencies]\n{line}\n"), &["auth-db"]);
+        let web = arc_version("arc-web");
+        for accepted in [
+            format!("arc-web = \"{web}\""),
+            format!("arc-web = {{ version = \"{web}\", features = [\"postgres\"] }}"),
+            "arc-web = { path = \"../arc-web\", version = \"0.1.0\" }".into(),
+            // Someone else's crate, and a plugin that is not being installed.
+            "arc-auth-oidc = \"0.1\"".into(),
+            "arc-auth-jwt = \"0.1.0\"".into(),
+        ] {
+            assert_eq!(check(&accepted), Ok(()), "{accepted}");
+        }
+        for (refused, reason) in [
+            ("arc-web = \"0.1.0\"", "arc-web 0.1.0"),
+            ("arc-web = { version = \"0.99\" }", "arc-web 0.99"),
+            ("arc-auth-db = \"0.99.0\"", "arc-auth-db 0.99.0"),
+            ("arc-web = \">=0.1, <0.2\"", "write it as one version"),
+        ] {
+            let error = check(refused).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(error.contains("No files were changed"), "{error}");
+        }
     }
 
     #[test]
     fn auth_db_in_a_postgres_application_enables_the_postgres_feature() {
         use crate::scaffold::Database;
-        let version = env!("CARGO_PKG_VERSION");
+        let version = arc_version("arc-auth-db");
         assert_eq!(
             dependency("arc-auth-db", Database::Postgres),
             format!("arc-auth-db = {{ version = \"{version}\", features = [\"postgres\"] }}")
@@ -300,7 +381,7 @@ mod tests {
         );
         assert_eq!(
             dependency("arc-auth-session", Database::Postgres),
-            format!("arc-auth-session = \"{version}\"")
+            format!("arc-auth-session = \"{}\"", arc_version("arc-auth-session"))
         );
         let destination =
             std::env::temp_dir().join(format!("arc-plugin-pg-test-{}", std::process::id()));

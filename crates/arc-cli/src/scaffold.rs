@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ARC_VERSION: &str = env!("CARGO_PKG_VERSION");
+use crate::versions::arc_version;
 
 pub struct NewProject {
     pub name: String,
@@ -282,7 +282,8 @@ fn render(template: &str, project: &NewProject) -> String {
     let rendered = rendered
         .replace("{{project-name}}", &project.name)
         .replace("{{crate-name}}", &project.name.replace('-', "_"))
-        .replace("{{arc-version}}", ARC_VERSION)
+        .replace("{{arc-core-version}}", arc_version("arc-core"))
+        .replace("{{arc-web-version}}", arc_version("arc-web"))
         .replace(
             "// {{ui-module}}\n",
             if project.ui { "mod ui;\n" } else { "" },
@@ -303,15 +304,18 @@ fn render(template: &str, project: &NewProject) -> String {
     match std::env::var("ARC_CLI_TEST_LOCAL_ROOT") {
         Ok(root) => rendered
             .replace(
-                &format!("arc-core = \"{ARC_VERSION}\""),
+                &format!("arc-core = \"{}\"", arc_version("arc-core")),
                 &format!("arc-core = {{ path = \"{root}/crates/arc-core\" }}"),
             )
             .replace(
-                &format!("arc-web = \"{ARC_VERSION}\""),
+                &format!("arc-web = \"{}\"", arc_version("arc-web")),
                 &format!("arc-web = {{ path = \"{root}/crates/arc-web\" }}"),
             )
             .replace(
-                &format!("arc-web = {{ version = \"{ARC_VERSION}\", features"),
+                &format!(
+                    "arc-web = {{ version = \"{}\", features",
+                    arc_version("arc-web")
+                ),
                 &format!("arc-web = {{ path = \"{root}/crates/arc-web\", features"),
             ),
         Err(_) => rendered,
@@ -335,8 +339,8 @@ fn render_database(template: &str, database: Database, crate_name: &str) -> Stri
                 "    let mut connection = PgConnection::establish(&database.url)?;",
             )
             .replace(
-                "arc-web = \"{{arc-version}}\"",
-                "arc-web = { version = \"{{arc-version}}\", features = [\"postgres\"] }",
+                "arc-web = \"{{arc-web-version}}\"",
+                "arc-web = { version = \"{{arc-web-version}}\", features = [\"postgres\"] }",
             )
             .replace(
                 "diesel = { version = \"2.2\", features = [\"sqlite\", \"r2d2\"] }",
@@ -493,7 +497,7 @@ mod tests {
         );
         assert!(fs::read_to_string(root.join("Cargo.toml"))
             .unwrap()
-            .contains(&format!("arc-web = \"{ARC_VERSION}\"")));
+            .contains(&format!("arc-web = \"{}\"", arc_version("arc-web"))));
         fs::remove_dir_all(destination).unwrap();
     }
 
@@ -608,7 +612,8 @@ mod tests {
         let root =
             create_project(&project("hello-sqlite", &destination, Database::default())).unwrap();
         let manifest = read(&root, "Cargo.toml");
-        assert!(manifest.contains(&format!("arc-web = \"{ARC_VERSION}\"")));
+        assert!(manifest.contains(&format!("arc-core = \"{}\"", arc_version("arc-core"))));
+        assert!(manifest.contains(&format!("arc-web = \"{}\"", arc_version("arc-web"))));
         assert!(manifest.contains("features = [\"sqlite\", \"r2d2\"]"));
         assert_eq!(Database::of_manifest(&manifest), Database::Sqlite);
         let env = read(&root, ".env.example");
@@ -636,7 +641,8 @@ mod tests {
         let root = create_project(&project("hello-pg", &destination, Database::Postgres)).unwrap();
         let manifest = read(&root, "Cargo.toml");
         assert!(manifest.contains(&format!(
-            "arc-web = {{ version = \"{ARC_VERSION}\", features = [\"postgres\"] }}"
+            "arc-web = {{ version = \"{}\", features = [\"postgres\"] }}",
+            arc_version("arc-web")
         )));
         assert!(manifest
             .contains("diesel = { version = \"2.2\", features = [\"postgres\", \"r2d2\"] }"));

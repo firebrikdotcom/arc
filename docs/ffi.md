@@ -29,14 +29,14 @@ outside these stores.
 
 ```toml
 [dependencies]
-arc-core = "0.9.0"
-arc-stack = { version = "0.9.0", default-features = false }
-arc-ffi = { version = "0.9.0", features = ["sqlite"] }
+arc-core = "0.13.1"
+arc-stack = { version = "0.13.1", default-features = false }
+arc-ffi = { version = "0.13.1", features = ["sqlite"] }
 uniffi = { version = "=0.32.2", default-features = false }
 ```
 
-Arc crates are released in lockstep, so keep every `arc-*` dependency on the
-same version. Use matching local paths only while developing Arc itself.
+Arc crates have their own versions; a breaking release of one moves the crates
+that depend on it, so upgrade the `arc-*` dependencies together. Use matching local paths only while developing Arc itself.
 
 | Feature | Effect |
 |---|---|

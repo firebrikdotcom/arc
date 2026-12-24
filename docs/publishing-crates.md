@@ -1,37 +1,115 @@
 # Publishing Arc Crates
 
-Arc's reusable crates are published in dependency order:
+Every Arc crate has its own version and is published on its own. `scripts/crates.py` edits the
+versions, keeps dependents consistent, verifies a release and uploads it.
 
-1. `arc-core`
-2. `arc-auth-core`
-3. `arc-es-sqlite`, `arc-es-postgres`, and `arc-es-nats`
-4. `arc-stack`
-5. `arc-web` and `arc-ffi` (independent siblings)
-6. `arc-auth-db`, `arc-auth-session`, and `arc-auth-jwt`
-7. `arc-auth-admin`
-8. `arc-auth-rbac` (its packaged tests depend on `arc-auth-admin`)
-9. `arc-web-cli`
-10. `arc-laravel`, last. It is published from `crates/arc-laravel` (outside the workspace, with its own
-    lockfile, so `cargo publish -p` does not apply: run `cargo publish` inside that directory) and
-    requires `arc-core` 0.13.1 on crates.io first. Its `cargo package` verify fails until then.
-
-The storage and NATS crates depend on `arc-core` by version, with a local `path` retained for
-workspace development. Publish or make `arc-core` available in the registry before running
-`cargo publish --dry-run` for the adapter crates.
-
-## Preflight
-
-Run the package isolation gate first. It packages every reusable crate,
-compiles each packaged crate's tests, and compiles `arc-stack`, `arc-web`, and the `arc-ffi` concrete native fixture from temporary
-consumers outside the workspace:
+## Release one crate
 
 ```bash
-make publish-check
+python3 scripts/crates.py status                    # what is released, changed or pending
+python3 scripts/crates.py bump arc-es-sqlite=patch  # patch, minor, major, exact or keep
 ```
 
-This gate is required because `cargo publish --dry-run` can accidentally see
-workspace-root files that will not exist when a downstream project downloads
-the crate.
+Bump when you are ready to release, not with each change: naming a crate again before it is published
+skips a version number.
+
+Describe the release in `CHANGELOG.md` under a heading that names the crate, for example
+`## arc-es-sqlite 0.13.2 - 2027-01-15`, and merge it. Then, on the
+merged commit (run `cargo login` once on your machine):
+
+```bash
+python3 scripts/crates.py publish arc-es-sqlite            # verifies, uploads nothing
+python3 scripts/crates.py publish arc-es-sqlite --execute  # uploads and tags the commit locally
+git push origin arc-es-sqlite-v0.13.2
+```
+
+Name several crates to release them together, or pass `--pending` for every crate whose version is
+not on crates.io yet. They are published in dependency order. Uploading needs a clean tree
+and a commit that is in `origin/master`. Each crate is tagged locally just before its upload, so if
+an upload fails partway, run `publish --pending --execute` again: it continues with the crates that
+are still missing. If you had to commit a fix first, merge it; `publish` then names the leftover tag to
+delete.
+
+`--execute` repeats the verification, so expect it to compile everything again. Push at most three
+tags per `git push`, and push `vX.Y.Z` by itself: GitHub starts no workflow when more than three tags
+arrive in one push.
+
+`make crates-status` and `make crates-check` run the status and the consistency check.
+
+## What a bump changes
+
+- **A compatible release** (`patch`; from 1.0 also `minor`) moves only the crates you name. Other crates and
+  existing applications accept it as it is, through `cargo update`.
+- **A breaking release** (`minor` before 1.0) also moves every crate that depends on it, because
+  their public types include its types. The command bumps them and lists them. A crate that needs
+  it only for tests gets a patch release. A crate already waiting as a breaking release keeps its
+  number and only gets the new requirements. In practice `arc-core` moves every crate.
+- **A bumped crate requires its siblings' current versions**, the ones it is tested with. If one of
+  those is not on crates.io, `publish` stops and names it. If a sibling is bumped again before the
+  crate is published, `bump <crate>=keep` refreshes the requirements without a new version.
+- **The CLI** writes the versions in `crates/arc-cli/arc-versions.toml` into generated projects.
+  Bumping `arc-web-cli` refreshes that file. A breaking release of a crate in it bumps the CLI too.
+  After a compatible release the CLI can stay as it is: new web and Laravel projects pick up the
+  newest compatible crates. Generated Android projects pin exact versions, so they need a CLI
+  release to move.
+- The reference application (`crates/arc-app`, not published) has the CLI's version.
+- The lockfiles and the version table and examples in the docs follow.
+
+`publish` warns when:
+
+- you publish a breaking crate without its pending dependents;
+- a crate yours depends on has unreleased code. The verification compiles your crate against the
+  published version, so it fails if your crate needs the new code;
+- a crate that depends on yours has changed since its release. The warning shows how to see the
+  changes. If one was needed to follow yours, make yours a breaking release: applications may still
+  have the published dependent. No build checks this.
+
+For `arc-web-cli`, unreleased code in a crate it writes into projects is an error: nothing compiles
+its templates against the published crates, so release those crates first or together. This also
+holds for an urgent CLI fix: do not merge framework work you cannot release.
+
+`publish` compares crates with their release tags, and stops if one it needs is missing. Push every
+tag, and run `git fetch --tags` before a release.
+
+## Tags
+
+| Tag | Meaning |
+|---|---|
+| `<crate>-vX.Y.Z` | That crate's release on crates.io. `status` compares against it. |
+| `vX.Y.Z` | A release of `arc-web-cli`. Pushing it builds the CLI binaries, the GitHub release and the documentation site, which therefore shows library releases only from the next CLI release on. |
+
+Up to `v0.13.1`, a `vX.Y.Z` tag covers all crates.
+
+## Verification
+
+`publish` runs the package isolation gate, which you can also run alone:
+
+```bash
+make publish-check PUBLISH_CRATES="arc-es-sqlite"   # without PUBLISH_CRATES: every workspace crate
+```
+
+It packages the selected crates, compiles each packaged crate's tests, and compiles `arc-stack`,
+`arc-web`, and the `arc-ffi` concrete native fixture from temporary consumers outside the
+workspace when they are selected. Crates you did not select come from crates.io. This gate is
+required because `cargo publish --dry-run` can accidentally see workspace-root files that will not
+exist when a downstream project downloads the crate.
+
+`arc-laravel` is outside the workspace, with its own lockfile and Rust 1.99. `publish` handles it
+with `cargo publish` in `crates/arc-laravel`. When it is released together with a crate it needs,
+it can be verified only after that crate is on crates.io.
+
+## Adding a crate
+
+1. Add it to `members` in the root `Cargo.toml`. (Only `arc-laravel` can be published from outside the
+   workspace.)
+2. Give it its own `version`, a `description` and the license files described below.
+3. Declare sibling dependencies on one line with both `path` and `version`.
+4. Add it to both tables in [Published Packages](packages.md).
+5. If the CLI writes it into projects, add it to `crates/arc-cli/arc-versions.toml` and to the test
+   table in `crates/arc-cli/src/versions.rs`.
+
+`make crates-check` checks steps 1 and 3, the version and the version table. The first release needs
+no `bump`: run `publish <crate>`.
 
 Arc is dual licensed under MIT or Apache-2.0, set once in the workspace
 `license` field. Cargo packages only files inside a crate's directory, so each
@@ -40,76 +118,11 @@ root files; Cargo copies their contents into the archive. Give a new publishable
 crate the same two symlinks, and confirm them with
 `cargo package --list -p <crate>`.
 
-For a new lockstep version, crates.io requires each dependency to exist before
-it will package the next crate. Run the same gate and publish sequentially:
-
-```bash
-make publish-check PUBLISH_CRATES=arc-core
-cargo publish -p arc-core
-
-make publish-check PUBLISH_CRATES=arc-auth-core
-cargo publish -p arc-auth-core
-
-make publish-check PUBLISH_CRATES="arc-es-sqlite arc-es-postgres arc-es-nats"
-cargo publish -p arc-es-sqlite
-cargo publish -p arc-es-postgres
-cargo publish -p arc-es-nats
-
-make publish-check PUBLISH_CRATES=arc-stack
-cargo publish -p arc-stack
-
-make publish-check PUBLISH_CRATES=arc-ffi
-cargo publish -p arc-ffi
-
-make publish-check PUBLISH_CRATES=arc-web
-cargo publish -p arc-web
-
-make publish-check PUBLISH_CRATES="arc-auth-db arc-auth-session arc-auth-jwt"
-cargo publish -p arc-auth-db
-cargo publish -p arc-auth-session
-cargo publish -p arc-auth-jwt
-
-make publish-check PUBLISH_CRATES=arc-auth-admin
-cargo publish -p arc-auth-admin
-
-make publish-check PUBLISH_CRATES=arc-auth-rbac
-cargo publish -p arc-auth-rbac
-
-make publish-check PUBLISH_CRATES=arc-web-cli
-cargo publish -p arc-web-cli
-
-# Last. publish-check does not cover this crate; the dry run packages and builds it.
-(cd crates/arc-laravel && cargo publish --dry-run --locked && cargo publish --locked)
-```
-
-Publish in dependency order:
-
-```bash
-cargo publish -p arc-core --dry-run
-cargo publish -p arc-auth-core --dry-run
-cargo publish -p arc-es-sqlite --dry-run
-cargo publish -p arc-es-postgres --dry-run
-cargo publish -p arc-es-nats --dry-run
-cargo publish -p arc-stack --dry-run
-cargo publish -p arc-ffi --dry-run
-cargo publish -p arc-web --dry-run
-cargo publish -p arc-auth-db --dry-run
-cargo publish -p arc-auth-session --dry-run
-cargo publish -p arc-auth-jwt --dry-run
-cargo publish -p arc-auth-admin --dry-run
-cargo publish -p arc-auth-rbac --dry-run
-cargo publish -p arc-web-cli --dry-run
-```
-
-If network access is unavailable, `cargo package -p arc-core --allow-dirty --offline --no-verify`
-can still validate the `arc-core` package archive. Adapter crates need registry resolution for
-`arc-core`, so offline package checks will fail until `arc-core` is present in the local registry
-cache.
-
 ## Public API Policy
 
-All fourteen reusable workspace crates, and `arc-laravel`, are pre-1.0 and versioned in
-lockstep. Within a compatible minor release line:
+All reusable crates are pre-1.0 and versioned independently
+([ADR 0002](architecture-decisions/0002-framework-upgrade-contract.md)). Within a compatible minor
+release line:
 
 - Keep `arc-core` traits source-compatible unless there is a documented migration.
 - Treat the event envelope, `EventStore`, `ReadModelStore`, `EventBus`, `Aggregate`, and projection
@@ -121,9 +134,6 @@ lockstep. Within a compatible minor release line:
 Do not publish adapter crates with direct database-writing Benthos behavior. Benthos remains the
 routing/delivery layer; Arc-owned code owns projection writes.
 
-`arc-stack` and `arc-ffi` were first published in 0.9.0, published to crates.io with the
-other twelve packages; the release inventory is now fourteen workspace packages plus
-`arc-laravel` (since 0.12.0), which move together.
 The native adapter requires exact UniFFI 0.32.2; host binding generation is separate
 from its shipped dependencies. See [Native Adapters](ffi.md) for runtime, registry,
 feature isolation and the external Kotlin/Swift component smoke.
