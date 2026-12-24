@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`arc laravel install`** sets up `arc-laravel` in an existing Laravel for Rust 0.4 app: it adds
+  `arc-core` and `arc-laravel`, pins `laravel-rust` to `=0.4.0`, registers `ArcServiceProvider`
+  and adds optional `ARC_*` settings to `.env` and `.env.example`, commented out. Running it again
+  changes nothing. An app on another Laravel version, or with a file it can't edit safely, is
+  refused without changes. See [Arc on Laravel for Rust](docs/laravel.md#install).
+
+### Fixed
+
+- Commands that replace several files at once (`arc generate resource --ffi`) keep each file's
+  permissions.
+
 ## 0.13.0 - 2026-12-22
 
 A breaking release for `arc-laravel` apps: `arc-laravel` now requires Laravel for Rust 0.4.0

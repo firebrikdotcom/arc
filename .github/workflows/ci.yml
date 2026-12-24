@@ -175,6 +175,12 @@ jobs:
         working-directory: .
         run: scripts/test-arc-laravel-e2e.sh all --locked
 
+      # The CLI installs arc-laravel into Laravel's own 0.4.0 starter, which must then build,
+      # migrate and boot.
+      - name: Run `arc laravel install` live (SQLite + PostgreSQL)
+        working-directory: .
+        run: scripts/test-arc-laravel-install.sh all
+
       - name: Require one patched libsqlite3-sys
         run: |
           versions=$(cargo tree --locked -i libsqlite3-sys -e normal,build,dev --depth 0 | grep -o 'libsqlite3-sys v[0-9.]*' | sort -u)
