@@ -128,6 +128,8 @@
 - New type `arc_web::ProjectionEngines`: `web::Data<ProjectionEngines>` rebuilds a projection of any
   aggregate by its name. `web::Data<ProjectionEngine>` is still only the engine of the aggregate that
   was registered last.
+- On PostgreSQL, `migrate` of the sample application `arc-app` creates the two tables too when the
+  setting is on, as a server start does.
 - The projector of `arc generate resource` writes `[erased]` or `[missing]` when a forgettable name is
   gone.
 - **Breaking for code that builds or destructures an `AppendRequest`:** new field `personal`.

@@ -496,6 +496,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sqlx-core",
+ "sqlx-postgres",
  "tera",
  "thiserror 1.0.69",
  "tokio",

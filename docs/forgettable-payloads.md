@@ -49,7 +49,9 @@ nobody can use the hash to try out names until one fits.
    ```
 
    The first start creates the tables `event_personal_data` and `event_personal_erasures`. On
-   PostgreSQL, that start needs a role that may create tables. A value other than `true`, `false`, `1`
+   PostgreSQL, that start needs a role that may create tables. In this repository's sample application
+   (`arc-app`), `migrate` with the setting on creates them too, so the server's role does not need that
+   right. The `migrate` of an application made with `arc new` does not create them. A value other than `true`, `false`, `1`
    or `0` stops startup.
 3. Choose the fields, in the aggregate. The person's id must be in the event:
 

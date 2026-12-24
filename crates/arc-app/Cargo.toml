@@ -86,3 +86,6 @@ serial_test.workspace = true
 arc-core = { path = "../arc-core", features = ["test-utils"] }
 arc-es-nats = { path = "../arc-es-nats" }
 arc-web = { path = "../arc-web", features = ["test-utils"] }
+# Live Postgres test of `arc migrate` (postgres feature).
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true
