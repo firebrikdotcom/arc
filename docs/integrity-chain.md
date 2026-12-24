@@ -19,7 +19,17 @@ sig(n)   = hex( HMAC-SHA256(key, sig(n-1) || canonical(event_n)) )
 change of `actor_id`, `actor_session_id`, `source_ip`, `user_agent`,
 `timestamp_utc_us`, `causation_id` or `correlation_id` in the database goes
 unnoticed. `actor_id` can be covered with a setting, see
-[Sign the actor](#sign-the-actor); the others cannot.
+[Sign the actor](#sign-the-actor); the others cannot. The `integrity_key_id`
+column is not covered either.
+
+## What it does not detect
+
+- **Deleted newest events.** If the last events of a stream, or the whole stream,
+  are deleted, the rest still verifies.
+- **A change that nobody reads.** An event is checked when it is read. A command
+  that starts from a snapshot reads the snapshot and the events after it, so a
+  change to an older event is reported only by a read of the whole stream.
+- **Someone who has the key** can sign anything.
 
 ## API
 
@@ -61,7 +71,8 @@ EVENT_INTEGRITY_SIGN_ACTOR=true    # default: false
 ```
 
 the signatures of **new** events also cover `actor_id`. Changing it directly in
-the `events` table is then reported as a broken chain, like any other change.
+the `events` table then breaks the chain, like any other change, and is reported
+when that event is read (see [what it does not detect](#what-it-does-not-detect)).
 The setting works on SQLite, PostgreSQL and in [Laravel apps](laravel.md). It
 needs no database change. A value other than `true`, `false`, `1` or `0`, or
 `true` without a key, stops startup. In code, call `with_actor_signing(true)` on
@@ -111,8 +122,14 @@ produce a valid signature in either format.
 2. Set `EVENT_INTEGRITY_SIGN_ACTOR=true` everywhere and restart them all. While
    some still run without it, both formats are written, and both verify.
 
-In the wrong order, an older process fails to load every stream with a new event
-in it, with `Integrity validation failed: event 5 signature mismatch (aggregate_id: ...)`.
+In the wrong order, one new event is enough to stop an older process from working.
+It fails with `Integrity validation failed: event 5 signature mismatch (aggregate_id: ...)`:
+
+- it cannot load a stream with such an event in it;
+- it stops updating read models and publishing pending events, also those of other
+  streams;
+- it may not start again.
+
 Nothing is damaged: upgrade that process and it reads the events.
 
 [`bus.transaction`](command-bus.md#several-aggregates-in-one-transaction) needs

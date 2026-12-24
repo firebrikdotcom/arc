@@ -128,9 +128,10 @@ use it:
 1. Upgrade **every** process that reads the database, with the setting still off.
 2. Then set it everywhere and restart them all.
 
-An older Arc version cannot read events signed this way. Until you upgrade it, it fails with
-`Integrity validation failed: event 5 signature mismatch (aggregate_id: ...)`, although nothing is
-damaged. So after the first such event you cannot go back to an older version; turning the setting
+An older Arc version cannot read events signed this way. One such event is enough: the older process
+stops updating read models and publishing events, for every stream, and may not start again. It fails
+with `Integrity validation failed: event 5 signature mismatch (aggregate_id: ...)`. Nothing is
+damaged, and it works again once you upgrade it. So after the first such event you cannot go back to an older version; turning the setting
 off does not change that. Also read [what it costs](integrity-chain.md#sign-the-actor): a signed
 `actor_id` can never be anonymized or corrected.
 
