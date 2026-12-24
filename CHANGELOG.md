@@ -60,6 +60,15 @@
 
 ### Append-only events table
 
+- `ARC_EVENTS_APPEND_ONLY=true` makes the database refuse `UPDATE` and `DELETE` on the `events` table
+  (and `TRUNCATE` on PostgreSQL), with an error that names the setting. Off by default, for new and
+  existing apps. Turning it off removes the trigger at the next start. Saving events and Arc's own
+  schema upgrades work either way. It stops mistakes, not a database admin or the owner of the table.
+- New guide docs/append-only-events.md: how to turn it on, how to change events on purpose, and how it
+  differs from `integrity_signature`.
+- In code: `PostgresEventStore::with_append_only`, `SqliteEventStore::apply_append_only` and
+  `arc_stack::config::events_append_only`.
+
 ### Access log in PostgreSQL
 
 - `ACCESS_LOG_DRIVER=postgres` saves access log entries in one `access_log` table of the

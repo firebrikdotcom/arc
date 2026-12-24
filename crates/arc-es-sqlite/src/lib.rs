@@ -35,6 +35,7 @@ use uuid::Uuid;
 // Re-export for convenience
 pub use arc_core::{Deserialize, Serialize};
 
+mod append_only;
 mod connection;
 mod file_gate;
 

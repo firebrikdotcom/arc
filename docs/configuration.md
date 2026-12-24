@@ -202,6 +202,17 @@ Another value than `true`, `false`, `1` or `0`, or `true` without a key, stops s
 
 ## Append-only events table
 
+Off by default. Makes the database refuse to change or delete a saved event. See
+[Append-only events table](append-only-events.md) for the limits and for
+[changing events on purpose](append-only-events.md#change-events-on-purpose).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARC_EVENTS_APPEND_ONLY` | `false` | `true` refuses `UPDATE` and `DELETE` on `events` (and `TRUNCATE` on PostgreSQL) with a trigger; `false` removes the trigger at the next start |
+
+Give every process of the application the same value: the last one that starts decides. Another value
+than `true`, `false`, `1` or `0` stops startup.
+
 ## Access log
 
 Records who read sensitive data, in the handlers that call the logger. Off by default. See

@@ -26,6 +26,9 @@ It is intended for production deployments and multi-process Arc applications.
   snapshot that does not verify loads as `None`, so the command bus replays.
   Snapshots are saved after the append (the default `append_request`), not in
   the same transaction.
+- Optional append-only trigger: `with_append_only(true)` makes `initialize_schema()` install a trigger
+  that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`; `false` removes it. `arc-stack` sets it
+  from `ARC_EVENTS_APPEND_ONLY`. See `docs/append-only-events.md`.
 - Optional `WriteGuard`: an application check that runs inside every event-store
   write transaction (see [Write Guard](#write-guard)).
 

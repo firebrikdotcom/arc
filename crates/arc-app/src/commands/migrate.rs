@@ -59,11 +59,13 @@ async fn run_postgres(args: &[String]) -> io::Result<()> {
         ));
     }
 
+    let append_only = config::events_append_only()?;
     let url = config::database_url();
     info!("Initializing Postgres schema");
     let event_store = PostgresEventStore::new(&url)
         .await
-        .expect("Failed to connect Postgres event store");
+        .expect("Failed to connect Postgres event store")
+        .with_append_only(append_only);
     event_store
         .initialize_schema()
         .await

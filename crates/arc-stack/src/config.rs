@@ -374,6 +374,21 @@ pub(crate) fn event_integrity() -> io::Result<Option<(Vec<u8>, String, bool)>> {
     }
 }
 
+/// Whether the database refuses `UPDATE` and `DELETE` on `events`: `ARC_EVENTS_APPEND_ONLY`,
+/// `false` when unset. Building the stores installs or removes the trigger to match. Guide:
+/// `docs/append-only-events.md`.
+///
+/// # Errors
+///
+/// A value other than `true`, `false`, `1` or `0`.
+pub fn events_append_only() -> io::Result<bool> {
+    const NAME: &str = "ARC_EVENTS_APPEND_ONLY";
+    let value = env::var_os(NAME).map(|value| value.to_string_lossy().into_owned());
+    // The same values as every other on/off setting of the event store.
+    parse_sign_actor(NAME, value.as_deref())
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

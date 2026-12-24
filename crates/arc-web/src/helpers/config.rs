@@ -10,7 +10,7 @@ pub const DEFAULT_POOL_LIMIT: u32 = 10;
 pub const DEFAULT_USER_SNAPSHOT_INTERVAL_EVENTS: i64 = 5;
 
 pub use arc_stack::config::{
-    event_integrity_key, event_integrity_key_id, event_integrity_sign_actor,
+    event_integrity_key, event_integrity_key_id, event_integrity_sign_actor, events_append_only,
     normalize_database_url, DatabaseConfig, DatabaseDriver,
 };
 

@@ -92,4 +92,18 @@ async fn product_cannot_be_created_twice() {
 }
 ```
 
+## Reset the database between tests
+
+Give each test its own database: a new SQLite file, or a new PostgreSQL schema that you drop at the
+end. Dropping a table, a schema or a database always works.
+
+A test that empties `events` with `DELETE` or `TRUNCATE` fails when
+[`ARC_EVENTS_APPEND_ONLY`](append-only-events.md) is on, with `arc: events is append-only`. Leave the
+setting off for that database (the default), or follow
+[Change events on purpose](append-only-events.md#change-events-on-purpose).
+
+`migrate --fresh` deletes the SQLite file, so it works with the setting on.
+
+## Which level to test
+
 Prefer testing business rules at the aggregate level, projector transformations separately, and only then the complete HTTP path.

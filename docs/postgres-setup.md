@@ -99,6 +99,8 @@ several replicas at once (for example each one running `migrate`):
 - Calls take turns under a session advisory lock. A call that has to wait polls
   for the lock and logs a warning every 30 seconds, naming the session that
   holds it, until it gets it (or until `ARC_SCHEMA_LOCK_TIMEOUT_SECS` runs out).
+- With [`ARC_EVENTS_APPEND_ONLY`](append-only-events.md) on, the last step installs a trigger on
+  `events` (off: removes it). Only a change takes a lock, in attempts of at most one second.
 - The stream index `idx_events_aggregate` must be a valid index on
   `(aggregate_type, aggregate_id, sequence)`. If it is missing, still has the
   `(aggregate_id, sequence)` shape of databases created before 0.6, or is
@@ -211,5 +213,6 @@ has the expected schema.
 - **Audit Metadata**: Audit fields (who, when, from where, why) are persisted inline on each event row.
 - **Integrity Metadata**: When `EVENT_INTEGRITY_KEY` is configured, signatures and key ids are persisted inline on each event row and verified on load/stream.
 - **Upgrading to 0.10.0 with `EVENT_INTEGRITY_KEY` set**: before 0.10.0 the stores built by `arc-stack` (and so every Arc application) ignored `EVENT_INTEGRITY_KEY` on PostgreSQL and wrote unsigned events. From 0.10.0 the key is honoured, so a PostgreSQL deployment that already sets the key over that unsigned history fails appends with `IntegrityError::BrokenAt`. Before upgrading, either unset `EVENT_INTEGRITY_KEY` (keep writing unsigned events) or begin signing on a fresh event log; unsigned history is never resealed.
+- **Append-only Events (optional)**: `ARC_EVENTS_APPEND_ONLY=true` makes the database refuse `UPDATE`, `DELETE` and `TRUNCATE` on `events`. The role that installs the trigger needs the `TRIGGER` right on `events`, and must own the table to remove it. See [Append-only events table](append-only-events.md).
 - **Access Log (optional)**: `ACCESS_LOG_DRIVER=postgres` saves who read sensitive data in an `access_log` table of this database, shared by every server. Each logged read adds one write and one row, and each server opens up to four more connections. See [Access logging](access-logging.md#save-entries-in-postgres).
 - **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first query of every event-store write transaction (appends, publication acknowledgements, snapshot saves; each is READ COMMITTED whatever `default_transaction_isolation` says), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.

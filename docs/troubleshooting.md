@@ -173,6 +173,13 @@ very large log the pass still runs for a while each interval. Raise
 `ARC_PROJECTIONS_CATCH_UP_SECS` (or set `0`) so passes run less often; see
 [Periodic projection catch-up](configuration.md#periodic-projection-catch-up).
 
+## `arc: events is append-only (ARC_EVENTS_APPEND_ONLY)`
+
+A statement tried to change or delete saved events, and the application has
+[`ARC_EVENTS_APPEND_ONLY`](append-only-events.md) on. If the change is intended, follow
+[Change events on purpose](append-only-events.md#change-events-on-purpose). If a migration fails with
+this error, it runs `UPDATE events` or `DELETE FROM events`: the same steps apply.
+
 ## `ProjectionError::InitFailed`
 
 A projector's `init` (schema setup) failed. The call that needed it (startup sync, catch-up,

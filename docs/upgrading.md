@@ -147,6 +147,15 @@ For your code:
 
 ### Append-only events table
 
+Nothing changes unless you set `ARC_EVENTS_APPEND_ONLY=true`. There is no migration: Arc installs and
+removes the trigger at start. Before you turn it on:
+
+- Upgrade every process first and give them all the same value. A new process without the setting
+  removes the trigger when it starts; an older Arc version leaves it as it is.
+- Look for code, scripts and tests that run `UPDATE`, `DELETE` or `TRUNCATE` on `events`: they will
+  fail. See [Change events on purpose](append-only-events.md#change-events-on-purpose).
+- To go back to an older Arc version without the trigger, start once with the setting off first.
+
 ### Access log in PostgreSQL
 
 Nothing changes unless you set `ACCESS_LOG_DRIVER=postgres` (see

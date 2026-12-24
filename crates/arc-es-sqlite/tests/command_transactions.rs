@@ -83,6 +83,61 @@ impl Backend for Sqlite {
 
 all_transaction_tests!(Sqlite);
 
+/// The same scenarios with `ARC_EVENTS_APPEND_ONLY` on.
+mod append_only {
+    use super::*;
+
+    struct AppendOnly(Sqlite);
+
+    impl AppendOnly {
+        async fn set(&self, on: bool) {
+            self.0.store().await.apply_append_only(on).await.unwrap();
+        }
+    }
+
+    impl Backend for AppendOnly {
+        type Events = <Sqlite as Backend>::Events;
+        const SQL: bool = true;
+
+        async fn new() -> Option<Self> {
+            let db = Self(Sqlite::new().await?);
+            db.set(true).await;
+            Some(db)
+        }
+        async fn store(&self) -> Self::Events {
+            self.0.store().await
+        }
+        async fn signed_store(&self, key: u8) -> Self::Events {
+            self.0.signed_store(key).await
+        }
+        async fn actor_signed_store(&self, key: u8) -> Self::Events {
+            self.0.actor_signed_store(key).await
+        }
+        async fn read_models(&self) -> Arc<dyn ReadModelStore> {
+            self.0.read_models().await
+        }
+        async fn create_view(&self) {
+            self.0.create_view().await;
+        }
+        async fn count(&self, table: &str) -> i64 {
+            self.0.count(table).await
+        }
+        /// A scenario that changes `events` by hand turns the setting off for it, as an operator does.
+        async fn exec(&self, sql: &str) {
+            let changes_events = sql.starts_with("UPDATE events");
+            if changes_events {
+                self.set(false).await;
+            }
+            self.0.exec(sql).await;
+            if changes_events {
+                self.set(true).await;
+            }
+        }
+    }
+
+    all_transaction_tests!(AppendOnly);
+}
+
 /// Another process holds the file past the busy timeout: the whole transaction runs again
 /// until the file is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

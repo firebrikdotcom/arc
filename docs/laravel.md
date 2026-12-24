@@ -802,6 +802,9 @@ store's tables only, not `projection_checkpoints`, which belongs to the read-mod
 ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Two ways to keep Arc read
 models over events a Laravel app appends:
 
+- **An append-only `events` table.** `arc-laravel` does not read `ARC_EVENTS_APPEND_ONLY`, but works on
+  a database where an Arc process turned it on. See
+  [Append-only events table](append-only-events.md#rust-code-and-laravel-apps).
 - **An Arc process on the same database** (`arc serve` with `arc-es-sqlite` or
   `arc-es-postgres`): its startup sync and its periodic catch-up
   (`ARC_PROJECTIONS_CATCH_UP_SECS`, default 60 s) read past each aggregate's checkpoint and

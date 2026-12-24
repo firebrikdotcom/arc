@@ -68,6 +68,21 @@ Diesel is a bug — delete the Diesel call, dispatch a command. The `users`
 Diesel table is transitional and read-only for new registrations; Step 2's
 projector replaces it with `users_view`.
 
+## Migrations that change stored events
+
+An application can have `ARC_EVENTS_APPEND_ONLY` on (docs/append-only-events.md). A new SQLite migration
+that runs `UPDATE events` or `DELETE FROM events` therefore starts with:
+
+```sql
+DROP TRIGGER IF EXISTS arc_events_no_update;
+DROP TRIGGER IF EXISTS arc_events_no_delete;
+```
+
+On PostgreSQL, `initialize_schema()` puts `ALTER TABLE events DISABLE TRIGGER arc_events_append_only` and
+`ENABLE TRIGGER` around such a statement, in one transaction, when the trigger exists. The next start puts
+the SQLite triggers back. Statements that change the table itself (`ALTER`, `DROP`) need nothing.
+`crates/arc-stack/tests/migration_rules.rs` checks the SQLite files.
+
 ## HTTP error mapping
 
 All `CommandBusError` variants map to HTTP via `impl ResponseError for AppError`

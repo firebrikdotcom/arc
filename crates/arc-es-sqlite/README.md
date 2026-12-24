@@ -15,6 +15,9 @@ and single-node applications.
 - `SqliteSessionStore`: server-side JWT/session revocation store.
 - Snapshot persistence through the `EventStore` snapshot methods.
 - Optional HMAC integrity-chain enforcement for persisted events.
+- Optional append-only triggers: `apply_append_only(true)` makes the database refuse `UPDATE` and
+  `DELETE` on `events`; `false` removes them. `arc-stack` calls it with `ARC_EVENTS_APPEND_ONLY`. See
+  `docs/append-only-events.md`.
 
 ## Example
 

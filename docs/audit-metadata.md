@@ -115,6 +115,9 @@ CREATE INDEX idx_events_correlation_id ON events(correlation_id);
 ALTER TABLE events DROP COLUMN metadata;
 ```
 
+To run an `UPDATE events` of your own when `ARC_EVENTS_APPEND_ONLY` is on, follow
+[Change events on purpose](append-only-events.md#change-events-on-purpose).
+
 Why these two indices: the two queries audit reports actually run are
 **"every event by actor X"** and **"every event in request Y."** Other audit
 queries (by aggregate, by event_type, by time range) already use existing
