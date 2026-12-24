@@ -144,6 +144,28 @@ needs to send work done offline to a server.
 
 ### Roles for reading and changing
 
+`RequireRoles` allows and refuses the same requests as before until you add `with_write_roles`. Two
+things around a refusal change:
+
+- The 403 now has a body: a page for browsers, JSON for API clients. Change tests that expect an
+  empty body. To write the page yourself, see [The access denied page](ui.md#the-access-denied-page).
+- Each refusal writes a `WARN` line with target `arc_web::roles`. Expect new lines if you alert on
+  warnings.
+
+To let some roles only read, see
+[Separate roles for reading and changing](auth-plugins.md#separate-roles-for-reading-and-changing).
+Look first for `GET` routes that change data: they count as reading.
+
+`arc generate resource` is stricter. `--roles "viewer, editor"` is now refused; write
+`viewer,editor`, and check resources you generated earlier for a role that starts with a space. A
+command with `--api --roles` and no `--api-auth jwt` still generates, with a warning that the API
+routes are open.
+
+Generated `--ui` applications serve their home page at `/`, not `/home`. In an existing
+application, change `href="/home"` to `href="/"` in `resources/views/layouts/public.html`,
+`resources/views/errors/404.html` and `resources/views/errors/500.html`, unless you added a `/home`
+route.
+
 ### Role history
 
 ## Compatibility notes

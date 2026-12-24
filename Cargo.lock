@@ -565,6 +565,7 @@ name = "arc-auth-rbac"
 version = "0.13.0"
 dependencies = [
  "actix",
+ "actix-http",
  "actix-session 0.10.1",
  "actix-web",
  "arc-auth-admin",
@@ -574,9 +575,12 @@ dependencies = [
  "arc-core",
  "arc-web",
  "async-trait",
+ "diesel",
  "futures-util",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
