@@ -539,8 +539,13 @@ impl WritePermit {
     /// wait for them inside SQLite and they do not poll for the file against
     /// it. Nothing to do in WAL mode.
     pub(crate) fn exclude_readers(&self) {
+        self.exclude_readers_within(DRAIN_GRACE);
+    }
+
+    /// As [`exclude_readers`](Self::exclude_readers), with a grace of the caller's.
+    pub(crate) fn exclude_readers_within(&self, grace: Duration) {
         if let Some(held) = self.held.as_ref().filter(|held| held.readers_gated) {
-            held.gate.exclude_readers(DRAIN_GRACE);
+            held.gate.exclude_readers(grace);
         }
     }
 
