@@ -222,7 +222,15 @@ Changes made directly in the database are not recorded. To refuse administrators
 roles, set `AUTH_BLOCK_OWN_ROLE_CHANGE=true`.
 
 For the history to read well on a phone, copy the `.data-table--stack` rules from a new `--ui`
-application's `public/styles.css` into yours. Without them the table scrolls sideways.
+application's `public/styles.css` into yours. Without them the table scrolls sideways. Copy these two
+as well: the first shows role names in the letter case they are stored in (`Admin` and `admin` are
+different roles), the second wraps a long user name in the page heading
+and the breadcrumbs.
+
+```css
+.badge--verbatim { text-transform: none; }
+.page-head h1, .breadcrumbs { overflow-wrap: anywhere; }
+```
 
 ## Compatibility notes
 

@@ -126,7 +126,8 @@ All are idempotent (`IF NOT EXISTS`); `DbIdentityPlugin` setup applies them for 
 Passwords use Argon2. Arc does not impose a length rule, so local development bootstrap and CLI
 registration can use a deliberately simple password; choose a strong unique password for any
 deployed application. Emails are normalized and unique. The final active administrator cannot be
-deactivated or stripped of the `admin` role.
+deactivated or stripped of the `admin` role, also when two administrators act on each other at the
+same moment: role changes and deactivations run one at a time.
 
 ### Create a role
 
@@ -208,7 +209,8 @@ It also contributes Profile and Users navigation and the Sign out action. The ge
 owns the surrounding layout and assets. Successful profile, password, and user-management changes
 redirect to their destination with a one-time accessible success notice; invalid submissions render
 an inline error instead. A user's page shows the last 50 changes of their roles: when, who, before
-and after. A refused role change shows the reason beside the field and keeps what you typed. Admin pages supply a breadcrumb trail to the application-owned layout:
+and after. A refused role change shows the reason beside the field and keeps what you typed; reloading
+that address (`GET /admin/users/{id}/roles`) goes to the user's page. Admin pages supply a breadcrumb trail to the application-owned layout:
 the dashboard is the root, while Profile begins `Home → Profile` and user pages begin `Home → Users`.
 Each trail has linked ancestors and one `aria-current="page"` item.
 

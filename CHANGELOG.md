@@ -116,8 +116,16 @@
   roles with the new `AuthError::OwnRoleChange`.
 - The admin pages show a user's last 50 role changes. A refused role change, or a new user that
   cannot be created, now shows the reason in the form and keeps what was typed.
-- On PostgreSQL, two administrators who remove each other's `admin` role at the same moment can no
-  longer both succeed.
+- **Security fix:** the last active administrator could be lost when two administrators acted on each
+  other at the same moment: both deactivating (SQLite and PostgreSQL), one deactivating while the
+  other removed the `admin` role (both), or both removing the role (PostgreSQL). `set_active` and
+  `set_roles` now check and change one at a time, so one of the two is refused.
+- Reloading or reopening the address of a refused role change (`/admin/users/{id}/roles`) goes to the
+  user's page instead of an empty 405.
+- The user pages show role names in the letter case they are stored in, because `Admin` and `admin`
+  are different roles. Long names in page headings and breadcrumbs wrap instead of making the page
+  scroll sideways. Both need new rules in the stylesheet of an existing application; see
+  docs/upgrading.md.
 - **Behavior change:** setting the roles a user already has keeps their browser sessions.
 
 ## 0.13.0 - 2026-12-22

@@ -152,8 +152,9 @@ trait Dialect: Connection + Sized {
     /// bootstrap against concurrent setups. SQLite's `BEGIN IMMEDIATE` already
     /// does; PostgreSQL takes a transaction-level advisory lock.
     fn serialize_bootstrap(&mut self) -> QueryResult<()>;
-    /// Inside a [`Self::write_transaction`], let one role change run at a time, so each one
-    /// reads the roles the previous one left and counts the administrators that remain.
+    /// Inside a [`Self::write_transaction`], let one role change or (de)activation run at a
+    /// time, so each one reads what the previous one left and counts the administrators that
+    /// remain.
     fn serialize_role_change(&mut self) -> QueryResult<()>;
 }
 impl Dialect for SqliteConnection {
@@ -811,25 +812,21 @@ macro_rules! identity_ops {
                 id: &str,
                 active: bool,
             ) -> Result<Identity, AuthError> {
-                if !active {
-                    ensure_not_final_admin(c, id)?;
-                }
-                let changed = c
-                    .transaction::<_, diesel::result::Error, _>(|c| {
-                        let changed =
-                            sql_query(same::<C>("UPDATE users SET active=?,updated_at=? WHERE id=?"))
-                                .bind::<diesel::sql_types::Integer, _>(i32::from(active))
-                                .bind::<diesel::sql_types::BigInt, _>(now_us())
-                                .bind::<diesel::sql_types::Text, _>(id)
-                                .execute(c)?;
-                        delete_user_sessions(c, id)?;
-                        Ok(changed)
-                    })
-                    .map_err(store_error)?;
-                if changed == 0 {
-                    return Err(AuthError::NotFound);
-                }
-                get(c, id)?.ok_or(AuthError::NotFound)
+                c.write_transaction::<_, BrowserStoreError, _>(|c| {
+                    // A role change can take away the other administrator, so they share a lock.
+                    c.serialize_role_change()?;
+                    if !active {
+                        ensure_not_final_admin(c, id)?;
+                    }
+                    sql_query(same::<C>("UPDATE users SET active=?,updated_at=? WHERE id=?"))
+                        .bind::<diesel::sql_types::Integer, _>(i32::from(active))
+                        .bind::<diesel::sql_types::BigInt, _>(now_us())
+                        .bind::<diesel::sql_types::Text, _>(id)
+                        .execute(c)?;
+                    delete_user_sessions(c, id)?;
+                    Ok(get(c, id)?.ok_or(AuthError::NotFound)?)
+                })
+                .map_err(|e| e.0)
             }
             fn ensure_not_final_admin(c: &mut C, id: &str) -> Result<(), AuthError> {
                 let target = sql_query(same::<C>("SELECT COUNT(*) AS count FROM users JOIN user_roles ON users.id=user_roles.user_id JOIN roles ON roles.id=user_roles.role_id WHERE users.id=? AND users.active=1 AND roles.name='admin'"))

@@ -1,5 +1,5 @@
-//! Role changes on SQLite and PostgreSQL: what is recorded, what is refused, and that a change
-//! and its history row are saved together or not at all.
+//! Role changes and deactivations on SQLite and PostgreSQL: what is recorded, what is refused,
+//! that a change and its history row are saved together, and that one administrator stays.
 mod common;
 
 use arc_auth_core::{
@@ -431,6 +431,77 @@ async fn two_admins_demoting_each_other_leave_one(url: &str) {
     assert_unbroken(history(&store, &ada).await, &ada);
 }
 
+async fn active_admins(store: &DbIdentityStore) -> usize {
+    let users = store.list().await.unwrap();
+    let admin = |user: &&Identity| user.active && user.roles.iter().any(|role| role == "admin");
+    users.iter().filter(admin).count()
+}
+
+/// Two administrators act on each other at the same moment. `deactivate[n]` says whether the
+/// n-th of them deactivates the other or takes away the `admin` role.
+async fn one_admin_stays(url: &str, deactivate: [bool; 2]) {
+    let (store, ada) = start(url).await;
+    let eve = add(&store, "Eve", &["admin"]).await;
+    for round in 0..20 {
+        let (shared, pair) = (store.clone(), [ada.clone(), eve.clone()]);
+        let refused: Vec<_> = at_the_same_time(move |n| {
+            let (store, actor, target) = (shared.clone(), by(&pair[n]), pair[1 - n].id.clone());
+            async move {
+                if deactivate[n] {
+                    store.set_active(&target, false).await
+                } else {
+                    store.set_roles(&target, &[], &actor).await
+                }
+            }
+        })
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| error.to_string())
+        .collect();
+        assert_eq!(active_admins(&store).await, 1, "round {round}");
+        assert_eq!(refused.len(), 1, "round {round}: {refused:?}");
+        assert!(
+            refused[0].contains("final active administrator"),
+            "{refused:?}"
+        );
+        for user in [&ada, &eve] {
+            store.set_active(&user.id, true).await.unwrap();
+            store
+                .set_roles(&user.id, &list(&["admin"]), &System)
+                .await
+                .unwrap();
+        }
+    }
+}
+async fn two_admins_deactivating_each_other_leave_one(url: &str) {
+    one_admin_stays(url, [true, true]).await;
+}
+async fn a_deactivation_and_a_demotion_at_once_leave_one_admin(url: &str) {
+    one_admin_stays(url, [true, false]).await;
+}
+
+async fn a_deactivation_and_its_session_delete_are_saved_together(url: &str) {
+    let (store, ada) = start(url).await;
+    let bob = add(&store, "Bob", &["user"]).await;
+    let session = sign_in(&store, &bob).await;
+    execute(url, "ALTER TABLE browser_sessions RENAME TO away");
+    assert!(store.set_active(&bob.id, false).await.is_err());
+    execute(url, "ALTER TABLE away RENAME TO browser_sessions");
+    assert_eq!(store.get(&bob.id).await.unwrap(), Some(bob.clone()));
+    assert!(signed_in(&store, &session).await);
+    assert!(!store.set_active(&bob.id, false).await.unwrap().active);
+    assert!(store.set_active(&bob.id, true).await.unwrap().active);
+    assert!(!signed_in(&store, &session).await);
+    let error = store.set_active(&ada.id, false).await.unwrap_err();
+    assert!(error.to_string().contains("final active administrator"));
+    for active in [true, false] {
+        assert!(matches!(
+            store.set_active("nobody", active).await,
+            Err(AuthError::NotFound)
+        ));
+    }
+}
+
 on_both_databases!(
     a_change_records_who_whose_old_new_and_time,
     setup_code_is_the_system_and_an_admin_is_named,
@@ -442,6 +513,9 @@ on_both_databases!(
     history_outlives_deleted_users_and_roles,
     simultaneous_changes_leave_an_unbroken_history,
     two_admins_demoting_each_other_leave_one,
+    two_admins_deactivating_each_other_leave_one,
+    a_deactivation_and_a_demotion_at_once_leave_one_admin,
+    a_deactivation_and_its_session_delete_are_saved_together,
 );
 
 /// A server whose default isolation level would hide what the other change committed.

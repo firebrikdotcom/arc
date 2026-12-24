@@ -747,6 +747,19 @@ async fn roles_save(
         }
     }
 }
+/// A refused role change is answered at the form's own address. Reloading or reopening that
+/// address goes to the user's page.
+async fn roles_address(req: HttpRequest, session: Session) -> HttpResponse {
+    if let Err(r) = admin(&session) {
+        return *r;
+    }
+    // The path as it was sent, so an escaped id stays escaped.
+    let path = req.path();
+    let user = path.strip_suffix("/roles").unwrap_or(path);
+    HttpResponse::SeeOther()
+        .insert_header(("Location", user))
+        .finish()
+}
 #[derive(Deserialize)]
 struct ActivationForm {
     active: bool,
@@ -799,6 +812,7 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
                 .route("/{id}", web::get().to(user_detail))
                 .route("/{id}/edit", web::get().to(user_edit))
                 .route("/{id}/edit", web::post().to(user_update))
+                .route("/{id}/roles", web::get().to(roles_address))
                 .route("/{id}/roles", web::post().to(roles_save))
                 .route("/{id}/activation", web::post().to(activation)),
         );

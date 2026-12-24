@@ -314,10 +314,77 @@ async fn a_database_without_the_table_says_what_to_run(url: &str) {
     assert_eq!(store.get(&bob.id).await.unwrap(), Some(bob));
 }
 
+/// After a refusal the browser's address is the form's target, so reloading or reopening it
+/// must lead back to the user.
+async fn opening_the_roles_address_goes_to_the_user(url: &str) {
+    let (store, ada, bob) = start(url).await;
+    let path = format!("/admin/users/{}", bob.id);
+    let roles = format!("{path}/roles");
+    let mut browser = Browser::sign_in(&store, &ada).await;
+    let page = browser.get(&roles).await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    assert_eq!(page.location, path);
+    assert_eq!(browser.get(&page.location).await.status, StatusCode::OK);
+    // Whatever stands in the id stays an escaped part of the path.
+    let page = browser.get("/admin/users/a%0d%0ab%2F..%2F/roles").await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    assert_eq!(page.location, "/admin/users/a%0d%0ab%2F..%2F");
+    let page = browser.get("/admin/users/roles/roles").await;
+    assert_eq!(page.location, "/admin/users/roles");
+
+    // Someone who may not open the user's page gets the same answer here.
+    let mut user = Browser::sign_in(&store, &bob).await;
+    let mut visitor = Browser {
+        store: store.clone(),
+        key: Key::generate(),
+        cookies: Vec::new(),
+        token: String::new(),
+    };
+    let (page, address) = (user.get(&path).await, user.get(&roles).await);
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert_eq!(address.status, StatusCode::FORBIDDEN);
+    assert_eq!(address.location, "");
+    let (page, address) = (visitor.get(&path).await, visitor.get(&roles).await);
+    assert_ne!(address.location, path);
+    assert_eq!(
+        (address.status, address.location),
+        (page.status, page.location)
+    );
+}
+
+/// `Admin` and `admin` are different roles, so their badges must not be put in capitals.
+async fn role_names_keep_their_letter_case_and_long_names_wrap(url: &str) {
+    let (store, ada, bob) = start(url).await;
+    execute(url, "INSERT INTO roles (id, name) VALUES ('r2', 'Admin')");
+    store
+        .set_roles(&bob.id, &list(&["Admin"]), &RoleActor::System)
+        .await
+        .unwrap();
+    let mut browser = Browser::sign_in(&store, &ada).await;
+    let page = browser.get(&format!("/admin/users/{}", bob.id)).await;
+    let badge = |role: &str| format!("<span class=\"badge badge--verbatim\">{role}</span>");
+    // The roles now, and the newest change in the history.
+    assert_eq!(page.body.matches(&badge("Admin")).count(), 2);
+    assert!(history(&page).contains(&badge("user")));
+    let users = browser.get("/admin/users").await;
+    assert!(users.body.contains(&badge("Admin")) && users.body.contains(&badge("admin")));
+    let css = include_str!("../../arc-cli/templates/public/styles.css");
+    assert!(css.contains(".badge--verbatim { text-transform: none; }"));
+    // A long name without spaces must not make the page wider than a phone.
+    for rule in [
+        ".page-head h1 { margin-bottom: 0; overflow-wrap: anywhere;",
+        ".breadcrumbs { overflow-wrap: anywhere;",
+    ] {
+        assert!(css.contains(rule), "{rule}");
+    }
+}
+
 on_both_databases!(
     a_role_change_shows_in_the_history,
     an_unknown_role_is_shown_beside_the_field,
     a_refused_own_change_shows_the_message,
     the_history_escapes_names_and_has_a_limit_and_an_empty_state,
     a_database_without_the_table_says_what_to_run,
+    opening_the_roles_address_goes_to_the_user,
+    role_names_keep_their_letter_case_and_long_names_wrap,
 );
