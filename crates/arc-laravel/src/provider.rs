@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use arc_core::event_store::{EventStoreError, EventStoreResult};
+use arc_core::integrity::parse_sign_actor;
 use arc_core::retry::RetryPolicy;
 use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
@@ -43,6 +44,16 @@ pub struct ArcConfig {
     /// `EVENT_INTEGRITY_KEY_ID`, as `arc-stack` reads it.
     #[env("EVENT_INTEGRITY_KEY_ID")]
     pub event_integrity_key_id: Option<String>,
+
+    /// `true` makes the signatures of new events cover their `actor_id` too. Falls back to
+    /// [`event_integrity_sign_actor`](Self::event_integrity_sign_actor); both unset is off.
+    /// Fails boot without an integrity key, or when it is not true or false.
+    #[env("ARC_EVENT_INTEGRITY_SIGN_ACTOR")]
+    pub integrity_sign_actor: Option<String>,
+
+    /// `EVENT_INTEGRITY_SIGN_ACTOR`, as `arc-stack` reads it.
+    #[env("EVENT_INTEGRITY_SIGN_ACTOR")]
+    pub event_integrity_sign_actor: Option<String>,
 
     /// Milliseconds an event must age before `pending_publications` returns it, so a relay
     /// doesn't redeliver events still being delivered after their commit, after-response
@@ -168,10 +179,17 @@ impl ArcConfig {
             None => store,
         };
         let store = store.with_retry_policy(self.retry_policy()?);
-        match self.key() {
-            Some(key) => store.with_integrity_key(key.as_bytes(), self.key_id()),
-            None => Ok(store),
+        let store = match self.key() {
+            Some(key) => store.with_integrity_key(key.as_bytes(), self.key_id())?,
+            None => store,
+        };
+        let (variable, sign_actor) = self.sign_actor_setting()?;
+        if sign_actor && !store.has_integrity() {
+            return Err(EventStoreError::other(format!(
+                "{variable} needs ARC_EVENT_INTEGRITY_KEY or EVENT_INTEGRITY_KEY"
+            )));
         }
+        store.with_actor_signing(sign_actor)
     }
 
     /// The group-commit settings, or `None` when off.
@@ -267,6 +285,29 @@ impl ArcConfig {
             .unwrap_or("default")
             .to_owned()
     }
+
+    /// Whether new signatures cover the actor: `ARC_EVENT_INTEGRITY_SIGN_ACTOR`, else
+    /// `EVENT_INTEGRITY_SIGN_ACTOR`, else `false`.
+    ///
+    /// # Errors
+    ///
+    /// Fails, naming the variable, on a value that is not true or false.
+    pub fn sign_actor(&self) -> EventStoreResult<bool> {
+        self.sign_actor_setting().map(|(_, on)| on)
+    }
+
+    /// The variable in effect and its value.
+    fn sign_actor_setting(&self) -> EventStoreResult<(&'static str, bool)> {
+        let (variable, value) = match set(self.integrity_sign_actor.as_ref()) {
+            Some(value) => ("ARC_EVENT_INTEGRITY_SIGN_ACTOR", Some(value)),
+            None => (
+                "EVENT_INTEGRITY_SIGN_ACTOR",
+                set(self.event_integrity_sign_actor.as_ref()),
+            ),
+        };
+        let on = parse_sign_actor(variable, value).map_err(EventStoreError::other)?;
+        Ok((variable, on))
+    }
 }
 
 /// Registers Arc's configuration, migrations, event store and event bus.
@@ -275,7 +316,7 @@ impl ArcConfig {
 /// - `register`: adds the migrations and binds [`LaravelEventStore`] and
 ///   [`ArcLaravelEventBus`] (Laravel listeners only, with `ARC_EVENT_DELIVERY`) as
 ///   singletons. Replace the bus in `with_services` to add Arc handlers.
-/// - `boot`: fails on a malformed integrity key, `ARC_EVENT_DELIVERY`, `ARC_BUSY_RETRY_*` or
+/// - `boot`: fails on a malformed integrity key or actor signing setting, `ARC_EVENT_DELIVERY`, `ARC_BUSY_RETRY_*` or
 ///   `ARC_SCHEMA_LOCK_TIMEOUT_SECS` setting, a connection that
 ///   isn't SQLite or PostgreSQL (or whose cargo feature is off), a partially migrated database
 ///   (on PostgreSQL, unless another process is creating Arc's tables right now), `ARC_DB_CONNECTION` naming a connection other than the

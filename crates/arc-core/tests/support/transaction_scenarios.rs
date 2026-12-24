@@ -39,6 +39,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     async fn store(&self) -> Self::Events;
     /// As `store`, signing events with a key made of `key` bytes.
     async fn signed_store(&self, key: u8) -> Self::Events;
+    /// As `signed_store`, with signatures that cover the actor.
+    async fn actor_signed_store(&self, key: u8) -> Self::Events;
     async fn read_models(&self) -> Arc<dyn ReadModelStore>;
     /// Create the `balances` view.
     async fn create_view(&self);
@@ -903,6 +905,8 @@ pub async fn another_database_or_key_is_refused<B: Backend>(db: B) {
     if B::SQL {
         others.push(bus::<Ledger>(db.signed_store(2).await, &published));
         others.push(bus::<Ledger>(db.store().await, &published));
+        // The same key, but its signatures cover the actor.
+        others.push(bus::<Ledger>(db.actor_signed_store(1).await, &published));
     }
     for ledger in &others {
         let error = accounts
@@ -930,6 +934,46 @@ pub async fn another_database_or_key_is_refused<B: Backend>(db: B) {
         .await
         .unwrap();
     assert_eq!(db.count("events").await, 2);
+}
+
+/// Two buses with stores of their own that both sign the actor, in one batch.
+pub async fn a_transaction_signs_the_actor<B: Backend>(db: B) {
+    if !B::SQL {
+        return;
+    }
+    let published = Published::default();
+    let store = db.actor_signed_store(1).await;
+    let accounts = &bus::<Account>(store.clone(), &published);
+    let ledger = &bus::<Ledger>(db.actor_signed_store(1).await, &published);
+    accounts
+        .transaction(|tx| async move {
+            tx.dispatch(accounts, deposit("a", 1), ctx()).await?;
+            tx.dispatch(ledger, Record("l".into()), ctx()).await?;
+            tx.dispatch(accounts, deposit("a", 2), ctx()).await?;
+            Ok::<_, CommandBusError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.stream_all(0).await.unwrap().len(), 3);
+    for (kind, id, sequence) in [("Account", "a", 1), ("Account", "a", 2), ("Ledger", "l", 1)] {
+        let row = format!("aggregate_type = '{kind}' AND sequence = {sequence}");
+        let actor = &store.load_event(kind, id, sequence).await.unwrap().unwrap();
+        db.exec(&format!("UPDATE events SET actor_id = 'x' WHERE {row}"))
+            .await;
+        assert!(
+            matches!(
+                store.load_stream(kind, id).await,
+                Err(EventStoreError::Integrity { .. })
+            ),
+            "{row}"
+        );
+        let actor = &actor.audit.actor_id;
+        db.exec(&format!(
+            "UPDATE events SET actor_id = '{actor}' WHERE {row}"
+        ))
+        .await;
+        assert!(store.load_stream(kind, id).await.is_ok(), "{row}");
+    }
 }
 
 pub async fn a_transaction_without_events_writes_nothing<B: Backend>(db: B) {
@@ -1049,6 +1093,7 @@ macro_rules! all_transaction_tests {
             crash_before_delivery_is_relayed,
             a_refused_batch_leaves_no_rows,
             another_database_or_key_is_refused,
+            a_transaction_signs_the_actor,
             a_transaction_without_events_writes_nothing,
             opposite_order_transactions_all_finish,
         );

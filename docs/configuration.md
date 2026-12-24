@@ -188,6 +188,18 @@ never block writers.
 
 ## Sign the actor
 
+Off by default. Event signatures normally do not cover who did it. Read the
+[limits and the upgrade order](integrity-chain.md#sign-the-actor) before you turn this on: a signed
+`actor_id` can never be changed or anonymized, and older Arc versions reject the new signatures.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EVENT_INTEGRITY_KEY` | none | Secret of at least 32 bytes. Signs new events and verifies events when they are read |
+| `EVENT_INTEGRITY_KEY_ID` | `default` | Saved with each signature |
+| `EVENT_INTEGRITY_SIGN_ACTOR` | `false` | `true` makes new signatures also cover `actor_id` |
+
+Another value than `true`, `false`, `1` or `0`, or `true` without a key, stops startup.
+
 ## Append-only events table
 
 ## Access log

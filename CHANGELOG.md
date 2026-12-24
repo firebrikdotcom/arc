@@ -42,6 +42,22 @@
 
 ### Signing the actor
 
+- `EVENT_INTEGRITY_SIGN_ACTOR=true` makes the signatures of new events also cover `actor_id`, so
+  changing it directly in the `events` table is reported as a broken chain. Off by default; without
+  it, stored signatures are the same as before. Works on SQLite, PostgreSQL and in `arc-laravel`
+  (`ARC_EVENT_INTEGRITY_SIGN_ACTOR`), and in code with `with_actor_signing(true)` on the event store.
+- The costs: a signed `actor_id` can never be anonymized or corrected, the database holds two
+  signature formats, and older Arc versions reject the new signatures. **Upgrade every server first,
+  then turn it on.** See docs/integrity-chain.md.
+- The new signatures are stored as `v2:<hex>` in the same column; there is no database change. Events
+  signed before still verify, and changing the marker breaks the chain.
+- **Breaking for exhaustive matches: new variant `IntegrityError::ActorSigningUnsupported`.** A custom
+  `IntegrityChain` keeps compiling and returns it until it implements `sign_event_with_actor`.
+- **Breaking for `arc-laravel` code that builds an `ArcConfig` by hand:** two new fields,
+  `integrity_sign_actor` and `event_integrity_sign_actor`.
+- New in `arc_core::integrity`: `verify_event`, `sign_next_event`, `SignatureFormat`,
+  `EventSignature::format` and `parse_sign_actor`.
+
 ### Append-only events table
 
 ### Access log in PostgreSQL

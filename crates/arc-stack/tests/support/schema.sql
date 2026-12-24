@@ -1,0 +1,1 @@
+../../../arc-es-sqlite/tests/fixtures/schema.sql

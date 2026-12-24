@@ -91,7 +91,8 @@ CoreKey::postgres(namespace: String) -> Result<CoreKey, FfiError>
 `snapshot_policy: None` keeps the default, a snapshot every 5 events; pass
 `Some(SnapshotPolicy::Disabled)` to turn snapshots off.
 Only the driver is explicit: the SQLite event store still reads
-`EVENT_INTEGRITY_KEY` and `EVENT_INTEGRITY_KEY_ID` from the process environment.
+`EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` and
+[`EVENT_INTEGRITY_SIGN_ACTOR`](integrity-chain.md#sign-the-actor) from the process environment.
 A native host that does not set them before `build_stack` stores unsigned events.
 When `build_stack` fails it logs a fixed cause category (`event_store`,
 `read_model_store`, `event_bus` or `other`) before returning

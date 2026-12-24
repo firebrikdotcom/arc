@@ -253,6 +253,10 @@ SELECT * FROM events WHERE causation_id = 'event-uuid-123';
 - **`InProcessEventBus` subscribers receive full audit including IP/UA.**
   Handlers that log events must avoid leaking these fields to places not
   approved for this data. A `redacted_for_logging()` helper is on the roadmap.
+- **Event signatures do not cover audit metadata by default.** Someone who can
+  write to the database can change `actor_id` unnoticed. `EVENT_INTEGRITY_SIGN_ACTOR=true`
+  covers `actor_id` (not the other audit fields) for new events, but then it can
+  never be anonymized or corrected. See [Sign the actor](integrity-chain.md#sign-the-actor).
 - **The `legacy-pre-hipaa` sentinel is queryable forever.** Events written
   before Step 1 have actor `legacy-pre-hipaa` and a derived microsecond
   timestamp. They satisfy validation but are clearly distinguishable from

@@ -20,7 +20,7 @@ use arc_core::event_store::{
 };
 use arc_core::integrity::{
     EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError, open_sealed_snapshot,
-    seal_snapshot,
+    seal_snapshot, sign_next_event, signing_fingerprint, verify_event,
 };
 use arc_core::retry::RetryPolicy;
 use arc_core::snapshot::Snapshot;
@@ -208,9 +208,33 @@ pub struct LaravelEventStore {
 /// The name this store had while it only ran on SQLite.
 pub type LaravelSqliteEventStore = LaravelEventStore;
 
+#[derive(Clone)]
 struct IntegrityConfig {
     chain: Arc<dyn IntegrityChain>,
     key_id: String,
+    /// New signatures cover `actor_id` too. Reading does not depend on it: every stored
+    /// signature names its own format.
+    sign_actor: bool,
+}
+
+impl IntegrityConfig {
+    fn sign(&self, previous: &EventSignature, event: &Event) -> EventStoreResult<EventSignature> {
+        Ok(sign_next_event(
+            self.chain.as_ref(),
+            self.sign_actor,
+            previous,
+            event,
+        )?)
+    }
+
+    fn verify(
+        &self,
+        previous: &EventSignature,
+        event: &Event,
+        claimed: &EventSignature,
+    ) -> EventStoreResult<()> {
+        Ok(verify_event(self.chain.as_ref(), previous, event, claimed)?)
+    }
 }
 
 impl Default for LaravelEventStore {
@@ -372,7 +396,8 @@ impl LaravelEventStore {
         Ok(self.with_integrity_chain(Arc::new(chain), key_id))
     }
 
-    /// Sign and verify with a custom [`IntegrityChain`].
+    /// Sign and verify with a custom [`IntegrityChain`]. Replaces an earlier key or chain and its
+    /// [actor signing](Self::with_actor_signing).
     #[must_use]
     pub fn with_integrity_chain(
         mut self,
@@ -382,8 +407,41 @@ impl LaravelEventStore {
         self.integrity = Some(Arc::new(IntegrityConfig {
             chain,
             key_id: key_id.into(),
+            sign_actor: false,
         }));
         self
+    }
+
+    /// Whether the signatures of new events also cover their `actor_id` (off by default), so
+    /// that changing it in the database is reported as a broken chain. Call it after the
+    /// integrity key is set. Events stored before keep the signature they have and still
+    /// verify; a store reads both formats whatever this says. An Arc version without this method
+    /// rejects events signed this way: upgrade every process that reads the database first.
+    ///
+    /// # Errors
+    ///
+    /// When it is turned on without an integrity key, or for a custom chain that does not support it.
+    pub fn with_actor_signing(mut self, sign_actor: bool) -> EventStoreResult<Self> {
+        let Some(integrity) = &self.integrity else {
+            return if sign_actor {
+                Err(EventStoreError::other(
+                    "signing the actor needs an integrity key",
+                ))
+            } else {
+                Ok(self)
+            };
+        };
+        let integrity = IntegrityConfig {
+            sign_actor,
+            ..IntegrityConfig::clone(integrity)
+        };
+        signing_fingerprint(
+            integrity.chain.as_ref(),
+            &integrity.key_id,
+            integrity.sign_actor,
+        )?;
+        self.integrity = Some(Arc::new(integrity));
+        Ok(self)
     }
 
     /// The configured connection name, or `None` for the default connection.
@@ -624,13 +682,11 @@ impl LaravelEventStore {
                         if let Some(integrity) = integrity {
                             let mut persisted_event = event.clone();
                             persisted_event.timestamp = (record.timestamp as u64) * 1000;
-                            let signature = match integrity
-                                .chain
-                                .sign_event(&previous_signature, &persisted_event)
-                            {
-                                Ok(signature) => signature,
-                                Err(error) => return Ok(Err(error.into())),
-                            };
+                            let signature =
+                                match integrity.sign(&previous_signature, &persisted_event) {
+                                    Ok(signature) => signature,
+                                    Err(error) => return Ok(Err(error)),
+                                };
                             previous_signature = signature.clone();
                             record.integrity_signature = Some(signature.0);
                             record.integrity_key_id = Some(integrity.key_id.clone());
@@ -1756,11 +1812,8 @@ fn verify_integrity_records(
     let mut events = Vec::with_capacity(records.len());
     for record in records {
         let event = record.to_event()?;
-        let expected = integrity.chain.sign_event(&previous, &event)?;
         let claimed = record.claimed_signature(&event)?;
-        if expected != claimed {
-            return Err(broken(&event.aggregate_id, event.sequence));
-        }
+        integrity.verify(&previous, &event, &claimed)?;
         previous = claimed;
         events.push(event);
     }
@@ -2227,11 +2280,8 @@ impl EventStore for LaravelEventStore {
                     .await?
                 }
             };
-            let expected = integrity.chain.sign_event(&previous, &event)?;
             let claimed = record.claimed_signature(&event)?;
-            if expected != claimed {
-                return Err(broken(&event.aggregate_id, event.sequence));
-            }
+            integrity.verify(&previous, &event, &claimed)?;
             previous_by_stream.insert(stream, claimed);
             events.push(event);
         }

@@ -59,6 +59,10 @@ impl Backend for Sqlite {
             .await
             .unwrap()
     }
+    async fn actor_signed_store(&self, key: u8) -> SqliteEventStore {
+        let store = self.signed_store(key).await;
+        store.with_actor_signing(true).unwrap()
+    }
     async fn read_models(&self) -> Arc<dyn ReadModelStore> {
         Arc::new(SqliteReadModelStore::new(self.url()).await.unwrap())
     }

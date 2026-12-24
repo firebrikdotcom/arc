@@ -62,7 +62,7 @@ anything is written. The scope holds:
 
 - the database: on SQLite the file (or, in memory, the connection pool); on PostgreSQL the cluster,
   the server, the database and the `events` table that `search_path` finds;
-- the signing key and its id;
+- the signing key, its id, and whether signatures cover the actor;
 - on PostgreSQL the write guard. Only one store's guard runs, so another guard, or none, would mean
   that a rule is passed over.
 

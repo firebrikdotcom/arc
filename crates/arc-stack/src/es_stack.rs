@@ -102,13 +102,14 @@ async fn build_sqlite_stores(database_url: &str) -> Result<EsStores, Box<dyn std
 async fn build_sqlite_event_store(
     database_url: &str,
 ) -> Result<SqliteEventStore, Box<dyn std::error::Error>> {
-    match config::event_integrity_key() {
-        Some(key) => Ok(SqliteEventStore::new_with_integrity_key(
-            database_url,
-            key,
-            config::event_integrity_key_id(),
-        )
-        .await?),
+    match config::event_integrity()? {
+        Some((key, key_id, sign_actor)) => {
+            Ok(
+                SqliteEventStore::new_with_integrity_key(database_url, key, key_id)
+                    .await?
+                    .with_actor_signing(sign_actor)?,
+            )
+        }
         None => Ok(SqliteEventStore::new(database_url).await?),
     }
 }
@@ -122,14 +123,11 @@ async fn build_sqlite_stores(_database_url: &str) -> Result<EsStores, Box<dyn st
 async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn std::error::Error>> {
     use arc_es_postgres::{PostgresEventStore, PostgresReadModelStore};
 
-    let event_store = match config::event_integrity_key() {
-        Some(key) => {
-            PostgresEventStore::new_with_integrity_key(
-                database_url,
-                key,
-                config::event_integrity_key_id(),
-            )
-            .await?
+    let event_store = match config::event_integrity()? {
+        Some((key, key_id, sign_actor)) => {
+            PostgresEventStore::new_with_integrity_key(database_url, key, key_id)
+                .await?
+                .with_actor_signing(sign_actor)?
         }
         None => PostgresEventStore::new(database_url).await?,
     };
@@ -176,8 +174,8 @@ pub async fn build<A: Aggregate>(
 /// The caller is responsible for rebuilding projections when required.
 ///
 /// Only the driver is explicit. The SQLite and Postgres event stores still read
-/// `EVENT_INTEGRITY_KEY` and `EVENT_INTEGRITY_KEY_ID` from the process
-/// environment; when they are unset, events are stored unsigned.
+/// `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` and `EVENT_INTEGRITY_SIGN_ACTOR`
+/// from the process environment; when they are unset, events are stored unsigned.
 pub async fn build_with_driver<A: Aggregate>(
     driver: DatabaseDriver,
     database_url: &str,

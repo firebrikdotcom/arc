@@ -86,6 +86,10 @@ impl Backend for Pg {
             .await
             .unwrap()
     }
+    async fn actor_signed_store(&self, key: u8) -> PostgresEventStore {
+        let store = self.signed_store(key).await;
+        store.with_actor_signing(true).unwrap()
+    }
     async fn read_models(&self) -> Arc<dyn ReadModelStore> {
         Arc::new(PostgresReadModelStore::new(&self.url).await.unwrap())
     }
