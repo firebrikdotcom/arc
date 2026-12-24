@@ -5,27 +5,19 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/scaffold-server.sh"
 guide="$repo_root/docs/forgettable-payloads.md"
 work="$(mktemp -d)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target/scaffold-check}"
 export ARC_CLI_TEST_LOCAL_ROOT="$repo_root"
 postgres_url="${ARC_POSTGRES_TEST_DATABASE_URL:-}"
 schema="arc_forget_app_$$"
-port=39083
+port="$(free_port)"
 api="http://127.0.0.1:$port/api"
-server_pid=""
-
-stop() {
-    if [[ -n "$server_pid" ]]; then
-        kill "$server_pid" 2>/dev/null || true
-        wait "$server_pid" 2>/dev/null || true
-        server_pid=""
-    fi
-}
 
 cleanup() {
     status=$?
-    stop
+    stop_server
     if [[ $status -ne 0 ]]; then
         find "$work" -name server.log -exec tail -n 20 {} \; >&2
     fi
@@ -64,20 +56,6 @@ expect() {
     fi
 }
 
-serve() {
-    env "$@" cargo run --quiet -- serve >>server.log 2>&1 &
-    server_pid=$!
-    for _ in {1..240}; do
-        if curl --silent --fail "http://127.0.0.1:$port/health" >/dev/null; then
-            return
-        fi
-        kill -0 "$server_pid" 2>/dev/null || break
-        sleep 0.25
-    done
-    echo "the server did not start" >&2
-    exit 1
-}
-
 check() {
     local database="$1" url="$2"
     cd "$work"
@@ -107,7 +85,7 @@ ENV
     cargo clippy --quiet --all-targets -- -D warnings
     cargo test --quiet
 
-    serve
+    start_server "forget-$database" "$port"
     expect 201 Zyxgard POST /customers '{"id":"c-1","name":"Zyxgard One"}'
     expect 201 Bob POST /customers '{"id":"c-2","name":"Bob"}'
     expect 201 Book POST /orders '{"id":"o-1","name":"Book"}'
@@ -130,14 +108,14 @@ ENV
     # The aggregate still takes commands, and its projector copes with the erased events.
     expect 200 Again PUT /customers/c-1 '{"name":"Again"}'
     expect 200 '"name":"Again"' GET /customers/c-1
-    stop
-    serve ARC_PROJECTIONS_REBUILD=CustomerProjector
+    stop_server
+    start_server "forget-$database" "$port" ARC_PROJECTIONS_REBUILD=CustomerProjector
     expect 200 '"name":"Again"' GET /customers/c-1
     expect 200 '{"events":1}' DELETE /customers/c-1/personal-data
     expect 200 '"name":"[erased]"' GET /customers/c-1
     expect 200 Last PUT /customers/c-1 '{"name":"Last"}'
     expect 200 '"name":"Last"' GET /customers/c-1
-    stop
+    stop_server
     echo "Forgettable payloads in a generated app passed on $database."
 }
 
