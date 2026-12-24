@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 mod android;
 mod console;
+mod laravel;
 mod plugin;
 mod resource;
 mod scaffold;
@@ -268,6 +269,18 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             println!("Installed {name}.");
             Ok(())
         }
+        Some("laravel") => {
+            match args.next().as_deref() {
+                Some("install") => {}
+                Some(command) => return Err(unknown_laravel_command(command)),
+                None => return Err("usage: arc laravel install".into()),
+            }
+            if let Some(argument) = args.next() {
+                return Err(format!("unexpected argument `{argument}`"));
+            }
+            println!("{}", laravel::install(std::path::Path::new("."))?);
+            Ok(())
+        }
         Some("--version" | "-V") => {
             println!("arc {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -315,6 +328,11 @@ fn print_requested_help(args: &[String]) -> Result<bool, String> {
             Some("migrate-auth-ui") => println!("Migrate an untouched generated UI to the authentication UI host\n\nUsage:\n  arc plugin migrate-auth-ui\n\nOptions:\n  -h, --help  Show help\n\nCustomized UI shells are refused with manual migration instructions."),
             Some(operation) => return Err(format!("unknown plugin command `{operation}`")),
         },
+        Some("laravel") => match subcommand {
+            None => println!("Use Arc in a Laravel for Rust application\n\nUsage:\n  arc laravel <command>\n\nCommands:\n  install  Set up arc-laravel in an existing application\n\nOptions:\n  -h, --help  Show help"),
+            Some("install") => print_laravel_install_help(),
+            Some(command) => return Err(unknown_laravel_command(command)),
+        },
         Some("--version" | "-V") => print_help(),
         Some(command) => return Err(format!("unknown command `{command}`; run `arc --help` for usage")),
         None => print_help(),
@@ -335,6 +353,7 @@ Usage:
   arc console [--no-app-modules] [-- IRUST_ARGS...]
   arc generate resource <name> [--api] [--ui] [--api-auth jwt] [--ui-auth session] [--roles viewer,editor] [--write-roles editor]
   arc generate aggregate <name> [--api] [--ui]
+  arc laravel install
 
 Options:
   --android  Create an FFI-only Compose Android application
@@ -344,6 +363,33 @@ Options:
   --no-git   Do not initialize a Git repository
   -h, --help Show help
   -V, --version Show version"
+    );
+}
+
+fn unknown_laravel_command(command: &str) -> String {
+    format!("unknown laravel command `{command}`; expected `install`")
+}
+
+fn print_laravel_install_help() {
+    println!(
+        "Set up arc-laravel in an existing Laravel for Rust application
+
+Usage:
+  arc laravel install
+
+Options:
+  -h, --help  Show help
+
+What it does:
+  Cargo.toml          Adds arc-core and arc-laravel, and pins laravel-rust to ={}
+  src/app.rs          Registers ArcServiceProvider
+  .env, .env.example  Adds optional ARC_* settings, commented out
+
+Your features and values are kept, and running it again changes nothing. When a file can't be
+edited safely, or the app uses another Laravel version, it changes nothing and says what to do.
+
+Run from the application's root.",
+        laravel::LARAVEL_VERSION
     );
 }
 

@@ -127,6 +127,8 @@ fn every_command_help_is_specific_and_read_only() {
             &["plugin", "add", "auth-db-session"],
             "arc plugin add <name>",
         ),
+        (&["laravel"], "arc laravel <command>"),
+        (&["laravel", "install"], "arc laravel install"),
         (&[], "Arc application generator"),
     ];
     for (command, expected) in cases {
@@ -151,7 +153,10 @@ fn every_command_help_is_specific_and_read_only() {
         }
     }
     for (command, required_lines) in [
-        (vec!["--help"], vec!["arc doctor --android", "arc console"]),
+        (
+            vec!["--help"],
+            vec!["arc doctor --android", "arc console", "arc laravel install"],
+        ),
         (
             vec!["console", "--help"],
             vec![
@@ -273,6 +278,11 @@ fn invalid_commands_and_extra_plugin_arguments_do_not_write() {
         &["plugin", "add", "auth-db", "unexpected"],
         &["plugin", "migrate-auth-ui", "unexpected"],
         &["console", "--unknown"],
+        &["laravel"],
+        &["laravel", "unknown"],
+        &["laravel", "unknown", "--help"],
+        &["laravel", "install"],
+        &["laravel", "install", "unexpected"],
     ];
     for args in cases {
         let output = Command::new(&sandbox.cli)
@@ -421,4 +431,54 @@ Run from the root of an application created by `arc new`.
         assert!(!stdout.contains("arc doctor"), "{args:?}: {stdout}");
         assert!(output.stderr.is_empty(), "{output:?}");
     }
+}
+
+#[test]
+fn laravel_install_changes_an_app_once_and_refuses_other_versions() {
+    let sandbox = Sandbox::new();
+    let manifest = "[package]\nname = \"app\"\n\n[dependencies]\n\
+                    laravel-rust = { version = \"0.5\", features = [\"database-sqlite\"] }\n";
+    fs::create_dir(sandbox.work.join("src")).unwrap();
+    fs::write(sandbox.work.join("Cargo.toml"), manifest).unwrap();
+    fs::write(
+        sandbox.work.join("src/app.rs"),
+        "fn configure() {\n    Application::configure();\n}\n",
+    )
+    .unwrap();
+    let install = || {
+        Command::new(&sandbox.cli)
+            .args(["laravel", "install"])
+            .env_remove("ARC_CLI_TEST_LOCAL_ROOT")
+            .current_dir(&sandbox.work)
+            .output()
+            .unwrap()
+    };
+
+    let before = snapshot(&sandbox.work);
+    let refused = install();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.starts_with("error: this app requires laravel-rust 0.5"));
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert!(snapshot(&sandbox.work) == before);
+
+    fs::write(
+        sandbox.work.join("Cargo.toml"),
+        manifest.replace("0.5", "0.4"),
+    )
+    .unwrap();
+    let installed = install();
+    assert!(installed.status.success(), "{installed:?}");
+    let manifest = fs::read_to_string(sandbox.work.join("Cargo.toml")).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(manifest.contains(&format!("arc-core = \"{version}\"\n")));
+    assert!(manifest.contains(&format!("arc-laravel = \"{version}\"\n")));
+    assert!(manifest.contains("version = \"=0.4.0\""));
+
+    let after = snapshot(&sandbox.work);
+    let again = install();
+    assert!(again.status.success(), "{again:?}");
+    assert!(String::from_utf8_lossy(&again.stdout).contains("already installed"));
+    assert!(snapshot(&sandbox.work) == after);
 }

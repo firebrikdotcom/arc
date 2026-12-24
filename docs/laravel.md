@@ -28,6 +28,39 @@ kind of listener — an Arc `EventHandler` or a Laravel `#[listener]` — or it 
 
 ## Install
 
+Run this from the root of your Laravel for Rust 0.4 app:
+
+```sh
+arc laravel install
+laravel migrate
+```
+
+The command:
+
+- adds `arc-core` and `arc-laravel` to `Cargo.toml`, with the database feature your
+  `laravel-rust` line enables, and pins `laravel-rust` to `=0.4.0`, keeping its features;
+- registers `ArcServiceProvider` in `src/app.rs`;
+- adds two optional settings to `.env` and `.env.example`, commented out.
+
+Running it again changes nothing. When it can't edit a file safely, or the app uses another Laravel
+version, it changes nothing and tells you what to do. Next, [bind a command bus](#wire-it-up) and
+[schedule a relay](#reacting-to-events) for each aggregate.
+
+**`laravel new` creates Laravel for Rust 0.5 apps**, which `arc-laravel` doesn't support yet. Start
+a new app from Laravel's 0.4.0 starter instead:
+
+```sh
+git clone --branch v0.4.0 https://github.com/laravel/rust my-app
+cd my-app
+cp .env.example .env
+laravel key:generate
+```
+
+Generate the key before you install Arc: with `ArcServiceProvider` registered, every command of the
+app, `key:generate` included, needs a database it can reach.
+
+### Install by hand
+
 ```toml
 # Cargo.toml of your Laravel app
 [dependencies]
@@ -45,6 +78,9 @@ feature). For PostgreSQL, enable `postgres` (`features = ["postgres"]`, or
 [PostgreSQL](#postgresql). Your app keeps its own features.
 
 ## Wire it up
+
+`arc laravel install` adds the `with_providers` call. The command bus is yours to add, one for each
+aggregate:
 
 ```rust
 // src/app.rs
@@ -90,7 +126,7 @@ pub fn configure() -> ApplicationBuilder {
   | `ARC_BUSY_RETRY_BUDGET_MS` | No retry starts a pause ending later than this many milliseconds after the first attempt (`1..=600000`, default `15000`); the last attempt can add up to the database's busy or lock timeout. |
   | `ARC_PUBLICATION_GRACE_MS` | How old an event must be before the relay sees it as pending, so it doesn't redeliver events still being delivered after their commit (after-response delivery included). Default `5000`; `0` turns the window off (tests). |
   | `ARC_PUBLICATION_ACK_FLUSH_MS` | How long a delivery acknowledgement may stay only in memory before a background flush persists it, batched, in a transaction of its own. Default `250`. Must be below a non-zero grace window, or boot fails. |
-  | `ARC_EVENT_INTEGRITY_KEY` | HMAC key (at least 32 bytes, raw) that signs events and is verified on every load. Falls back to `EVENT_INTEGRITY_KEY`. Both unset: no signing. |
+  | `ARC_EVENT_INTEGRITY_KEY` | HMAC key (at least 32 bytes, raw) that signs events and is verified on every load. Falls back to `EVENT_INTEGRITY_KEY`. Both unset: no signing. Set it before the first event is saved: events saved without a key can't be loaded once a key is set. Create one with `openssl rand -base64 48`. |
   | `ARC_EVENT_INTEGRITY_KEY_ID` | Stored with each signature. Falls back to `EVENT_INTEGRITY_KEY_ID`, then `default`. |
   | `ARC_EVENT_INTEGRITY_SIGN_ACTOR` | `true` makes the signatures of new events also cover `actor_id`, which can then never be changed. Default `false`. Falls back to `EVENT_INTEGRITY_SIGN_ACTOR`. Without a key, or with a value that is not true or false, boot fails. Upgrade every process on the database first: see [Sign the actor](integrity-chain.md#sign-the-actor). |
   | `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID`, `EVENT_INTEGRITY_SIGN_ACTOR` | The variables Arc's own stack reads. Used only when the `ARC_` variable is unset, so an Arc process and a Laravel app sharing one file sign with the same key. |

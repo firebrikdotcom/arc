@@ -22,6 +22,8 @@ Laravel.
 
 ## Wiring (in the app's `src/app.rs`)
 
+`arc laravel install`, run at the app's root, adds the dependencies, step 1 and the settings.
+
 1. `.with_providers(|p| { p.add(arc_laravel::ArcServiceProvider); })`
 2. Register `LaravelCommandBus<A>` (derefs to Arc's `CommandBus<A>`) per aggregate:
    `services.singleton(async |app: Container| { let store = app.resolve::<LaravelEventStore>().await?; let bus = app.resolve::<ArcLaravelEventBus>().await?; Ok(arc_laravel::command_bus::<A>(&store, &bus)?) })`
