@@ -171,6 +171,7 @@ Run `make help` for the complete command list.
 - `arc-web-cli`: the published package that installs the `arc new` application and resource generator
 - `arc-app`: application-owned domains, routes, templates, validation, and migrations
 - `arc-laravel`: Arc's event store and event bus inside a Laravel for Rust application ([guide](docs/laravel.md))
+- `arc-workbench-rune` (preview, own workspace, not in the main build): the Workbench design system for the Rune native UI framework; see [docs/desktop-rune.md](docs/desktop-rune.md)
 
 Benthos is the only durable distributed event router. It consumes `events.>` and delivers to HTTP or NATS handlers; it never writes Arc databases directly.
 

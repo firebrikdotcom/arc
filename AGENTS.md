@@ -32,12 +32,13 @@ Operational guide for agents working in this repository. Keep changes aligned wi
   - `crates/arc-stack`: headless event-sourced stack assembly shared by adapters.
   - `crates/arc-ffi`: native async runtime and shared core registry for UniFFI consumers.
   - `crates/arc-laravel`: event store and event bus on a Laravel for Rust connection (SQLite or Postgres). Outside the workspace, with its own lockfile and Rust 1.99; run its cargo commands inside the directory. Guide: `docs/laravel.md`.
+  - `crates/arc-workbench-rune`: the Workbench design system for native desktop apps on the Rune UI framework (tokens, components, layout, fonts, a sample app in `examples/workbench`). Outside the workspace, with its own lockfile and Rust 1.99; run its cargo commands inside the directory. Guide: `docs/desktop-rune.md`.
   - `crates/arc-app`: Actix Web application, Tera templates, Vite assets, auth, API/admin routes, user domain wiring.
 - Backend framework: Actix Web.
 - Write model: command handlers and aggregates through `CommandBus`.
 - Event store/read model: SQLite by default; Postgres available via `DATABASE_DRIVER=postgres`.
 - Server-side rendering: Tera templates in `crates/arc-app/src/resources/views/`.
-- Frontend assets: Vite, Stimulus, Turbo, Toastify. Styling is the single Workbench design: `crates/arc-app/src/resources/css/styles.css` imports `crates/arc-cli/templates/public/styles.css`, and Vite copies `crates/arc-cli/templates/public/workbench.js` (collapsible rail) to `dist/`. Change the design there so `arc new --ui` apps and the repository app stay identical.
+- Frontend assets: Vite, Stimulus, Turbo, Toastify. Styling is the single Workbench design: `crates/arc-app/src/resources/css/styles.css` imports `crates/arc-cli/templates/public/styles.css`, and Vite copies `crates/arc-cli/templates/public/workbench.js` (collapsible rail) to `dist/`. Change the design there so `arc new --ui` apps and the repository app stay identical, and mirror any token change in `crates/arc-workbench-rune/src/tokens.rs`: its `tests/token_parity.rs` reads that `styles.css` and fails the `arc-workbench-rune` CI job when they differ.
 - Auth modes:
   - Session/cookie auth for HTML/admin routes.
   - JWT bearer auth for `/api/*`.

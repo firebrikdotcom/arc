@@ -1,0 +1,23 @@
+[package]
+name = "arc-workbench-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Arc's Workbench design system (crates/arc-cli/templates/public/styles.css) as Rune tokens and components."
+
+[lib]
+name = "arc_workbench_rune"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "770d5997031ed8b092f0b4903035e06f94d26528" }
+
+[[example]]
+name = "workbench"
+path = "examples/workbench/main.rs"
+test = true
+
+# Own workspace: Rune is git-only, edition 2024 and heavy; the root workspace excludes this dir.
+[workspace]
+resolver = "3"
