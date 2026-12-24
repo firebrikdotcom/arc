@@ -50,10 +50,9 @@ fn install_history(url: &str) {
 fn remove_history(url: &str) {
     execute(
         url,
-        if is_postgres(url) {
-            include_str!("../migrations/postgres/90000000000002_role_changes/down.sql")
-        } else {
-            include_str!("../migrations/90000000000002_role_changes/down.sql")
+        match is_postgres(url) {
+            true => include_str!("../migrations/postgres/90000000000002_role_changes/down.sql"),
+            false => include_str!("../migrations/90000000000002_role_changes/down.sql"),
         },
     );
 }
