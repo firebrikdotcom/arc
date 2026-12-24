@@ -33,5 +33,6 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync
 tracing.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
 serial_test.workspace = true
 arc-core = { path = "../arc-core", version = "0.13.0", features = ["test-utils"] }

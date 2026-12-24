@@ -9,7 +9,8 @@ It is intended for production deployments and multi-process Arc applications.
 
 - `PostgresEventStore`: append-only event store with optimistic concurrency. An `event_id` that is
   already stored fails the append with `EventStoreError::DuplicateEvent`. Supports
-  `CommandBus::transaction`: several aggregates in one database transaction.
+  `CommandBus::transaction`: several aggregates in one database transaction. A connection lost during
+  the commit is `EventStoreError::CommitUnknown`: the events may or may not be stored.
 - `PostgresReadModelStore`: JSONB read-model storage for projections. Event-log
   payloads use PostgreSQL `JSON` so numeric JSON text round-trips exactly for
   strict persisted-event equality.

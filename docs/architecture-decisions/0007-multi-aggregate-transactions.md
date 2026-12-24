@@ -39,6 +39,14 @@ to check.
 A failed, cancelled or unfinished `tx.dispatch` stops the transaction even when the closure returns
 `Ok`. Saving the rest would be a partial save that nobody asked for.
 
+- A command counts from the call of `tx.dispatch`, not from the first poll of its future, so one that
+  is never awaited stops the transaction too.
+- Only the last `CommandTransaction` handle can commit. A clone that is still alive when the closure
+  returns may belong to a spawned task that has not started yet; nothing else would show its command.
+- Commands run one at a time, and a second one beside an unfinished one is refused. Letting it wait
+  could hang for ever: in `select!` with a future by reference, nothing polls the first one again.
+  Running them together would gain little, because they share one buffer.
+
 ### The closure takes the transaction by value
 
 The closure is `Fn(CommandTransaction) -> Future`, and `CommandTransaction` is a cheap handle.
@@ -79,6 +87,25 @@ Each command's events go through their own bus, in dispatch order, as after a si
 delivery that fails does not stop the others. The first failure is returned as `PublishFailed`, which
 means *saved*. With durable publication the events stay pending for the relay instead.
 
+The rest is lost when the caller is cancelled between two deliveries, so the documentation recommends
+durable publication for transactions. The grace that keeps other relays away from new events counts
+from the audit time of the event, which is when the command was handled. Moving it to the commit would
+change events that the closure already received, so the closure has to be short instead.
+
+### A lost answer to the commit
+
+When the connection breaks during `COMMIT`, the events may be stored. Reporting that as an ordinary
+database error invites a second try that saves everything twice. The store returns
+`EventStoreError::CommitUnknown` instead, for a transaction and for a single append alike.
+
+- PostgreSQL: a commit is a definite failure only when the server answers with severity `ERROR`,
+  outside class 08 (connection errors, also used by poolers) and `40003`. No answer, `FATAL` and
+  `PANIC` are unknown.
+- SQLite has no connection to lose. The one equivalent is an I/O error while it syncs the finished
+  commit, which a later recovery of the file may still find. A busy or full database is a definite
+  failure.
+- It is never retried. Fixed event ids make a second try by the client safe.
+
 ### Retry
 
 A transient database error (while loading or committing) runs the whole closure again under the bus's
@@ -93,6 +120,12 @@ transaction recorded. A version conflict and a duplicate event id are never retr
   support `bus.transaction`.
 - No schema change and no new setting.
 - The closure can run more than once, so it must be free of side effects, like `handle`.
+
+- A `PublishFailed` of a plain `bus.dispatch` inside the closure looks like one of the transaction when
+  the closure passes it on. The closure's error type belongs to the application, so Arc cannot mark it
+  without another error variant that every caller has to handle; the documentation warns instead.
+- `EventStoreError` has a new variant. `arc-laravel`'s store does not return it yet: there, a
+  connection lost during the commit is still a `DatabaseError`.
 
 ## Not chosen
 

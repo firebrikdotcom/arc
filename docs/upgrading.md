@@ -104,9 +104,15 @@ To let clients send a request again safely, see [Safe retries](command-bus.md#sa
 
 ### Several aggregates in one transaction
 
-Nothing to change: `CommandBus::transaction` is new and opt-in, `dispatch` works as before, and there
-is no database change.
+`CommandBus::transaction` is new and opt-in, and there is no database change. One new error also
+concerns plain `dispatch` and `append`:
 
+- `EventStoreError` has a new variant, `CommitUnknown { message }`: the connection was lost while the
+  database was committing, so the events may or may not be stored. On PostgreSQL this used to be a
+  `DatabaseError`. A `match` without a `_` arm needs a new one, and code that sends a command again
+  after a `DatabaseError` should ask `CommandBusError::is_commit_unknown()` first. See
+  [Safe retries](command-bus.md#safe-retries).
+- A custom `EventStore` that sends its commit over a network should return it too.
 - A custom `EventStore` keeps compiling. To support transactions, implement `append_batch` and
   `transaction_scope` together. A wrapper around another store must forward both; without that,
   transactions through it fail with `EventStoreError::Unsupported`.

@@ -245,6 +245,28 @@ fn sqlx_error(error: sqlx::Error) -> EventStoreError {
     }
 }
 
+/// The store error for a failed `COMMIT` of an append. An error answer that ends the transaction
+/// means that nothing was stored, as in [`sqlx_error`]. Without an answer, or with one that is
+/// about the connection, the server may have committed: [`EventStoreError::CommitUnknown`].
+fn commit_error(error: sqlx::Error) -> EventStoreError {
+    let rolled_back = error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<sqlx::PgDatabaseError>())
+        // PostgreSQL never answers a commit that took effect with an `ERROR`. `FATAL` and
+        // `PANIC` end the session, at any moment, also right after the commit. Connection
+        // poolers report a lost server with class 08; 40003 is "completion unknown".
+        .is_some_and(|db| {
+            matches!(db.severity(), sqlx::PgSeverity::Error)
+                && !db.code().starts_with("08")
+                && db.code() != "40003"
+        });
+    if rolled_back {
+        sqlx_error(error)
+    } else {
+        EventStoreError::commit_unknown(error.to_string())
+    }
+}
+
 /// Build `idx_events_type_id`, dropping an INVALID one first. The caller holds
 /// [`EVENTS_SCHEMA_LOCK`].
 async fn rebuild_publication_index(conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
@@ -1033,7 +1055,7 @@ impl PostgresEventStore {
             return Err(error.into());
         }
 
-        tx.commit().await.map_err(sqlx_error)?;
+        tx.commit().await.map_err(commit_error)?;
         for aggregate_type in first_ids.keys() {
             self.publication.seeded(aggregate_type);
         }

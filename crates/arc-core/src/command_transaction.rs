@@ -44,12 +44,21 @@ impl<A: Aggregate> CommandBus<A> {
     /// ```
     ///
     /// - **Nothing is saved** when `work` returns an error, when any of its commands failed
-    ///   (even if `work` ignored that error: the first one is returned), or when a version
-    ///   conflict, a duplicate event id or a database error stops the commit.
+    ///   (even if `work` ignored that error: the first one is returned), when `work` returned
+    ///   before every command finished and every clone of the transaction was dropped, or when a
+    ///   version conflict, a duplicate event id or a database error stops the commit.
+    /// - **One error leaves it open:** [`EventStoreError::CommitUnknown`] means that the
+    ///   connection was lost while the database was committing. Everything is saved, or nothing
+    ///   is, and nobody knows which ([`CommandBusError::is_commit_unknown`]). It is never
+    ///   retried. Give the events fixed ids, so that sending the commands again is safe: see
+    ///   "Safe retries" in `docs/command-bus.md`.
     /// - **Delivery starts after the commit**: each command's events go through its own bus, in
     ///   dispatch order, exactly as after [`dispatch`](Self::dispatch). A failing delivery does
     ///   not stop the later ones; the first failure is returned as
-    ///   [`CommandBusError::PublishFailed`], which means that everything **is saved**.
+    ///   [`CommandBusError::PublishFailed`], which means that everything **is saved**. A caller
+    ///   that is cancelled between the commit and the last delivery leaves the rest undelivered;
+    ///   with [durable publication](Self::with_durable_publication), which is recommended for
+    ///   transactions, the relay delivers it.
     /// - **`work` may run more than once.** When loading or committing failed with a transient
     ///   database error, everything runs again under this bus's
     ///   [`RetryPolicy`](crate::retry::RetryPolicy), as [`dispatch`](Self::dispatch) does for one
@@ -60,7 +69,11 @@ impl<A: Aggregate> CommandBus<A> {
     ///   fails with [`EventStoreError::Unsupported`].
     /// - A command that returns no events writes nothing, so its aggregate's version is **not**
     ///   checked at the commit.
-    /// - `bus.dispatch` inside `work` is not part of the transaction: it saves on its own.
+    /// - `bus.dispatch` inside `work` is not part of the transaction: it saves on its own. Do not
+    ///   pass its [`CommandBusError::PublishFailed`] on with `?`: from `transaction` that error
+    ///   reads as "the transaction is saved".
+    /// - Keep `work` short. The [publication grace](EventStore::pending_publications) of an event
+    ///   counts from the moment its command was handled, not from the commit.
     ///
     /// # Errors
     ///
@@ -100,6 +113,7 @@ where
 {
     let tx = CommandTransaction::new(Arc::clone(store));
     let result = work(tx.clone()).await;
+    // `work`'s future, and with it every handle that it did not give away, is gone by now.
     match (result, tx.close()) {
         // `E` is opaque, so whether to run again is decided on what the transaction recorded.
         (_, Err(failure)) if failure.is_transient() => Err(failure),
@@ -170,7 +184,8 @@ async fn commit(store: &dyn EventStore, saves: Vec<Save>) -> CommandBusResult<()
     first_failure
 }
 
-/// The commands of one [`CommandBus::transaction`] attempt. Clones are the same transaction.
+/// The commands of one [`CommandBus::transaction`] attempt. Clones are the same transaction; all
+/// of them must be dropped when the closure returns, or nothing is saved.
 #[derive(Clone)]
 pub struct CommandTransaction {
     inner: Arc<Inner>,
@@ -179,14 +194,12 @@ pub struct CommandTransaction {
 struct Inner {
     store: Arc<dyn EventStore>,
     state: Mutex<State>,
-    /// Held for the whole of one dispatch, so commands run one at a time.
-    buffer: tokio::sync::Mutex<Buffer>,
 }
 
-#[derive(Default)]
 struct State {
     closed: bool,
-    running: usize,
+    /// Lent to the command that is running, so there is one at a time.
+    buffer: Option<Buffer>,
     /// The first failure. Once set, nothing of this transaction can be saved.
     failure: Option<CommandBusError>,
 }
@@ -217,8 +230,11 @@ impl CommandTransaction {
         Self {
             inner: Arc::new(Inner {
                 store,
-                state: Mutex::default(),
-                buffer: tokio::sync::Mutex::default(),
+                state: Mutex::new(State {
+                    closed: false,
+                    buffer: Some(Buffer::default()),
+                    failure: None,
+                }),
             }),
         }
     }
@@ -228,107 +244,119 @@ impl CommandTransaction {
     ///
     /// The returned events are **not saved yet**; they are when
     /// [`CommandBus::transaction`] returns. A later command on the same aggregate sees them.
-    /// Commands run one at a time, in the order they were dispatched.
+    ///
+    /// Commands run one at a time: await each one before you call `dispatch` for the next. The
+    /// command counts from this call on, not from the first poll of the returned future.
     ///
     /// # Errors
     ///
-    /// As [`CommandBus::dispatch`]. After the first failure the transaction saves nothing, and
-    /// every later call returns that failure. A call that is dropped before it finished (a
-    /// timeout, say) counts as a failure too.
-    pub async fn dispatch<B: Aggregate + 'static>(
-        &self,
-        bus: &CommandBus<B>,
+    /// As [`CommandBus::dispatch`]; also when another command of the transaction is unfinished.
+    /// After the first failure the transaction saves nothing, and every later call returns that
+    /// failure. A call whose future is dropped before it finished (a timeout, say, or one that
+    /// was never awaited) counts as a failure too.
+    pub fn dispatch<'a, B: Aggregate + 'static>(
+        &'a self,
+        bus: &'a CommandBus<B>,
         command: B::Command,
         context: CommandContext,
-    ) -> CommandBusResult<Vec<Event>> {
-        let running = Running::begin(&self.inner)?;
-        let mut buffer = self.inner.buffer.lock().await;
-        // A command this one waited for may have failed.
-        self.inner.check()?;
-        let result = buffer
-            .handle(&self.inner.store, bus, command, context)
-            .await;
-        // Before `running` ends, so `close` finds the buffer free.
-        drop(buffer);
-        running.finish(result.as_ref().err());
-        result
-    }
-
-    /// End the transaction and take what it wants to save.
-    fn close(&self) -> CommandBusResult<Vec<Save>> {
-        let mut state = lock(&self.inner.state);
-        state.closed = true;
-        if let Some(failure) = state.failure.take() {
-            return Err(failure);
-        }
-        match self.inner.buffer.try_lock() {
-            Ok(mut buffer) if state.running == 0 => Ok(std::mem::take(&mut buffer.saves)),
-            _ => Err(CommandBusError::other(
-                "a command of the transaction was still running when its closure returned; nothing was saved",
-            )),
+    ) -> impl Future<Output = CommandBusResult<Vec<Event>>> + 'a {
+        // Outside the future: the transaction has to know of a command that is never polled.
+        let running = Running::begin(&self.inner);
+        async move {
+            let mut running = running?;
+            let result = running
+                .buffer
+                .handle(&self.inner.store, bus, command, context)
+                .await;
+            running.finish(result.as_ref().err());
+            result
         }
     }
-}
 
-impl Inner {
-    /// The failure that already stopped this transaction, if any.
-    fn check(&self) -> CommandBusResult<()> {
-        lock(&self.state).check()
-    }
-}
-
-impl State {
-    fn check(&self) -> CommandBusResult<()> {
-        if self.closed {
-            return Err(CommandBusError::other(
-                "the command transaction has already ended",
-            ));
+    /// End the transaction and take what it wants to save. Only the last handle can: with
+    /// another one alive, a command could still come, or be waiting in a task that was not
+    /// awaited, and saving the others would be a partial save.
+    fn close(self) -> CommandBusResult<Vec<Save>> {
+        let state = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner.state.into_inner(),
+            Err(shared) => {
+                let mut state = lock(&shared.state);
+                state.closed = true;
+                return Err(state.failure.take().unwrap_or_else(|| {
+                    CommandBusError::other(
+                        "the command transaction was still in use when its closure returned: await every command and drop every clone before returning; nothing was saved",
+                    )
+                }));
+            }
         }
-        match &self.failure {
-            Some(failure) => Err(failure.replica()),
-            None => Ok(()),
+        .unwrap_or_else(PoisonError::into_inner);
+        match (state.failure, state.buffer) {
+            (Some(failure), _) => Err(failure),
+            (None, Some(buffer)) => Ok(buffer.saves),
+            // Its future was leaked (`mem::forget`).
+            (None, None) => Err(unfinished()),
         }
     }
 }
 
-/// A dispatch in progress. Dropped without [`finish`](Self::finish) (the caller cancelled it,
-/// or it panicked), it stops the transaction: saving the others would save only a part.
+fn unfinished() -> CommandBusError {
+    CommandBusError::other(
+        "a command of the transaction was never awaited, or was cancelled before it finished; nothing was saved",
+    )
+}
+
+/// A dispatch in progress, holding the buffer. Dropped without [`finish`](Self::finish) (the
+/// caller cancelled it or never awaited it, or it panicked), it stops the transaction: saving
+/// the others would save only a part.
 struct Running<'a> {
     inner: &'a Inner,
+    buffer: Buffer,
     finished: bool,
 }
 
 impl<'a> Running<'a> {
     fn begin(inner: &'a Inner) -> CommandBusResult<Self> {
         let mut state = lock(&inner.state);
-        state.check()?;
-        state.running += 1;
+        if state.closed {
+            return Err(CommandBusError::other(
+                "the command transaction has already ended",
+            ));
+        }
+        if let Some(failure) = &state.failure {
+            return Err(failure.replica());
+        }
+        // Waiting for the other command could last for ever: when both are futures of one task,
+        // nothing may poll that one again.
+        let Some(buffer) = state.buffer.take() else {
+            let error = CommandBusError::other(
+                "a command was dispatched before another one of the transaction had finished: they run one at a time, so await each before the next; nothing was saved",
+            );
+            state.failure = Some(error.replica());
+            return Err(error);
+        };
         Ok(Self {
             inner,
+            buffer,
             finished: false,
         })
     }
 
     fn finish(mut self, failure: Option<&CommandBusError>) {
         self.finished = true;
+        let mut state = lock(&self.inner.state);
+        state.buffer = Some(std::mem::take(&mut self.buffer));
         if let Some(failure) = failure {
-            lock(&self.inner.state)
-                .failure
-                .get_or_insert_with(|| failure.replica());
+            state.failure.get_or_insert_with(|| failure.replica());
         }
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        let mut state = lock(&self.inner.state);
-        state.running -= 1;
         if !self.finished {
-            state.failure.get_or_insert_with(|| {
-                CommandBusError::other(
-                    "a command of the transaction was cancelled before it finished; nothing was saved",
-                )
-            });
+            lock(&self.inner.state)
+                .failure
+                .get_or_insert_with(unfinished);
         }
     }
 }
@@ -521,42 +549,133 @@ mod tests {
         assert_eq!(stored(&store).await, 0);
     }
 
+    /// A closure that spawns a command and returns `Ok` without awaiting it. On this
+    /// single-threaded runtime the spawned task has not even started when it returns.
     #[tokio::test]
-    async fn a_command_still_running_when_the_closure_returns_saves_nothing() {
+    async fn a_spawned_command_that_is_not_awaited_saves_nothing() {
         let store = InMemoryEventStore::new();
-        let bus = Arc::new(bus(store.clone(), &Recorder::default()));
-        let leaked = Arc::new(Mutex::new(None));
-        let (shared, slot) = (&bus, &leaked);
+        let recorder = Recorder::default();
+        let bus = &Arc::new(bus(store.clone(), &recorder));
+        let spawned = Mutex::new(None);
+        let slot = &spawned;
         let error = bus
             .transaction(|tx| async move {
-                tx.dispatch(shared, Add("a"), ctx()).await?;
-                *lock(slot) = Some(tx.clone());
-                let owned = Arc::clone(shared);
-                tokio::spawn(async move { tx.dispatch(&owned, Add("slow"), ctx()).await });
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tx.dispatch(bus, Add("a"), ctx()).await?;
+                let owned = Arc::clone(bus);
+                *lock(slot) = Some(tokio::spawn(async move {
+                    tx.dispatch(&owned, Add("b"), ctx()).await
+                }));
                 Ok::<_, CommandBusError>(())
             })
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("still running"), "{error}");
+        assert!(error.to_string().contains("still in use"), "{error}");
+        let task = lock(&spawned).take().unwrap();
+        let late = task.await.unwrap().unwrap_err();
+        assert!(late.to_string().contains("already ended"), "{late}");
         assert_eq!(stored(&store).await, 0);
+        assert!(lock(&recorder.0).is_empty());
+    }
 
-        let late = lock(&leaked).take().unwrap();
-        let error = late.dispatch(&bus, Add("b"), ctx()).await.unwrap_err();
-        assert!(error.to_string().contains("already ended"), "{error}");
+    /// The same when the command had started, and waits for something else.
+    #[tokio::test]
+    async fn a_command_still_running_when_the_closure_returns_saves_nothing() {
+        let store = InMemoryEventStore::new();
+        let bus = &Arc::new(bus(store.clone(), &Recorder::default()));
+        let running = Mutex::new(None);
+        let slot = &running;
+        let error = bus
+            .transaction(|tx| async move {
+                tx.dispatch(bus, Add("a"), ctx()).await?;
+                let owned = Arc::clone(bus);
+                let mut slow =
+                    Box::pin(async move { tx.dispatch(&owned, Add("slow"), ctx()).await });
+                tokio::select! {
+                    biased;
+                    _ = &mut slow => unreachable!("it never ends"),
+                    () = std::future::ready(()) => {}
+                }
+                *lock(slot) = Some(slow);
+                Ok::<_, CommandBusError>(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("still in use"), "{error}");
+        assert_eq!(stored(&store).await, 0);
     }
 
     #[tokio::test]
-    async fn commands_dispatched_together_run_one_after_another() {
+    async fn a_command_that_is_never_awaited_saves_nothing() {
         let store = InMemoryEventStore::new();
         let bus = &bus(store.clone(), &Recorder::default());
+        let error = bus
+            .transaction(|tx| async move {
+                tx.dispatch(bus, Add("a"), ctx()).await?;
+                let _forgotten = tx.dispatch(bus, Add("b"), ctx());
+                Ok::<_, CommandBusError>(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("never awaited"), "{error}");
+        assert_eq!(stored(&store).await, 0);
+    }
+
+    /// The first command is started by reference and left there; nothing polls it again, so
+    /// waiting for it would never end.
+    #[tokio::test]
+    async fn a_command_beside_an_unfinished_one_is_refused_at_once() {
+        let store = InMemoryEventStore::new();
+        let bus = &bus(store.clone(), &Recorder::default());
+        let error = bus
+            .transaction(|tx| async move {
+                let slow = tx.dispatch(bus, Add("slow"), ctx());
+                tokio::pin!(slow);
+                tokio::select! {
+                    biased;
+                    _ = &mut slow => unreachable!("it never ends"),
+                    () = std::future::ready(()) => {}
+                }
+                let second = tx.dispatch(bus, Add("a"), ctx());
+                let second = tokio::time::timeout(Duration::from_secs(5), second).await;
+                second.expect("it does not wait for the first").map(drop)
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("one at a time"), "{error}");
+        assert_eq!(stored(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn commands_dispatched_together_are_refused() {
+        let store = InMemoryEventStore::new();
+        let bus = &bus(store.clone(), &Recorder::default());
+        let error = bus
+            .transaction(|tx| async move {
+                let (first, second) = tokio::join!(
+                    tx.dispatch(bus, Add("a"), ctx()),
+                    tx.dispatch(bus, Add("a"), ctx())
+                );
+                // The first one was handled; the transaction still saves nothing.
+                first?;
+                assert!(second.is_err());
+                Ok::<_, CommandBusError>(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("one at a time"), "{error}");
+        assert_eq!(stored(&store).await, 0);
+    }
+
+    /// Clones may dispatch from other tasks, as long as the closure waits for them.
+    #[tokio::test]
+    async fn an_awaited_task_is_part_of_the_transaction() {
+        let store = InMemoryEventStore::new();
+        let bus = &Arc::new(bus(store.clone(), &Recorder::default()));
         bus.transaction(|tx| async move {
-            let (first, second) = tokio::join!(
-                tx.dispatch(bus, Add("a"), ctx()),
-                tx.dispatch(bus, Add("a"), ctx())
-            );
-            first?;
-            second
+            let (owned, clone) = (Arc::clone(bus), tx.clone());
+            let task = tokio::spawn(async move { clone.dispatch(&owned, Add("a"), ctx()).await });
+            task.await.unwrap()?;
+            tx.dispatch(bus, Add("b"), ctx()).await
         })
         .await
         .unwrap();

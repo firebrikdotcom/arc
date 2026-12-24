@@ -340,6 +340,10 @@ never retried by Arc: whether to retry, and how often, is the client's decision.
 send a request again safely. To answer such a request like the first one, compare the stored event
 first: see [Safe retries](command-bus.md#safe-retries).
 
+When the PostgreSQL connection is lost during the commit, the events may be saved although the command
+failed. This store reports that as a plain `DatabaseError`, not as the `CommitUnknown` of the other
+stores. Do not send such a command again unless its events have fixed ids.
+
 ## Reacting to events
 
 After the outermost transaction commits, `ArcLaravelEventBus` delivers the events in two parts,

@@ -15,8 +15,11 @@ use sqlx_core::{query_scalar::query_scalar, raw_sql::raw_sql, sql_str::AssertSql
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use transaction_scenarios::{
-    bus, ctx, deposit, moved, Account, Backend, Ledger, Published, Record,
+    balance, bus, ctx, deposit, deposit_as, moved, Account, AccountCommand, Backend, Ledger,
+    Published, Record,
 };
 use uuid::Uuid;
 
@@ -231,4 +234,224 @@ async fn write_guard_runs_once_per_transaction() {
         assert_eq!(guard.0.load(Ordering::SeqCst) as i64, expected);
         assert_eq!(db.count("events").await, 3 * expected);
     }
+}
+
+/// When a [`Proxy`] cuts a connection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// The server never sees the `COMMIT`.
+    BeforeCommit,
+    /// The server committed; its answer is lost.
+    AfterCommit,
+}
+
+/// A TCP proxy in front of the test server that cuts one connection when told to.
+struct Proxy {
+    address: std::net::SocketAddr,
+    armed: Arc<std::sync::Mutex<Option<Cut>>>,
+}
+
+impl Proxy {
+    async fn start(server: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let armed = Arc::new(std::sync::Mutex::new(None));
+        let shared = armed.clone();
+        tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let server = TcpStream::connect(&server).await.unwrap();
+                tokio::spawn(Self::carry(client, server, shared.clone()));
+            }
+        });
+        Self { address, armed }
+    }
+
+    /// Returning closes both connections.
+    async fn carry(
+        mut client: TcpStream,
+        mut server: TcpStream,
+        armed: Arc<std::sync::Mutex<Option<Cut>>>,
+    ) -> std::io::Result<()> {
+        // The statement and its answer both hold this; `READ COMMITTED` does not.
+        let is_commit = |bytes: &[u8]| bytes.windows(7).any(|part| part == b"COMMIT\0");
+        let (mut asked, mut answered) = (vec![0; 65536], vec![0; 65536]);
+        loop {
+            tokio::select! {
+                read = client.read(&mut asked) => {
+                    let sent = &asked[..read?];
+                    if sent.is_empty() {
+                        return Ok(());
+                    }
+                    let cut = is_commit(sent).then(|| armed.lock().unwrap().take()).flatten();
+                    if cut == Some(Cut::BeforeCommit) {
+                        return Ok(());
+                    }
+                    server.write_all(sent).await?;
+                    if cut == Some(Cut::AfterCommit) {
+                        let mut answer = Vec::new();
+                        while !is_commit(&answer) {
+                            assert_ne!(server.read_buf(&mut answer).await?, 0);
+                        }
+                        return Ok(());
+                    }
+                }
+                read = server.read(&mut answered) => {
+                    let received = &answered[..read?];
+                    if received.is_empty() {
+                        return Ok(());
+                    }
+                    client.write_all(received).await?;
+                }
+            }
+        }
+    }
+
+    fn cut(&self, when: Cut) {
+        *self.armed.lock().unwrap() = Some(when);
+    }
+
+    fn assert_cut(&self) {
+        assert_eq!(*self.armed.lock().unwrap(), None, "the cut happened");
+    }
+}
+
+impl Pg {
+    /// A proxy, and a store that reaches the server only through it.
+    async fn behind_proxy(&self) -> (Proxy, PostgresEventStore) {
+        let (login, rest) = self.url.split_once('@').unwrap();
+        let (server, database) = rest.split_once('/').unwrap();
+        let proxy = Proxy::start(server.to_string()).await;
+        let url = format!("{login}@{}/{database}", proxy.address);
+        (proxy, PostgresEventStore::new(&url).await.unwrap())
+    }
+}
+
+/// The connection is lost during the commit of a single command. The error says that nobody
+/// knows whether it was saved, both when it was and when it was not, and nothing is retried. A
+/// second try with the same event id saves it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatch_that_loses_the_connection_during_commit_is_unknown() {
+    let Some(db) = Pg::new().await else { return };
+    let (proxy, store) = db.behind_proxy().await;
+    let published = Published::default();
+    let accounts = bus::<Account>(store, &published);
+    for (cut, id) in [(Cut::AfterCommit, "saved"), (Cut::BeforeCommit, "lost")] {
+        let saved = cut == Cut::AfterCommit;
+        let command = deposit_as(id, 5, Uuid::new_v4());
+        proxy.cut(cut);
+        let error = accounts.dispatch(command.clone(), ctx()).await.unwrap_err();
+        proxy.assert_cut();
+        assert!(error.is_commit_unknown(), "{cut:?}: {error:?}");
+        assert!(!error.is_transient());
+        assert_eq!(balance(&db.admin, id).await, if saved { 5 } else { 0 });
+
+        let again = accounts.dispatch(command, ctx()).await;
+        if saved {
+            assert_duplicate(again.map(drop));
+        } else {
+            again.unwrap();
+        }
+        assert_eq!(balance(&db.admin, id).await, 5, "{cut:?}");
+    }
+}
+
+fn assert_duplicate(result: Result<(), CommandBusError>) {
+    assert!(
+        matches!(
+            result,
+            Err(CommandBusError::AppendFailed {
+                source: EventStoreError::DuplicateEvent { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+/// The same for a transaction: the money moves once, whatever the lost answer was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_that_loses_the_connection_during_commit_is_unknown() {
+    for cut in [Cut::AfterCommit, Cut::BeforeCommit] {
+        let Some(db) = Pg::new().await else { return };
+        let (proxy, store) = db.behind_proxy().await;
+        let published = Published::default();
+        let accounts = &bus::<Account>(store, &published);
+        accounts.dispatch(deposit("a", 10), ctx()).await.unwrap();
+        let (withdrawal, credit) = (Uuid::new_v4(), Uuid::new_v4());
+        let runs = &AtomicUsize::new(0);
+        let transfer = || {
+            accounts.transaction(move |tx| async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                let withdraw = AccountCommand::Withdraw {
+                    id: "a".into(),
+                    amount: 4,
+                    note: withdrawal,
+                };
+                tx.dispatch(accounts, withdraw, ctx()).await?;
+                tx.dispatch(accounts, deposit_as("b", 4, credit), ctx())
+                    .await?;
+                Ok::<_, CommandBusError>(())
+            })
+        };
+        let saved = cut == Cut::AfterCommit;
+
+        proxy.cut(cut);
+        let error = transfer().await.unwrap_err();
+        proxy.assert_cut();
+        assert!(error.is_commit_unknown(), "{cut:?}: {error:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "never retried");
+        assert_eq!(db.count("events").await, if saved { 3 } else { 1 });
+        assert_eq!(published.len(), 1, "only the first deposit");
+
+        let again = transfer().await;
+        if saved {
+            assert_duplicate(again);
+        } else {
+            again.unwrap();
+        }
+        assert_eq!(balance(&db.admin, "a").await, 6, "{cut:?}");
+        assert_eq!(balance(&db.admin, "b").await, 4, "{cut:?}");
+    }
+}
+
+/// A commit that the server refuses with an error is a definite failure. One that ends the
+/// session is not: such an answer can also come right after a commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_commit_is_not_unknown() {
+    let Some(db) = Pg::new().await else { return };
+    let store = db.store().await;
+    let at_commit = |body: &'static str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION at_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN {body}; RETURN NULL; END $$"
+        )
+    };
+    db.exec(&at_commit("NULL")).await;
+    db.exec(
+        "CREATE CONSTRAINT TRIGGER at_commit AFTER INSERT ON events \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION at_commit()",
+    )
+    .await;
+    let append = || store.append_batch(vec![request("Account", "a", 1, Uuid::new_v4())]);
+
+    db.exec(&at_commit("RAISE EXCEPTION 'refused'")).await;
+    let error = append().await.unwrap_err().source;
+    assert!(
+        matches!(error, EventStoreError::DatabaseError { .. }),
+        "{error:?}"
+    );
+
+    db.exec(&at_commit(
+        "RAISE EXCEPTION 'raced' USING ERRCODE = '40001'",
+    ))
+    .await;
+    let error = append().await.unwrap_err().source;
+    assert!(error.is_transient(), "{error:?}");
+
+    db.exec(&at_commit("PERFORM pg_terminate_backend(pg_backend_pid())"))
+        .await;
+    let error = append().await.unwrap_err().source;
+    assert!(error.is_commit_unknown(), "{error:?}");
+    assert_eq!(db.count("events").await, 0);
 }

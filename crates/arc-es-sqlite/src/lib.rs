@@ -394,11 +394,19 @@ impl SqliteEventStore {
                 .get()
                 .map_err(|e| database_error(format!("Failed to get connection: {}", e)))?;
 
+            // After the body only the commit is left to fail.
+            let committing = std::cell::Cell::new(false);
             // The writer is reserved before the version is read.
             let result = connection::write_transaction(
                 &mut conn,
                 &permit,
-                |message| BatchAppendError::from(database_error(message)),
+                |message| {
+                    BatchAppendError::from(if committing.get() {
+                        commit_error(message)
+                    } else {
+                        database_error(message)
+                    })
+                },
                 |conn| {
                     let mut inserted = Vec::with_capacity(requests.len());
                     for index in 0..requests.len() {
@@ -414,6 +422,7 @@ impl SqliteEventStore {
                                 })?,
                         );
                     }
+                    committing.set(true);
                     Ok(inserted)
                 },
             );
@@ -569,6 +578,21 @@ pub(crate) fn database_error(message: String) -> EventStoreError {
         EventStoreError::transient(message)
     } else {
         EventStoreError::database(message)
+    }
+}
+
+/// SQLite's text for `SQLITE_IOERR`, as Diesel reports it.
+const IO_ERROR: &str = "disk I/O error";
+
+/// The store error for a failed `COMMIT` of an append. SQLite is in this process, so no answer
+/// can get lost, and a refused commit stored nothing, with one exception: when the disk fails
+/// while SQLite syncs the finished commit, a later recovery of the file can still find it. That
+/// is [`EventStoreError::CommitUnknown`].
+fn commit_error(message: String) -> EventStoreError {
+    if message.contains(IO_ERROR) {
+        EventStoreError::commit_unknown(message)
+    } else {
+        database_error(message)
     }
 }
 
@@ -3685,6 +3709,16 @@ mod tests {
                 "{results:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_disk_error_leaves_a_commit_unknown() {
+        assert!(commit_error("disk I/O error".into()).is_commit_unknown());
+        assert!(commit_error("database is locked".into()).is_transient());
+        assert!(matches!(
+            commit_error("database or disk is full".into()),
+            EventStoreError::DatabaseError { .. }
+        ));
     }
 
     // Only the `event_id` constraint is a duplicate event.

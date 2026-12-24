@@ -22,6 +22,11 @@
 //! An `event_id` is stored once. An append that repeats one MUST store nothing and return
 //! [`EventStoreError::DuplicateEvent`] with the first repeated id in batch order, also when
 //! the append would be a version conflict.
+//!
+//! ## Lost answers
+//!
+//! Callers take every other error of an append to mean that nothing was stored. When a store sent
+//! the commit and cannot tell its outcome, it MUST return [`EventStoreError::CommitUnknown`].
 
 use crate::audit::AuditError;
 use crate::event::Event;
@@ -133,6 +138,16 @@ pub enum EventStoreError {
     #[error("Database error: {message}")]
     Transient { message: String },
 
+    /// The commit was sent, and no answer said whether it succeeded: the connection was lost,
+    /// or the database stopped, meanwhile. Everything of the append is stored, or nothing is.
+    ///
+    /// It is never transient: running the command again could save it twice. Load the stream, or
+    /// send the same events (the same `event_id`s) again: a
+    /// [`DuplicateEvent`](Self::DuplicateEvent) then says that the first try was stored. See
+    /// "Safe retries" in `docs/command-bus.md`.
+    #[error("the commit's outcome is unknown, the events may or may not be stored: {message}")]
+    CommitUnknown { message: String },
+
     #[error("Serialization error: {message}")]
     SerializationError { message: String },
 
@@ -160,6 +175,21 @@ impl EventStoreError {
         EventStoreError::Transient {
             message: message.into(),
         }
+    }
+
+    /// A [`CommitUnknown`](Self::CommitUnknown) error: nobody knows whether the events are
+    /// stored.
+    pub fn commit_unknown(message: impl Into<String>) -> Self {
+        EventStoreError::CommitUnknown {
+            message: message.into(),
+        }
+    }
+
+    /// Whether the events may be stored although the append failed: only
+    /// [`CommitUnknown`](Self::CommitUnknown).
+    #[must_use]
+    pub fn is_commit_unknown(&self) -> bool {
+        matches!(self, EventStoreError::CommitUnknown { .. })
     }
 
     /// Whether running the operation again can succeed: only [`Transient`](Self::Transient).
@@ -217,6 +247,7 @@ impl EventStoreError {
             },
             Self::DatabaseError { message } => Self::database(message),
             Self::Transient { message } => Self::transient(message),
+            Self::CommitUnknown { message } => Self::commit_unknown(message),
             Self::SerializationError { message } => Self::serialization(message),
             Self::IoError(error) => {
                 Self::IoError(std::io::Error::new(error.kind(), error.to_string()))

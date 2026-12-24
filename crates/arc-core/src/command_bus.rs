@@ -234,6 +234,15 @@ impl CommandBusError {
             _ => false,
         }
     }
+
+    /// Whether the events may be saved although the command failed: the commit was sent and its
+    /// answer was lost ([`EventStoreError::CommitUnknown`]). The command is not retried. Before
+    /// you send it again, make sure that its events have fixed ids (see "Safe retries" in
+    /// `docs/command-bus.md`).
+    #[must_use]
+    pub fn is_commit_unknown(&self) -> bool {
+        matches!(self, CommandBusError::AppendFailed { source, .. } if source.is_commit_unknown())
+    }
 }
 
 pub type CommandBusResult<T> = Result<T, CommandBusError>;
@@ -465,8 +474,9 @@ impl<A: Aggregate> CommandBus<A> {
     /// ([`CommandBusError::is_transient`]), the whole command runs again (reload, `handle`,
     /// append) under the bus's [`RetryPolicy`], so `handle` may run more than once and should
     /// be free of side effects; put side effects in event handlers. Events are delivered once:
-    /// a transient error only comes before the append commits. Concurrency conflicts and
-    /// delivery failures are never retried. Retrying needs a Tokio runtime with the time driver
+    /// a transient error only comes before the append commits. Concurrency conflicts, delivery
+    /// failures and a commit whose outcome is unknown ([`CommandBusError::is_commit_unknown`])
+    /// are never retried. Retrying needs a Tokio runtime with the time driver
     /// enabled (for example `enable_all()`), or [`RetryPolicy::disabled`].
     pub async fn dispatch(
         &self,
