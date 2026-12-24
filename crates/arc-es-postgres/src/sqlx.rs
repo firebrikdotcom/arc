@@ -21,5 +21,6 @@ pub(crate) use sqlx_core::Error;
 pub(crate) use sqlx_postgres::{PgConnection, PgExecutor, Postgres};
 
 pub(crate) mod postgres {
+    pub(crate) use sqlx_core::pool::PoolConnection;
     pub(crate) use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 }

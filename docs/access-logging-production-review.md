@@ -201,12 +201,19 @@ journal. The differences:
 - `Ok(())` means the INSERT is committed, as durable as the server's `synchronous_commit` setting.
 - Up to four operations run at once per server; others wait up to `ACCESS_LOG_BUSY_TIMEOUT_MS`
   for a connection, then fail. Each statement has the same limit. A call that times out or is
-  cancelled can still have saved its entry.
+  cancelled can still have saved its entry. Searches and `purge_before` together use at most two
+  of the four connections.
+- When the network stops answering without closing connections, each call fails within twice
+  `ACCESS_LOG_BUSY_TIMEOUT_MS` and gives up its connection, so logging works again as soon as
+  Postgres can be reached. Each connection that was idle during the cut can make one more call
+  fail.
 - Startup creates the table and indexes under an advisory lock and proves with a rolled-back
-  insert that the role can write. With the table already complete it runs no DDL.
-- Errors contain a fixed text and the SQLSTATE code, never SQL, values or the URL.
+  insert that the role can write and that entries can be read back. With the table already
+  complete it runs no DDL.
+- Errors contain a fixed text and a reason (such as `timed out` or the SQLSTATE code), never SQL,
+  values or the URL. `record_read` logs them.
 - `purge_before(cutoff_utc_us)` deletes everything older, in committed batches of 1000. It is not
-  scheduled.
+  scheduled, and needs the `DELETE` right.
 - Entries can be [searched](access-logging.md#search-the-entries) by record, person and date.
 
 Its tests are in `crates/arc-es-postgres/src/access_log.rs` and

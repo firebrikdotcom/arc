@@ -206,7 +206,10 @@ mod tests {
             ("DATABASE_URL", "postgres://arc:PRIVATE@127.0.0.1:1/arc"),
         ])
         .await;
-        assert!(error.contains("could not connect"), "{error}");
+        assert!(
+            error.contains("could not connect (connection refused)"),
+            "{error}"
+        );
         assert!(!error.contains("PRIVATE"), "{error}");
     }
 

@@ -33,6 +33,9 @@
 - `AccessLogger::search` finds entries by record, person and date range, with paging. The
   `noop` and `sqlite` drivers and custom loggers without their own `search` return the new
   `AccessLogError::Unsupported` (breaking for a `match` that lists every variant).
+- New variant `AccessLogError::Database { action, reason }` for failures of a sink's database, with
+  the reason as an `AccessLogFailure` (also breaking for such a `match`). It holds no SQL, values or
+  credentials, so `record_read` now logs it as `reason`.
 - `AccessLogPrivacy` moved to `arc_core::access_log`; `arc_es_sqlite` still exports it.
 - Startup errors for access log settings now name the setting.
 

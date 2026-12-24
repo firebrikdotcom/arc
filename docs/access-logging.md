@@ -32,16 +32,20 @@ ACCESS_LOG_INCLUDE_SOURCE_IP=false
 ACCESS_LOG_INCLUDE_USER_AGENT=false
 ```
 
-The server creates the `access_log` table and its indexes when it starts, then checks that
-it can write and read an entry. If any of this fails, the server does not start; it never falls
-back to `noop`. The database role needs the right to create tables in its schema, or, when the
-table and its indexes already exist, `SELECT` and `INSERT` on the table and `USAGE` on its
-sequence. Entries of an existing SQLite journal are not copied.
+The server creates the `access_log` table and its indexes when it starts, then checks that it can
+write an entry and read it back. If any of this fails, the server does not start; it never falls
+back to `noop`. The error says why, for example `connection refused`, `host name not found`, `TLS
+failed` or `authentication failed`, without the URL or the password. The database role needs the
+right to create tables in its schema, or, when the table and its indexes already exist, `SELECT`
+and `INSERT` on the table and `USAGE` on its sequence. [Deleting old entries](#delete-old-entries)
+also needs `DELETE` on the table. Entries of an existing SQLite journal are not copied.
 
 The other settings work as with SQLite. `ACCESS_LOG_BUSY_TIMEOUT_MS` (1 to 30000) limits the wait
-for a connection and the time of each statement. The logger has its own pool of at most four
-connections per server, so it cannot use up the application's connections; count them when you
-size Postgres.
+for a connection and the time of each statement; a logged read or a search never takes longer than
+twice this value, also when the network stops answering. The logger has its own pool of at most
+four connections per server, so it cannot use up the application's connections; count them when
+you size Postgres. Searches use at most two of the four, so slow searches cannot hold up writes; a
+search that finds both busy waits, and fails after `ACCESS_LOG_BUSY_TIMEOUT_MS`.
 
 Know the limits before you turn it on:
 
@@ -55,7 +59,7 @@ Know the limits before you turn it on:
 - When an entry cannot be saved, PHI and PCI reads fail with 503 and other reads continue with
   a warning, as in the table [below](#read-lifecycle-and-failure-behavior).
 - The actor id, and the resource kind and identifier together, can have at most 2048 bytes each.
-  A longer one is a logging error.
+  A longer one is a logging error, and so is a NUL character in any text of the entry.
 
 ### Search the entries
 
@@ -110,7 +114,8 @@ reading of them with `PurposeOfUse::AuditReview` if your policy asks for it.
 
 ### Delete old entries
 
-Run this from your own maintenance command, with the period your organization approved:
+Run this from your own maintenance command, with the period your organization approved. The
+database role needs the `DELETE` right on the `access_log` table:
 
 ```rust
 use arc_core::access_log::AccessLogPrivacy;
@@ -203,8 +208,11 @@ if their attribution is relied upon.
 
 Payload values are not supplied to the logger, but identifiers, field names,
 addresses, and arbitrary strings can themselves disclose sensitive information.
-The helper emits only `error_kind=validation|sink` on failure, not sink error
-strings, identities, or payloads. Custom sinks must apply their own safe logging.
+On failure the helper logs `error_kind` (`validation`, `sink` or `unsupported`) and `reason`. The
+reason is a fixed text such as `could not save the entry (timed out)` or `(SQLSTATE 42501)` when the
+logger returns `AccessLogError::Database`, as the `postgres` driver does, and `not given` otherwise.
+Sink error strings, identities, and payloads are never logged. Custom sinks must apply their own
+safe logging.
 `Identity`, `AccessedResource`, and `AccessLogEntry` remain serializable and
 Debug-printable; do not dump them into general diagnostics.
 

@@ -44,9 +44,63 @@ pub enum AccessLogError {
     Validation(String),
     #[error("access log sink failed: {0}")]
     Sink(String),
+    /// The sink's database failed. Unlike [`Self::Sink`], whose text can hold
+    /// anything, both parts are safe to write to the application's log.
+    #[error("access log sink failed: {action} ({reason})")]
+    Database {
+        action: &'static str,
+        reason: AccessLogFailure,
+    },
     /// This logger cannot search its entries.
     #[error("this access logger does not support searching")]
     Unsupported,
+}
+
+/// Why the database of an access log failed, without SQL, values, host names
+/// or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AccessLogFailure {
+    /// No connection was free, or the database did not answer, in time.
+    Timeout,
+    /// The connection settings cannot be used.
+    Configuration,
+    /// The host name could not be resolved.
+    Dns,
+    /// Nothing listens at the address.
+    Refused,
+    /// No encrypted connection could be made.
+    Tls,
+    /// Any other network error.
+    Network,
+    /// The database answered with this SQLSTATE code.
+    SqlState([u8; 5]),
+    /// A stored entry does not have the expected form.
+    Unreadable,
+    Other,
+}
+
+impl fmt::Display for AccessLogFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "timed out",
+            Self::Configuration => "invalid connection settings",
+            Self::Dns => "host name not found",
+            Self::Refused => "connection refused",
+            Self::Tls => "TLS failed",
+            Self::Network => "network error",
+            Self::SqlState(code) => {
+                match code {
+                    [b'2', b'8', ..] => f.write_str("authentication failed, ")?,
+                    b"57014" => f.write_str("timed out, ")?,
+                    _ => {}
+                }
+                return write!(f, "SQLSTATE {}", String::from_utf8_lossy(code));
+            }
+            Self::Unreadable => "unexpected data",
+            Self::Other => "unknown reason",
+        })
+    }
 }
 
 /// Identity of the entity performing the read.
@@ -429,7 +483,7 @@ pub trait AccessLogger: Send + Sync {
     /// # Errors
     ///
     /// [`AccessLogError::Validation`] for an invalid query,
-    /// [`AccessLogError::Sink`] when the search fails, and
+    /// [`AccessLogError::Sink`] or [`AccessLogError::Database`] when the search fails, and
     /// [`AccessLogError::Unsupported`] from loggers that cannot search, which
     /// is the default.
     async fn search(&self, query: &AccessLogQuery) -> Result<AccessLogPage, AccessLogError> {

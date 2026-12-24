@@ -115,9 +115,9 @@ Nothing changes unless you set `ACCESS_LOG_DRIVER=postgres` (see
 at the next start; entries of an existing SQLite journal are not copied. If your database already
 has a table named `access_log`, the server does not start with this driver.
 
-`AccessLogError` has a new variant, `Unsupported`: a `match` that lists every variant needs an arm
-for it. Your own `AccessLogger` keeps compiling; its `search` returns `Unsupported` until you
-write one.
+`AccessLogError` has two new variants, `Unsupported` and `Database`: a `match` that lists every
+variant needs an arm for each. Your own `AccessLogger` keeps compiling; its `search` returns
+`Unsupported` until you write one.
 
 ### Forgettable payloads
 
