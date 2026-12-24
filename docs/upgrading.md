@@ -244,9 +244,12 @@ To let some roles only read, see
 Look first for `GET` routes that change data: they count as reading.
 
 `arc generate resource` is stricter. `--roles "viewer, editor"` is now refused; write
-`viewer,editor`, and check resources you generated earlier for a role that starts with a space. A
-command with `--api --roles` and no `--api-auth jwt` still generates, with a warning that the API
-routes are open.
+`viewer,editor`, and check resources you generated earlier for a role that starts with a space. As
+before, `--roles` needs `--api-auth jwt` or `--ui-auth session` in the same command. New: if the
+command still leaves the API open (`--api --ui --ui-auth session`, no `--api-auth jwt`) or the browser
+pages open (`--api --ui --api-auth jwt` without `arc-auth-session` in the application), it generates
+with a warning. Check resources that you generated earlier with such a command: anyone can use the
+open part.
 
 Generated `--ui` applications serve their home page at `/`, not `/home`. In an existing
 application, change `href="/home"` to `href="/"` in `resources/views/layouts/public.html`,

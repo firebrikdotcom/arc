@@ -158,9 +158,11 @@
 - **Behavior change:** a refusal used to have an empty body. Browsers now get a page in the app's
   public layout, and API clients get `{"error":"Forbidden","message":"..."}`. The status is still 403.
 - `arc generate resource` accepts `--write-roles LIST` next to `--roles`. It refuses `--write-roles`
-  with `--api` and no `--api-auth jwt`, because that API would have no guard.
-- **Behavior change:** `--roles` with `--api` and no `--api-auth jwt` now warns that the API routes
-  are open, and a role name that is empty, spaced or quoted is refused instead of generated.
+  when the API (no `--api-auth jwt`) or the browser pages (no `arc-auth-session` in the application)
+  would have no guard.
+- **Behavior change:** `--roles` in the same two cases still generates, and now warns that the API
+  routes or the browser pages are open. A role name that is empty, spaced or quoted is now
+  refused instead of generated.
 - Fixed: the home links on the public layout and the 404 and 500 pages of new `--ui` applications,
   and in their README, pointed to `/home`. They now point to `/`.
 - New `UiRegistry::render_forbidden` and `arc_web::ui::plain_forbidden_page`. New `--ui` applications

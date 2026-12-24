@@ -407,7 +407,7 @@ Options:
   --ui   Add browser CRUD pages (session-protected when auth-session is installed)
   --api-auth jwt      Explicitly protect this API resource
   --ui-auth session   Explicitly protect this browser resource
-  --roles LIST        Require any listed role (requires auth)
+  --roles LIST        Require any listed role (requires --api-auth jwt or --ui-auth session)
   --write-roles LIST  Require one of these roles to create, change or delete, and --roles
                       to read; name a role in both lists to allow both
   -h, --help          Show help

@@ -156,6 +156,12 @@ pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String
             names.view
         ));
     }
+    if !resource.roles.is_empty() && open_ui(resource, &manifest) {
+        warnings.push(format!(
+            "the browser pages under /admin/{} are open, for reading and for changing: --roles guards only the API. To guard the pages, run `arc plugin add auth-db-session` and add `.wrap(RequireRoles::new(..))` and `.wrap(RequireSession)` to them. Next time, add that plugin before you generate",
+            names.view
+        ));
+    }
 
     Ok(CreatedResource {
         warnings,
@@ -183,6 +189,11 @@ fn open_api(resource: &NewResource) -> bool {
     resource.api && resource.api_auth.as_deref() != Some("jwt")
 }
 
+/// Browser pages are generated and the application has no sessions, so no role list can guard them.
+fn open_ui(resource: &NewResource, manifest: &str) -> bool {
+    resource.ui && !manifest.contains("arc-auth-session")
+}
+
 fn validate_auth(resource: &NewResource) -> Result<(), String> {
     if resource
         .api_auth
@@ -208,7 +219,7 @@ fn validate_auth(resource: &NewResource) -> Result<(), String> {
         && resource.api_auth.as_deref() != Some("jwt")
         && resource.ui_auth.as_deref() != Some("session")
     {
-        return Err("--roles requires an authenticated resource".into());
+        return Err("--roles requires an authenticated resource; add --api-auth jwt (with --api) or --ui-auth session (with --ui)".into());
     }
     if !resource.write_roles.is_empty() && resource.roles.is_empty() {
         return Err("--write-roles requires --roles (the roles that may read)".into());
@@ -238,6 +249,9 @@ fn validate_auth(resource: &NewResource) -> Result<(), String> {
     }
     if !resource.roles.is_empty() && !manifest.contains("arc-auth-rbac") {
         return Err("install RBAC capability first: arc plugin add auth-rbac".into());
+    }
+    if !resource.write_roles.is_empty() && open_ui(resource, &manifest) {
+        return Err("--write-roles cannot guard browser pages without authentication; run `arc plugin add auth-db-session` first, or remove --ui".into());
     }
     Ok(())
 }
@@ -1587,6 +1601,16 @@ mod tests {
         write_roles: &str,
         api_auth: Option<&str>,
     ) -> Result<(PathBuf, CreatedResource), String> {
+        generate_role_resource_with(destination, roles, write_roles, api_auth, Some("session"))
+    }
+
+    fn generate_role_resource_with(
+        destination: &Path,
+        roles: &str,
+        write_roles: &str,
+        api_auth: Option<&str>,
+        ui_auth: Option<&str>,
+    ) -> Result<(PathBuf, CreatedResource), String> {
         let root = create_project(&NewProject {
             api: false,
             name: "role-lists".into(),
@@ -1608,7 +1632,7 @@ mod tests {
             api: true,
             ui: true,
             api_auth: api_auth.map(str::to_owned),
-            ui_auth: Some("session".into()),
+            ui_auth: ui_auth.map(str::to_owned),
             roles: list(roles),
             write_roles: list(write_roles),
         })?;
@@ -1684,6 +1708,73 @@ mod tests {
         let destination = temp_root();
         let (_, created) = generate_role_resource(&destination, "viewer", "", Some("jwt")).unwrap();
         assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    /// Only `auth-db-jwt` is installed: nothing can guard the browser pages.
+    fn generate_without_sessions(
+        destination: &Path,
+        ui: bool,
+        write_roles: &[&str],
+    ) -> Result<CreatedResource, String> {
+        let root = create_project(&NewProject {
+            api: false,
+            name: "role-lists".into(),
+            destination: destination.to_path_buf(),
+            ui: true,
+            git: false,
+            database: crate::scaffold::Database::Sqlite,
+        })?;
+        crate::plugin::add_plugin(root.clone(), "auth-db-jwt")?;
+        create_resource(&NewResource {
+            name: "Record".into(),
+            root,
+            api: true,
+            ui,
+            api_auth: Some("jwt".into()),
+            ui_auth: None,
+            roles: vec!["viewer".into()],
+            write_roles: write_roles.iter().map(|role| role.to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn write_roles_are_refused_for_open_browser_pages() {
+        let destination = temp_root();
+        let error = generate_without_sessions(&destination, true, &["editor"])
+            .map(|_| ())
+            .expect_err("unguarded browser pages must be refused");
+        assert!(error.contains("arc plugin add auth-db-session"), "{error}");
+        assert!(!destination.join("role-lists/src/domain/record").exists());
+        fs::remove_dir_all(destination).unwrap();
+
+        // Without --ui there is no page to guard.
+        let destination = temp_root();
+        let created = generate_without_sessions(&destination, false, &["editor"]).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn roles_without_sessions_warn_that_the_browser_pages_are_open() {
+        let destination = temp_root();
+        let created = generate_without_sessions(&destination, true, &[]).unwrap();
+        let ui = destination.join("role-lists/src/domain/record/ui.rs");
+        assert!(!fs::read_to_string(ui).unwrap().contains("RequireRoles"));
+        let warnings = created.warnings.join("\n");
+        assert!(warnings.contains("/admin/records are open"), "{warnings}");
+        assert!(!warnings.contains("API routes"), "{warnings}");
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn roles_require_a_login_flag() {
+        let destination = temp_root();
+        let error = generate_role_resource_with(&destination, "viewer", "", None, None)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.contains("add --api-auth jwt"), "{error}");
+        assert!(error.contains("--ui-auth session"), "{error}");
         fs::remove_dir_all(destination).unwrap();
     }
 

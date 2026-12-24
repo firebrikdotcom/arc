@@ -39,8 +39,8 @@ focused tests, and JSON CRUD API, then registers them with the application. It r
 an existing resource. `arc generate aggregate Product --api` is an alias. Installing the session
 plugin before generation protects browser routes automatically; API routes require the explicit
 `--api-auth jwt` option. Add `--roles viewer,editor --write-roles editor` to let `viewer` only read.
-With `--api`, `--write-roles` needs `--api-auth jwt`, and `--roles` without it warns that the API
-routes are open.
+`--roles` needs `--api-auth jwt` or `--ui-auth session` in the same command. If the API or the browser
+pages would still be open, `--write-roles` is refused and `--roles` alone prints a warning.
 See [Authentication Plugins](auth-plugins.md#protect-a-generated-resource).
 
 ## 2. Understand the generated Product aggregate

@@ -45,9 +45,16 @@ make migrate
 - `--write-roles editor` (optional) lets only `editor` create, change or delete. Without it,
   `--roles` applies to every request. A role that may do both belongs in both lists.
 
-With `--api`, the role lists guard the API only when you also pass `--api-auth jwt`. Without it,
-`--write-roles` is refused, and `--roles` alone guards the browser pages and warns that the API
-routes are open. Role names are separated by commas, without spaces or quotes.
+`--roles` needs `--api-auth jwt` or `--ui-auth session` in the same command, also when
+`arc-auth-session` is installed. A role list guards only what has a login:
+
+| Generated | Guarded when | Otherwise, `--roles` alone | Otherwise, with `--write-roles` |
+|---|---|---|---|
+| `--api` | you pass `--api-auth jwt` | generates, and warns that the API routes are open | refused |
+| `--ui` | `arc-auth-session` is installed | generates, and warns that the browser pages are open | refused |
+
+Open means that anyone can read, create, change and delete there. Role names are separated by
+commas, without spaces or quotes.
 
 A role must exist in the `roles` table and be assigned to a user. A new database has only
 `admin` and `user`; see [Create a role](#create-a-role).
