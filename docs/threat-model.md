@@ -22,6 +22,9 @@ Durable audit update (2026-09-14): TM-13 now has an opt-in SQLite journal with
 startup validation and commit acknowledgement. Noop remains the default; coverage,
 access control and deployment retention decisions remain open. See the
 [implementation and operations update](access-logging-production-review.md#durable-implementation-update--2026-09-14).
+`ACCESS_LOG_DRIVER=postgres` now saves entries in the application's database instead. Whoever can
+change that database can change or delete them, entries are not signed, and handlers that do not
+call the logger are not recorded.
 
 ## Scope and assets
 

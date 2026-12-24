@@ -1,7 +1,8 @@
 //! Dedicated, opt-in SQLite read-audit journal. Success acknowledges a committed
 //! SQLite transaction with synchronous=FULL; filesystem/hardware guarantees apply.
+pub use arc_core::access_log::AccessLogPrivacy;
 use arc_core::access_log::{
-    AccessLogEntry, AccessLogError, AccessLogger, AccessedResource, Identity, PurposeOfUse,
+    AccessLogError, AccessLogger, AccessedResource, Identity, PurposeOfUse,
 };
 use async_trait::async_trait;
 use diesel::{connection::SimpleConnection, prelude::*};
@@ -10,14 +11,6 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const MIGRATION: &str = include_str!("../migrations/access_log/0001_create_access_log/up.sql");
-
-/// Optional metadata is omitted by default. Actor/resource identifiers and field
-/// names remain caller-owned: pass opaque IDs, never response values or tokens.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AccessLogPrivacy {
-    pub include_source_ip: bool,
-    pub include_user_agent: bool,
-}
 
 /// No in-memory fallback, retries, or unbounded task queue. Clones share one write
 /// permit; overload rejects immediately. A cancelled caller's admitted blocking
@@ -141,26 +134,14 @@ impl SqliteAccessLogger {
 impl AccessLogger for SqliteAccessLogger {
     async fn log_access(
         &self,
-        mut actor: Identity,
+        actor: Identity,
         resource: AccessedResource,
         purpose: PurposeOfUse,
         correlation_id: Option<Uuid>,
     ) -> Result<(), AccessLogError> {
-        // Never persist session identifiers: the caller may have supplied a token.
-        actor.session_id = None;
-        if !self.privacy.include_source_ip {
-            actor.source_ip = None;
-        }
-        if !self.privacy.include_user_agent {
-            actor.user_agent = None;
-        }
-        let entry = AccessLogEntry::new(actor, resource, purpose, correlation_id)?;
-        let json = serde_json::to_string(&entry).map_err(|_| sink_error())?;
-        if json.len() > 16_384 {
-            return Err(AccessLogError::Validation(
-                "access journal entry exceeds 16384 bytes".into(),
-            ));
-        }
+        let (entry, json) = self
+            .privacy
+            .prepare(actor, resource, purpose, correlation_id)?;
         self.run(move |conn| {
             diesel::sql_query(
                 "INSERT INTO access_log(access_id, timestamp_utc_us, entry_json) VALUES (?, ?, ?)",
@@ -179,7 +160,7 @@ impl AccessLogger for SqliteAccessLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arc_core::access_log::Sensitivity;
+    use arc_core::access_log::{AccessLogEntry, AccessLogQuery, Sensitivity};
     struct Journal(PathBuf);
     impl Journal {
         fn new() -> Self {
@@ -357,5 +338,15 @@ mod tests {
         assert_eq!(entries[0].actor.source_ip.as_deref(), Some("192.0.2.1"));
         assert_eq!(entries[0].actor.user_agent.as_deref(), Some("test-agent"));
         assert!(entries[0].actor.session_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn sqlite_search_is_unsupported() {
+        let journal = Journal::new();
+        let logger = journal.open().await;
+        assert!(matches!(
+            logger.search(&AccessLogQuery::default()).await,
+            Err(AccessLogError::Unsupported)
+        ));
     }
 }

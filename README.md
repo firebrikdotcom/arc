@@ -170,7 +170,7 @@ Run `make help` for the complete command list.
 - `arc-stack`: headless event-sourced stack assembly shared by adapters
 - `arc-ffi`: async native adapter runtime and shared core registry (UniFFI); no device sync
 - `arc-es-sqlite`: SQLite event, read-model, snapshot, and session stores
-- `arc-es-postgres`: Postgres event, read-model, and snapshot stores
+- `arc-es-postgres`: Postgres event, read-model, and snapshot stores, and the shared access log
 - `arc-es-nats`: NATS JetStream event publisher
 - `arc-web`: reusable Actix runtime and framework helpers
 - `arc-web-cli`: the published package that installs the `arc new` application and resource generator
