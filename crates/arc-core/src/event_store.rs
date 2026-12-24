@@ -27,6 +27,8 @@
 //!
 //! Callers take every other error of an append to mean that nothing was stored. When a store sent
 //! the commit and cannot tell its outcome, it MUST return [`EventStoreError::CommitUnknown`].
+//! Known exception: the PostgreSQL store of `arc-laravel` still returns a
+//! [`DatabaseError`](EventStoreError::DatabaseError) then (see `docs/laravel.md`).
 
 use crate::audit::AuditError;
 use crate::event::Event;

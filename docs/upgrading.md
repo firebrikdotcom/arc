@@ -93,6 +93,8 @@ that is already stored. No database change is needed.
   EventStoreError::DuplicateEvent { event_id } => { /* already stored: compare, then answer */ }
   ```
 
+- `arc-web`'s `AppError` answers it with 409 and `"error":"DuplicateEvent"`. It used to be a 500 with
+  "Storage error.".
 - Code that recognised a repeated id by a `DatabaseError` and its text, or by a
   `ConcurrencyConflict` after sending the same event again, should match `DuplicateEvent`.
 - Tests that append one `Event` value twice (a clone keeps its `event_id`) now get
@@ -112,6 +114,9 @@ concerns plain `dispatch` and `append`:
   `DatabaseError`. A `match` without a `_` arm needs a new one, and code that sends a command again
   after a `DatabaseError` should ask `CommandBusError::is_commit_unknown()` first. See
   [Safe retries](command-bus.md#safe-retries).
+- `arc-laravel` is the exception: its store still reports a commit lost on PostgreSQL as a
+  `DatabaseError`, so `is_commit_unknown()` is `false` there. Send such a command again only if its
+  events have fixed ids.
 - A custom `EventStore` that sends its commit over a network should return it too.
 - A custom `EventStore` keeps compiling. To support transactions, implement `append_batch` and
   `transaction_scope` together. A wrapper around another store must forward both; without that,

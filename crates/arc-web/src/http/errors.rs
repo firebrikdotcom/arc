@@ -47,7 +47,7 @@ impl ResponseError for AppError {
                     EventStoreError::CommitUnknown { .. } => HttpResponse::InternalServerError()
                         .json(serde_json::json!({
                             "error": "CommitUnknown",
-                            "message": "The request may or may not have been saved. Send the same request again, with the same ids, not a new one."
+                            "message": "The request may or may not have been saved. Check whether it was saved before you try again. Send it again only if it carries its own id, and use the same id: otherwise it can be saved twice."
                         })),
                     _ => HttpResponse::InternalServerError().json(serde_json::json!({
                         "error": "InternalServerError",
@@ -145,6 +145,11 @@ mod tests {
         let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"], "CommitUnknown");
+        // Event ids are random by default: a plain resend would save everything twice.
+        assert_eq!(
+            body["message"],
+            "The request may or may not have been saved. Check whether it was saved before you try again. Send it again only if it carries its own id, and use the same id: otherwise it can be saved twice."
+        );
         assert!(!body.to_string().contains("connection reset"));
     }
 }

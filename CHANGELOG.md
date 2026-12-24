@@ -43,7 +43,8 @@
   `dispatch`, `append` and `transaction` on PostgreSQL return it instead of a `DatabaseError`, and
   never retry it; SQLite returns it only for a disk I/O error during the commit. New
   `is_commit_unknown()` on `EventStoreError` and `CommandBusError`. `arc-web`'s `AppError` answers it
-  with 500 and `"error": "CommitUnknown"`.
+  with 500 and `"error": "CommitUnknown"`, and a message that says to check before sending again.
+  Exception: `arc-laravel`'s store still reports a lost commit on PostgreSQL as a `DatabaseError`.
 - New optional `EventStore` methods `append_batch` and `transaction_scope`, with defaults, so custom
   stores keep compiling (a transaction on them fails with `EventStoreError::Unsupported`). Helpers for
   them: `event_store::{BatchAppendError, TransactionScope, validate_batch}` and

@@ -239,7 +239,9 @@ Arc does not store request ids or first answers of its own; the event is the rec
 For work done offline on a device and sent later, see [Sending offline work](offline-queue.md).
 `arc-web`'s `AppError` answers a `DuplicateEvent` with 409 and
 `{"error":"DuplicateEvent","message":"This event id is already used.","event_id":"..."}`,
-and a `CommitUnknown` with 500 and `"error":"CommitUnknown"`.
+and a `CommitUnknown` with 500 and `"error":"CommitUnknown"`. Its message tells the client to check
+whether the request was saved, and to send it again only with an id of its own that stays the same.
+That is safe only if your application makes its event ids from that id, as above.
 
 ## Several aggregates in one transaction
 
