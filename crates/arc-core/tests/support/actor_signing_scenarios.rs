@@ -237,6 +237,7 @@ pub async fn snapshots_over_both_formats_still_load<B: Backend>(db: B) {
                 events: vec![event(id, 1, "Created")],
                 snapshot: Some(Snapshot::new(id, "Item", 1, state.clone())),
                 queue_publication: false,
+                personal: Vec::new(),
             })
             .await
             .unwrap();

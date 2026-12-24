@@ -214,6 +214,19 @@ Deleting the line does **not** turn it off: the trigger stays until a process st
 every process of the application the same value: between `true` and `false`, the last one that starts
 decides. Another value than `true`, `false`, `1` or `0` stops startup.
 
+## Forgettable payloads
+
+Off by default. Keeps the payload fields that an aggregate chooses in a separate table, so that a
+person's data can be erased. See [Forgettable payloads](forgettable-payloads.md) for how to choose
+fields, the steps to erase a person, and the limits.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARC_FORGETTABLE_PAYLOADS` | `false` | `true` creates the tables `event_personal_data` and `event_personal_erasures` and accepts events with forgettable fields; `false` refuses such events, and still reads and erases stored fields |
+
+Give every process of the application the same value. Another value than `true`, `false`, `1` or `0`
+stops startup.
+
 ## Access log
 
 Records who read sensitive data, in the handlers that call the logger. Off by default. See
@@ -229,8 +242,6 @@ Records who read sensitive data, in the handlers that call the logger. Off by de
 | `ACCESS_LOG_INCLUDE_USER_AGENT` | `false` | Save the reader's User-Agent |
 
 An invalid value, or a `sqlite` or `postgres` log that cannot be opened, stops startup.
-
-## Forgettable payloads
 
 ## Block changes to your own roles
 

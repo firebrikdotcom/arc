@@ -154,6 +154,7 @@ fn request(id: &str, sequence: i64, snapshot: bool) -> AppendRequest<'_> {
             created_at: 0,
         }),
         queue_publication: true,
+        personal: Vec::new(),
     }
 }
 

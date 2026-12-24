@@ -33,6 +33,9 @@ use crate::event::Event;
 #[cfg(test)]
 use crate::event::NewEvent;
 use crate::integrity::IntegrityError;
+use crate::personal::{
+    not_enabled, validate_records, ErasureReport, PersonalLookup, PersonalRecord,
+};
 use crate::snapshot::Snapshot;
 use async_trait::async_trait;
 use std::collections::HashSet;
@@ -125,6 +128,11 @@ pub enum EventStoreError {
         #[from]
         source: IntegrityError,
     },
+
+    /// The personal fields stored for an event do not match the hash in the event: somebody
+    /// changed the row (see [`personal`](crate::personal)).
+    #[error("the personal fields stored for event {event_id} were changed: they do not match the hash in the event")]
+    PersonalDataMismatch { event_id: Uuid },
 
     #[error("Database error: {message}")]
     DatabaseError { message: String },
@@ -245,6 +253,9 @@ impl EventStoreError {
             Self::Integrity { source } => Self::Integrity {
                 source: source.clone(),
             },
+            Self::PersonalDataMismatch { event_id } => Self::PersonalDataMismatch {
+                event_id: *event_id,
+            },
             Self::DatabaseError { message } => Self::database(message),
             Self::Transient { message } => Self::transient(message),
             Self::CommitUnknown { message } => Self::commit_unknown(message),
@@ -351,6 +362,9 @@ pub struct AppendRequest<'a> {
     /// Publish the events durably: they stay pending until acknowledged
     /// (see [`EventStore::append_to_with_publication`]).
     pub queue_publication: bool,
+    /// The personal fields taken out of `events` (see [`personal`](crate::personal)), empty for
+    /// most requests. A store saves them in the transaction of the events, or refuses the request.
+    pub personal: Vec<PersonalRecord>,
 }
 
 /// Why several appends in one database transaction stored nothing.
@@ -390,13 +404,15 @@ impl std::fmt::Debug for TransactionScope {
 }
 
 /// Helper for implementations of [`EventStore::append_batch`]: [`validate_audit_batch`] for
-/// every request, and [`EventStoreError::DuplicateEvent`] when an `event_id` is in the batch
-/// twice, in one request or in two.
+/// every request, [`validate_records`] for its personal fields, and
+/// [`EventStoreError::DuplicateEvent`] when an `event_id` is in the batch twice, in one request or
+/// in two.
 pub fn validate_batch(requests: &[AppendRequest<'_>]) -> Result<(), BatchAppendError> {
     let mut seen = HashSet::new();
     for (index, request) in requests.iter().enumerate() {
         let failed = |source| BatchAppendError { index, source };
         validate_audit_batch(request.aggregate_id, &request.events).map_err(failed)?;
+        validate_records(&request.events, &request.personal).map_err(failed)?;
         for event in &request.events {
             if !seen.insert(event.event_id) {
                 return Err(failed(EventStoreError::DuplicateEvent {
@@ -489,6 +505,8 @@ pub trait EventStore: Send + Sync {
     /// saves the snapshot best-effort: a snapshot failure is logged and never
     /// fails the append, because the event log stays authoritative. Stores that
     /// can, override this to commit events and snapshot in one transaction.
+    ///
+    /// The default refuses a request with `personal` fields: it has no place for them.
     async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
         let AppendRequest {
             aggregate_type,
@@ -497,7 +515,11 @@ pub trait EventStore: Send + Sync {
             events,
             snapshot,
             queue_publication,
+            personal,
         } = request;
+        if !personal.is_empty() {
+            return Err(not_enabled());
+        }
         if queue_publication {
             self.append_to_with_publication(aggregate_type, aggregate_id, version_check, events)
                 .await?;
@@ -549,6 +571,35 @@ pub trait EventStore: Send + Sync {
     /// part of one.
     async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
         Ok(None)
+    }
+
+    /// Whether new events may have forgettable fields (see [`personal`](crate::personal)): the
+    /// store saves [`AppendRequest::personal`] with the events. `false` by default; the command bus
+    /// then refuses an event with such fields.
+    fn supports_personal_data(&self) -> bool {
+        false
+    }
+
+    /// The personal fields of each of `event_ids`, in the same order. One answer must come from one
+    /// state of the database, so that an erasure at the same moment never looks like
+    /// [`PersonalLookup::Missing`]. Works whether or not
+    /// [new events may have such fields](Self::supports_personal_data).
+    async fn personal_data(&self, event_ids: &[Uuid]) -> EventStoreResult<Vec<PersonalLookup>> {
+        let _ = event_ids;
+        Err(EventStoreError::Unsupported)
+    }
+
+    /// Delete the personal fields of every event of one person, of all aggregate types in this
+    /// database, and record for each event that it was erased, in one transaction. The events do
+    /// not change. Safe to repeat; the report then says 0. A first answer of 0 means that nothing is
+    /// stored for this id: check it. Implementations refuse a blank id
+    /// ([`validate_subject`](crate::personal::validate_subject)).
+    ///
+    /// It cannot stop a command that is running from saving more: stop those first, and see the
+    /// steps in `docs/forgettable-payloads.md` for the copies that only the application knows.
+    async fn erase_subject(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+        let _ = subject_id;
+        Err(EventStoreError::Unsupported)
     }
 
     /// Append events to the store for a specific aggregate.
@@ -705,11 +756,25 @@ mod in_memory {
     pub struct InMemoryEventStore {
         events: Arc<TokioMutex<Vec<Event>>>,
         snapshots: Arc<TokioMutex<HashMap<(String, String), Snapshot>>>,
+        personal: Arc<TokioMutex<PersonalRows>>,
+        keep_personal: bool,
+    }
+
+    #[derive(Default)]
+    struct PersonalRows {
+        records: HashMap<Uuid, PersonalRecord>,
+        erased: HashSet<Uuid>,
     }
 
     impl InMemoryEventStore {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// Whether new events may have forgettable fields (see [`personal`](crate::personal)).
+        pub fn with_forgettable_payloads(mut self, on: bool) -> Self {
+            self.keep_personal = on;
+            self
         }
     }
 
@@ -797,6 +862,46 @@ mod in_memory {
             )
         }
 
+        async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
+            self.append_batch(vec![request])
+                .await
+                .map_err(|error| error.source)
+        }
+
+        fn supports_personal_data(&self) -> bool {
+            self.keep_personal
+        }
+
+        async fn personal_data(&self, event_ids: &[Uuid]) -> EventStoreResult<Vec<PersonalLookup>> {
+            let personal = self.personal.lock().await;
+            Ok(event_ids
+                .iter()
+                .map(|id| match personal.records.get(id) {
+                    _ if personal.erased.contains(id) => PersonalLookup::Erased,
+                    Some(record) => PersonalLookup::Stored(record.clone()),
+                    None => PersonalLookup::Missing,
+                })
+                .collect())
+        }
+
+        async fn erase_subject(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+            crate::personal::validate_subject(subject_id)?;
+            let mut personal = self.personal.lock().await;
+            let ids: Vec<Uuid> = personal
+                .records
+                .values()
+                .filter(|record| record.subject_id == subject_id)
+                .map(|record| record.event_id)
+                .collect();
+            for id in &ids {
+                personal.records.remove(id);
+                personal.erased.insert(*id);
+            }
+            Ok(ErasureReport {
+                events: ids.len() as u64,
+            })
+        }
+
         async fn append_batch(
             &self,
             requests: Vec<AppendRequest<'_>>,
@@ -805,9 +910,14 @@ mod in_memory {
             if requests.iter().any(|request| request.queue_publication) {
                 return Err(EventStoreError::Unsupported.into());
             }
+            if !self.keep_personal && requests.iter().any(|request| !request.personal.is_empty()) {
+                return Err(not_enabled().into());
+            }
             let mut snapshots = Vec::new();
             {
                 let mut store = self.events.lock().await;
+                let mut personal = self.personal.lock().await;
+                let mut records = Vec::new();
                 // A stored id anywhere in the batch wins over a version conflict.
                 for (index, request) in requests.iter().enumerate() {
                     reject_duplicates(&store, &request.events)
@@ -830,7 +940,11 @@ mod in_memory {
                         return Err(BatchAppendError { index, source });
                     }
                     snapshots.extend(request.snapshot);
+                    records.extend(request.personal);
                 }
+                personal
+                    .records
+                    .extend(records.into_iter().map(|record| (record.event_id, record)));
             }
             for snapshot in &snapshots {
                 self.save_snapshot(snapshot).await?;
@@ -839,8 +953,9 @@ mod in_memory {
         }
 
         async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
+            let personal = if self.keep_personal { "|personal" } else { "" };
             Ok(Some(TransactionScope::new(format!(
-                "memory:{:p}",
+                "memory:{:p}{personal}",
                 Arc::as_ptr(&self.events)
             ))))
         }

@@ -10,6 +10,7 @@ use arc_core::integrity::{
     open_sealed_snapshot, seal_snapshot, sign_next_event, signing_fingerprint, verify_event,
     EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError,
 };
+use arc_core::personal::{not_enabled, validate_records, ErasureReport, PersonalLookup};
 use arc_core::publication::{
     FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
 };
@@ -29,6 +30,7 @@ pub use arc_core::{Deserialize, Serialize};
 
 pub mod access_log;
 mod append_only;
+mod personal;
 pub mod read_model_store;
 mod schema_lock;
 pub mod session;
@@ -401,6 +403,7 @@ async fn ensure_aggregate_index(conn: &mut sqlx::PgConnection) -> EventStoreResu
 async fn initialize_locked(
     conn: &mut sqlx::PgConnection,
     append_only: Option<bool>,
+    forgettable: bool,
     policy: SchemaLockPolicy,
 ) -> EventStoreResult<()> {
     sqlx::raw_sql(EVENTS_SCHEMA)
@@ -423,6 +426,9 @@ async fn initialize_locked(
         .execute(&mut *conn)
         .await
         .map_err(sqlx_error)?;
+    if forgettable {
+        personal::create_tables(conn).await?;
+    }
     ensure_aggregate_index(conn).await?;
     let valid = sqlx::query_scalar::<_, bool>(PUBLICATION_INDEX_VALID)
         .fetch_optional(&mut *conn)
@@ -914,6 +920,8 @@ pub struct PostgresEventStore {
     /// Whether [`Self::initialize_schema`] installs or removes the append-only trigger; `None`
     /// leaves the database as it is.
     append_only: Option<bool>,
+    /// Whether new events may have forgettable fields (see `personal.rs`).
+    forgettable: bool,
 }
 
 #[derive(Clone)]
@@ -947,7 +955,7 @@ impl IntegrityConfig {
 
 impl PostgresEventStore {
     /// Install a [`WriteGuard`] that runs first inside every write transaction
-    /// (appends, publication acknowledgements and snapshot saves). Chains after
+    /// (appends, publication acknowledgements, snapshot saves and erasures). Chains after
     /// any constructor; calling it again replaces the previous guard. Clones of
     /// the store share the same guard.
     pub fn with_write_guard(mut self, guard: Arc<dyn WriteGuard>) -> Self {
@@ -987,41 +995,26 @@ impl PostgresEventStore {
         Ok(tx)
     }
 
-    async fn append_internal(
-        &self,
-        aggregate_type: &str,
-        aggregate_id: &str,
-        version_check: VersionCheck,
-        new_events: Vec<Event>,
-        queue_publication: bool,
-    ) -> EventStoreResult<()> {
-        if new_events.is_empty() {
+    /// Append one request; its snapshot is left to the caller.
+    async fn append_internal(&self, request: &AppendRequest<'_>) -> EventStoreResult<()> {
+        if request.events.is_empty() {
             return Ok(());
         }
 
         // Defense-in-depth: reject any event with invalid audit before touching the DB.
-        validate_audit_batch(aggregate_id, &new_events)?;
-        if let Some(event_id) = first_repeated_id(&new_events) {
+        validate_audit_batch(request.aggregate_id, &request.events)?;
+        if let Some(event_id) = first_repeated_id(&request.events) {
             return Err(EventStoreError::DuplicateEvent { event_id });
         }
+        validate_records(&request.events, &request.personal)?;
 
         let inserted = self
-            .write_appends(
-                &[AppendRequest {
-                    aggregate_type,
-                    aggregate_id,
-                    version_check,
-                    events: new_events,
-                    snapshot: None,
-                    queue_publication,
-                }],
-                false,
-            )
+            .write_appends(std::slice::from_ref(request), false)
             .await
             .map_err(|error| error.source)?;
-        if queue_publication {
+        if request.queue_publication {
             for inserted in &inserted {
-                self.publication.appended(aggregate_type, inserted);
+                self.publication.appended(request.aggregate_type, inserted);
             }
         }
         Ok(())
@@ -1051,6 +1044,9 @@ impl PostgresEventStore {
         requests: &[AppendRequest<'_>],
         check_cursors: bool,
     ) -> Result<Vec<Vec<(Uuid, i64)>>, BatchAppendError> {
+        if !self.forgettable && requests.iter().any(|request| !request.personal.is_empty()) {
+            return Err(not_enabled().into());
+        }
         let mut tx = self.begin_write().await?;
         if requests.len() > 1 {
             if let Err(error) = lock_streams(&mut tx, requests).await {
@@ -1154,6 +1150,7 @@ impl PostgresEventStore {
             aggregate_id,
             version_check,
             events: new_events,
+            personal,
             ..
         } = request;
         let mut inserted_ids: Vec<(Uuid, i64)> = Vec::with_capacity(new_events.len());
@@ -1275,6 +1272,9 @@ impl PostgresEventStore {
             // written for publication here.
             inserted_ids.push((event.event_id, row.try_get("id").map_err(sqlx_error)?));
         }
+        // After the events: a resent request is then a `DuplicateEvent`, also when the person was
+        // erased since the first one.
+        personal::insert(tx, personal).await?;
         Ok(inserted_ids)
     }
 
@@ -1331,6 +1331,7 @@ impl PostgresEventStore {
             ack_flush: DEFAULT_ACK_FLUSH_INTERVAL,
             schema_lock: None,
             append_only: None,
+            forgettable: false,
         }
     }
 
@@ -1659,7 +1660,7 @@ impl PostgresEventStore {
         let mut conn = self.pool.acquire().await.map_err(db_error)?.detach();
         let initialized = async {
             schema_lock::acquire(&mut conn, EVENTS_SCHEMA_LOCK, policy).await?;
-            initialize_locked(&mut conn, self.append_only, policy).await
+            initialize_locked(&mut conn, self.append_only, self.forgettable, policy).await
         }
         .await;
         release_schema_lock(conn).await;
@@ -1962,13 +1963,15 @@ impl EventStore for PostgresEventStore {
         version_check: VersionCheck,
         new_events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(
+        self.append_internal(&AppendRequest {
             aggregate_type,
             aggregate_id,
             version_check,
-            new_events,
-            false,
-        )
+            events: new_events,
+            snapshot: None,
+            queue_publication: false,
+            personal: Vec::new(),
+        })
         .await
     }
 
@@ -1979,14 +1982,28 @@ impl EventStore for PostgresEventStore {
         version_check: VersionCheck,
         new_events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(
+        self.append_internal(&AppendRequest {
             aggregate_type,
             aggregate_id,
             version_check,
-            new_events,
-            true,
-        )
+            events: new_events,
+            snapshot: None,
+            queue_publication: true,
+            personal: Vec::new(),
+        })
         .await
+    }
+
+    /// Events and their personal fields commit in one transaction. The snapshot is saved after it;
+    /// a failure there is only logged, because the event log stays authoritative.
+    async fn append_request(&self, request: AppendRequest<'_>) -> EventStoreResult<()> {
+        self.append_internal(&request).await?;
+        if let Some(snapshot) = &request.snapshot {
+            if let Err(error) = self.save_snapshot(snapshot).await {
+                tracing::warn!(%error, aggregate_type = request.aggregate_type, aggregate_id = request.aggregate_id, "snapshot write failed; next load replays");
+            }
+        }
+        Ok(())
     }
 
     /// Every request in one transaction: the write guard runs once, and so does the commit. As
@@ -2014,6 +2031,18 @@ impl EventStore for PostgresEventStore {
             }
         }
         Ok(())
+    }
+
+    fn supports_personal_data(&self) -> bool {
+        self.forgettable
+    }
+
+    async fn personal_data(&self, event_ids: &[Uuid]) -> EventStoreResult<Vec<PersonalLookup>> {
+        self.look_up_personal(event_ids).await
+    }
+
+    async fn erase_subject(&self, subject_id: &str) -> EventStoreResult<ErasureReport> {
+        self.erase_personal(subject_id).await
     }
 
     async fn transaction_scope(&self) -> EventStoreResult<Option<TransactionScope>> {
@@ -2049,7 +2078,8 @@ impl EventStore for PostgresEventStore {
             None => String::new(),
         };
         Ok(Some(TransactionScope::new(format!(
-            "postgres|{cluster}|{events}|{signing}|{guard}"
+            "postgres|{cluster}|{events}|{signing}|{guard}{}",
+            if self.forgettable { "|personal" } else { "" }
         ))))
     }
 
@@ -2860,6 +2890,7 @@ mod tests {
                     json!({ "revision": 1, "state": { "b": 1.5, "a": [1, 2] } }),
                 )),
                 queue_publication: false,
+                personal: Vec::new(),
             })
             .await
             .unwrap();
@@ -5800,6 +5831,7 @@ mod tests {
             )),
             events,
             queue_publication: true,
+            personal: Vec::new(),
         };
         let first = user_event("batch", 1);
         let taken = first.event_id;

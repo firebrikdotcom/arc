@@ -96,6 +96,8 @@ Only the driver is explicit: the SQLite event store still reads
 A native host that does not set them before `build_stack` stores unsigned events.
 [`ARC_EVENTS_APPEND_ONLY`](append-only-events.md) is read the same way; a host that does not set it
 leaves the append-only triggers as they are, and only `false` removes them.
+Without [`ARC_FORGETTABLE_PAYLOADS`](forgettable-payloads.md), commands with forgettable fields are
+refused.
 When `build_stack` fails it logs a fixed cause category (`event_store`,
 `read_model_store`, `event_bus` or `other`) before returning
 `StackInitializationFailed`.

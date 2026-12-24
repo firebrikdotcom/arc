@@ -19,6 +19,9 @@ and single-node applications.
   `DELETE` on `events`; `false` removes them, and `None` leaves them as they are. `arc-stack` calls it
   with `ARC_EVENTS_APPEND_ONLY` (`None` when not set). See
   `docs/append-only-events.md`.
+- Optional forgettable payload fields: `with_forgettable_payloads(true).await?` creates the tables for
+  them, and `erase_subject` deletes one person's fields. `arc-stack` calls it with
+  `ARC_FORGETTABLE_PAYLOADS`. See `docs/forgettable-payloads.md`.
 
 ## Example
 

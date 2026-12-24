@@ -18,6 +18,7 @@ use crate::event::Event;
 use crate::event_store::{
     AppendRequest, EventStore, EventStoreError, TransactionScope, VersionCheck,
 };
+use crate::personal::PersonalRecord;
 use crate::snapshot::Snapshot;
 use std::any::Any;
 use std::collections::HashMap;
@@ -153,6 +154,7 @@ async fn commit(store: &dyn EventStore, saves: Vec<Save>) -> CommandBusResult<()
             events: save.events.clone(),
             snapshot: save.snapshot.clone(),
             queue_publication: save.outlet.durable_publication,
+            personal: save.personal.clone(),
         })
         .collect();
     store
@@ -222,6 +224,7 @@ struct Save {
     version_check: VersionCheck,
     events: Vec<Event>,
     snapshot: Option<Snapshot>,
+    personal: Vec<PersonalRecord>,
     outlet: Outlet,
 }
 
@@ -382,7 +385,9 @@ impl Buffer {
             })?,
             None => bus.load(&aggregate_id).await?,
         };
-        let events = loaded.decide(&aggregate_id, command, context).await?;
+        let (events, personal) = loaded
+            .decide(store.as_ref(), &aggregate_id, command, context)
+            .await?;
         if !events.is_empty() {
             let version_check = loaded.version_check();
             let snapshot_due = bus.snapshot_due(&loaded, &events);
@@ -398,6 +403,7 @@ impl Buffer {
                 version_check,
                 events: events.clone(),
                 snapshot,
+                personal,
                 outlet: bus.outlet.clone(),
             });
         }

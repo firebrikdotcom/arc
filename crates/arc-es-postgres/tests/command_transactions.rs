@@ -177,6 +177,7 @@ fn request<'a>(kind: &'a str, id: &'a str, sequence: i64, event_id: Uuid) -> App
         events: vec![moved(kind, id, sequence, event_id)],
         snapshot: None,
         queue_publication: true,
+        personal: Vec::new(),
     }
 }
 

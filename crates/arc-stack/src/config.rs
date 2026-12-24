@@ -394,6 +394,20 @@ pub fn events_append_only() -> io::Result<Option<bool>> {
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
+/// Whether new events may have forgettable payload fields: `ARC_FORGETTABLE_PAYLOADS`, `false` when
+/// unset. Guide: `docs/forgettable-payloads.md`.
+///
+/// # Errors
+///
+/// A value other than `true`, `false`, `1` or `0`.
+pub fn forgettable_payloads() -> io::Result<bool> {
+    const NAME: &str = arc_core::personal::FORGETTABLE_PAYLOADS_ENV;
+    let value = env::var_os(NAME).map(|value| value.to_string_lossy().into_owned());
+    // The same values as every other on/off setting of the event store.
+    parse_sign_actor(NAME, value.as_deref())
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,6 +21,10 @@ EVENT_BUS=inprocess
 # turn it off again, set false: deleting the line leaves it on. Use the same value for every
 # process. See Arc append-only-events.md.
 # ARC_EVENTS_APPEND_ONLY=true
+# Keep the payload fields that an aggregate chooses in a separate table, so that a person's
+# data can be erased (off by default). Use the same value for every process. See Arc
+# forgettable-payloads.md.
+# ARC_FORGETTABLE_PAYLOADS=false
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24

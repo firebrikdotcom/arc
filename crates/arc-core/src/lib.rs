@@ -27,6 +27,7 @@ pub mod event;
 pub mod event_bus;
 pub mod event_store;
 pub mod integrity;
+pub mod personal;
 pub mod projection;
 pub mod publication;
 pub mod read_model_store;

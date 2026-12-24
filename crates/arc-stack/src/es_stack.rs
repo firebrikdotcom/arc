@@ -79,6 +79,7 @@ pub struct EsStores {
 /// Reads the `EVENT_INTEGRITY_*` settings and `ARC_EVENTS_APPEND_ONLY` from the process
 /// environment. The latter installs (`true`) or removes (`false`) the append-only trigger on
 /// `events`; unset, the trigger stays as it is.
+/// With `ARC_FORGETTABLE_PAYLOADS` on, it creates the tables for forgettable payload fields.
 pub async fn build_stores(
     driver: DatabaseDriver,
     database_url: &str,
@@ -107,6 +108,7 @@ async fn build_sqlite_event_store(
     database_url: &str,
 ) -> Result<SqliteEventStore, Box<dyn std::error::Error>> {
     let append_only = config::events_append_only()?;
+    let forgettable = config::forgettable_payloads()?;
     let event_store = match config::event_integrity()? {
         Some((key, key_id, sign_actor)) => {
             SqliteEventStore::new_with_integrity_key(database_url, key, key_id)
@@ -116,7 +118,7 @@ async fn build_sqlite_event_store(
         None => SqliteEventStore::new(database_url).await?,
     };
     event_store.apply_append_only(append_only).await?;
-    Ok(event_store)
+    Ok(event_store.with_forgettable_payloads(forgettable).await?)
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -129,6 +131,7 @@ async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn s
     use arc_es_postgres::{PostgresEventStore, PostgresReadModelStore};
 
     let append_only = config::events_append_only()?;
+    let forgettable = config::forgettable_payloads()?;
     let event_store = match config::event_integrity()? {
         Some((key, key_id, sign_actor)) => {
             PostgresEventStore::new_with_integrity_key(database_url, key, key_id)
@@ -137,7 +140,8 @@ async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn s
         }
         None => PostgresEventStore::new(database_url).await?,
     }
-    .with_append_only(append_only);
+    .with_append_only(append_only)
+    .with_forgettable_payloads(forgettable);
     event_store.initialize_schema().await?;
 
     let read_model_store_impl = PostgresReadModelStore::new(database_url).await?;
@@ -185,6 +189,8 @@ pub async fn build<A: Aggregate>(
 /// from the process environment; when they are unset, events are stored unsigned. They
 /// read `ARC_EVENTS_APPEND_ONLY` the same way; when it is unset, the append-only
 /// trigger stays as it is.
+/// They read `ARC_FORGETTABLE_PAYLOADS` too; when it is unset, a command with forgettable fields is
+/// refused.
 pub async fn build_with_driver<A: Aggregate>(
     driver: DatabaseDriver,
     database_url: &str,

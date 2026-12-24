@@ -38,7 +38,8 @@ arc: events is append-only (ARC_EVENTS_APPEND_ONLY); see docs/append-only-events
 The same goes for a delete that reaches `events` through a foreign key of your own.
 
 Everything Arc does keeps working: saving events, `bus.transaction`, refusing duplicate events,
-snapshots, publishing, rebuilding read models, and Arc's own schema upgrades.
+snapshots, publishing, rebuilding read models, [erasing a person](forgettable-payloads.md), and Arc's
+own schema upgrades.
 
 **It is off by default**, for new and existing apps: without the setting, Arc never installs the trigger.
 
@@ -140,7 +141,8 @@ test database.
    DELETE FROM snapshots; DELETE FROM events;
    ```
 
-   Then empty your read-model tables (`users_view`, for example).
+   Then empty your read-model tables (`users_view`, for example), and `event_personal_data` and
+   `event_personal_erasures` if you use [forgettable payloads](forgettable-payloads.md).
 5. **Turn it on**: set `ARC_EVENTS_APPEND_ONLY=true` again for every process.
 6. **Restart them all**, and [check it](#turn-it-on).
 

@@ -171,6 +171,36 @@ variant needs an arm for each. Your own `AccessLogger` keeps compiling; its `sea
 
 ### Forgettable payloads
 
+Nothing changes unless you set `ARC_FORGETTABLE_PAYLOADS=true` and choose fields. There is no migration:
+Arc creates the two tables at the first start with the setting on. To use it, follow
+[Turn it on](forgettable-payloads.md#turn-it-on). Upgrade every process first, and do not go back to an
+older Arc version after the first event with such fields: it would show markers as values.
+
+For your code:
+
+- `AppendRequest` has a new field, `personal`. Code that builds one adds `personal: Vec::new()`. A store
+  of your own that destructures it must refuse a request where it is not empty
+  (`arc_core::personal::not_enabled()`), or save it.
+- `EventStoreError` has a new variant, `PersonalDataMismatch { event_id }`: a `match` without a `_` arm
+  needs a new one.
+- An event store of your own that wraps another one must forward `supports_personal_data`,
+  `personal_data` and `erase_subject`.
+- Projectors that an earlier `arc generate resource` or `arc new` made stop at the first erased name. The
+  guide has [the function to replace](forgettable-payloads.md#a-generated-app). Do this before you
+  choose fields.
+- With the setting off, a command is refused when its payload has a top-level `$arc_personal` that looks
+  exactly like Arc's. Other uses of that key keep working.
+
+### Several resources with an API
+
+In an app with more than one `arc generate resource ... --api`, only the first resource answered, and
+the others gave 404. Correct every existing resource before you generate another one: an old one that
+is registered first also hides the new ones. Change its `src/domain/<resource>/api.rs`. The addresses
+stay the same:
+
+- in `config`: `web::scope("")` becomes `web::scope("/customers")`;
+- above the handlers: `"/customers"` becomes `""`, and `"/customers/{id}"` becomes `"/{id}"`.
+
 ### Android and offline work
 
 Documentation only; nothing to change. See [Sending offline work](offline-queue.md) if your app

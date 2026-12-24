@@ -802,6 +802,8 @@ store's tables only, not `projection_checkpoints`, which belongs to the read-mod
 ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Two ways to keep Arc read
 models over events a Laravel app appends:
 
+- **[Forgettable payloads](forgettable-payloads.md) are not supported.** A command whose aggregate
+  chooses forgettable fields is refused, and nothing is saved.
 - **An append-only `events` table.** `arc-laravel` does not read `ARC_EVENTS_APPEND_ONLY`, but works on
   a database where an Arc process turned it on. See
   [Append-only events table](append-only-events.md#rust-code-and-laravel-apps).

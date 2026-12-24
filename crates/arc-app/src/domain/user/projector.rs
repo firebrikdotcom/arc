@@ -17,6 +17,7 @@ use arc_core::event::Event;
 #[cfg(test)]
 use arc_core::event::NewEvent;
 use arc_core::event_store::EventStore;
+use arc_core::personal::Personal;
 use arc_core::projection::{ProjectionError, ProjectionResult, Projector};
 use arc_core::read_model_store::{ReadModelStore, Upsert};
 use async_trait::async_trait;
@@ -76,9 +77,9 @@ impl Projector for UserProjector {
                 "UserRegistered" => {
                     row = Some(json!({
                         "id": stored.aggregate_id,
-                        "name": payload_str(&stored.payload, "name")?,
-                        "email": payload_str(&stored.payload, "email")?,
-                        "password_hash": payload_str(&stored.payload, "password_hash")?,
+                        "name": payload_str(&stored, "name")?,
+                        "email": payload_str(&stored, "email")?,
+                        "password_hash": payload_str(&stored, "password_hash")?,
                         "version": stored.sequence,
                     }))
                 }
@@ -99,7 +100,7 @@ impl Projector for UserProjector {
                         "EmailChanged" => "email",
                         _ => "password_hash",
                     };
-                    current[field] = json!(payload_str(&stored.payload, field)?);
+                    current[field] = json!(payload_str(&stored, field)?);
                     current["version"] = json!(stored.sequence);
                 }
                 _ => {}
@@ -123,9 +124,9 @@ impl Projector for UserProjector {
             "UserRegistered" => {
                 let row = json!({
                     "id": id,
-                    "name": payload_str(&event.payload, "name")?,
-                    "email": payload_str(&event.payload, "email")?,
-                    "password_hash": payload_str(&event.payload, "password_hash")?,
+                    "name": payload_str(event, "name")?,
+                    "email": payload_str(event, "email")?,
+                    "password_hash": payload_str(event, "password_hash")?,
                     "version": event.sequence,
                 });
                 store
@@ -167,13 +168,13 @@ impl Projector for UserProjector {
 
                 match event.event_type.as_str() {
                     "ProfileUpdated" => {
-                        row["name"] = json!(payload_str(&event.payload, "name")?);
+                        row["name"] = json!(payload_str(event, "name")?);
                     }
                     "EmailChanged" => {
-                        row["email"] = json!(payload_str(&event.payload, "email")?);
+                        row["email"] = json!(payload_str(event, "email")?);
                     }
                     "PasswordChanged" => {
-                        row["password_hash"] = json!(payload_str(&event.payload, "password_hash")?);
+                        row["password_hash"] = json!(payload_str(event, "password_hash")?);
                     }
                     _ => unreachable!(),
                 }
@@ -192,10 +193,18 @@ impl Projector for UserProjector {
     }
 }
 
-fn payload_str<'a>(payload: &'a Value, field: &str) -> ProjectionResult<&'a str> {
-    payload.get(field).and_then(Value::as_str).ok_or_else(|| {
-        ProjectionError::other(format!("event payload missing string field '{field}'"))
-    })
+/// The value, or a text in its place when it was a forgettable field and is gone
+/// (`docs/forgettable-payloads.md`). The text has the user's id, because `users_view` can allow an
+/// e-mail address only once. As a password hash it matches no password.
+fn payload_str(event: &Event, field: &str) -> ProjectionResult<String> {
+    match serde_json::from_value(event.payload[field].clone()) {
+        Ok(Personal::Value(value)) => Ok(value),
+        Ok(Personal::Erased) => Ok(format!("[erased {}]", event.aggregate_id)),
+        Ok(Personal::Missing) => Ok(format!("[missing {}]", event.aggregate_id)),
+        _ => Err(ProjectionError::other(format!(
+            "event payload missing string field '{field}'"
+        ))),
+    }
 }
 
 fn project_err(p: &UserProjector, event: &Event, message: impl Into<String>) -> ProjectionError {

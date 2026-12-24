@@ -584,7 +584,13 @@ impl LaravelEventStore {
             events: new_events,
             snapshot,
             queue_publication,
+            personal,
         } = request;
+        if !personal.is_empty() {
+            return Err(EventStoreError::other(
+                "arc-laravel cannot store forgettable payload fields (see docs/forgettable-payloads.md); nothing was saved",
+            ));
+        }
         if new_events.is_empty() {
             return Ok(());
         }
@@ -2025,6 +2031,7 @@ impl EventStore for LaravelEventStore {
             events,
             snapshot: None,
             queue_publication: true,
+            personal: Vec::new(),
         })
         .await
     }
@@ -2148,6 +2155,7 @@ impl EventStore for LaravelEventStore {
             events,
             snapshot: None,
             queue_publication: false,
+            personal: Vec::new(),
         })
         .await
     }

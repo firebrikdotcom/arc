@@ -53,3 +53,7 @@ required-features = ["test-utils"]
 [[test]]
 name = "offline_queue_guide"
 required-features = ["test-utils"]
+
+[[test]]
+name = "forgettable_payloads"
+required-features = ["test-utils"]

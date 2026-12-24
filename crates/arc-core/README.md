@@ -15,6 +15,8 @@ storage adapters. It has no web framework or database dependency.
 - `CommandBus`: load aggregate, handle command, append events, publish events.
   `CommandBus::transaction` saves the commands of several aggregates together or not at all. See
   ADR 0007.
+- `personal`: payload fields that can be erased later (`Aggregate::forgettable`,
+  `EventStore::erase_subject`), while the events and their signatures stay valid. See ADR 0008.
 - `ReadModelStore`: backend-neutral read-model persistence trait.
 - `Projector` and `ProjectionEngine`: rebuildable projections with per-aggregate checkpoints.
   `ProjectionEngine::sync_all()` is the startup entry point: it rebuilds a projection only when
