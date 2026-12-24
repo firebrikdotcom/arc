@@ -16,6 +16,8 @@ async-trait.workspace = true
 actix-session.workspace = true
 actix-web.workspace = true
 futures-util.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 arc-auth-admin = { path = "../arc-auth-admin", version = "0.13.0" }
@@ -23,8 +25,10 @@ arc-auth-db = { path = "../arc-auth-db", version = "0.13.0" }
 arc-auth-session = { path = "../arc-auth-session", version = "0.13.0" }
 arc-core = { path = "../arc-core", version = "0.13.0", features = ["test-utils"] }
 actix.workspace = true
+actix-http = "3"
+diesel.workspace = true
 tokio.workspace = true
-serde_json.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [[example]]

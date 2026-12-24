@@ -119,6 +119,47 @@ test('idle revocation fails closed during outage and completes after recovery', 
   await page.goto('/resources');
   await expect(page).toHaveURL(/\/signin$/);
 });
+test('viewer can open the list but gets the 403 page on save', async ({page, browser}) => {
+  await page.setViewportSize({width: 390, height: 844});
+  await page.goto('/fixture/login/vera');
+  expect((await page.goto('/browser/records')).status()).toBe(200);
+  const saved = await page.locator('#saved').textContent();
+  const [refused] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === 'POST'),
+    page.getByRole('button', {name: 'Save'}).click(),
+  ]);
+  expect(refused.status()).toBe(403);
+  await expect(page).toHaveTitle('Access denied');
+  await expect(page.getByRole('heading', {name: 'Access denied'})).toBeVisible();
+  await expect(page.getByText('You do not have access to this operation.')).toBeVisible();
+  // The app's own layout and stylesheet, and nothing wider than the phone screen.
+  await expect(page.locator('.focused-panel')).toHaveCSS('border-top-width', '2px');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.goBack();
+  await expect(page.getByRole('heading', {name: 'Records'})).toBeVisible();
+  expect((await page.goto('/browser/records')).status()).toBe(200);
+  await expect(page.locator('#saved')).toHaveText(saved);
+  await page.getByRole('button', {name: 'Save'}).click();
+  await page.getByRole('link', {name: 'Return home'}).click();
+  await expect(page).toHaveURL(`${baseURL}/`);
+  const editor = await browser.newContext({baseURL});
+  try {
+    const alice = await editor.newPage();
+    await alice.goto('/fixture/login/alice');
+    expect((await alice.request.post('/browser/records')).status()).toBe(201);
+  } finally { await editor.close(); }
+});
+test('API viewer gets JSON 403 on POST', async ({request}) => {
+  const vera = await (await request.get('/fixture/login/vera')).json();
+  const headers = {Authorization: `Bearer ${vera.token}`};
+  expect((await request.get('/api/records', {headers})).status()).toBe(200);
+  const refused = await request.post('/api/records', {headers: {...headers, Accept: 'text/html'}});
+  expect(refused.status()).toBe(403);
+  expect(refused.headers()['content-type']).toBe('application/json');
+  expect(await refused.json()).toEqual({error: 'Forbidden', message: 'You do not have access to this operation.'});
+  const alice = await (await request.get('/fixture/login/alice')).json();
+  expect((await request.post('/api/records', {headers: {Authorization: `Bearer ${alice.token}`}})).status()).toBe(201);
+});
 async function openSocket(page) {
   await page.evaluate(() => {
     window.messages = [];

@@ -1,7 +1,7 @@
 //! TEST ONLY. Deliberately exposes fixture controls; never deploy this example.
 use actix::{Actor, Addr};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
-use actix_web::{cookie::Key, web, App, HttpResponse, HttpServer};
+use actix_web::{cookie::Key, http::header::ContentType, web, App, HttpResponse, HttpServer};
 use arc_auth_core::IdentityStore;
 use arc_auth_db::{DbIdentityPlugin, DbIdentityStore};
 use arc_auth_rbac::RequireRoles;
@@ -18,8 +18,40 @@ use arc_web::{
         server::{BroadcastToRoom, BroadcastToUser, WsServer},
     },
 };
-use arc_web::{ArcPlugin, PluginSetupContext};
-use std::sync::Arc;
+use arc_web::{
+    ui::{TemplateBundle, TemplateDef, TemplateName, UiHost, UiRegistry},
+    ArcPlugin, PluginSetupContext,
+};
+use diesel::Connection;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+/// The layout and stylesheet every `arc new --ui` application starts with.
+const LAYOUT: TemplateDef = TemplateDef {
+    name: TemplateName("layouts/public.html"),
+    source: include_str!("../../../arc-cli/templates/resources/views/layouts/public.html"),
+};
+const STYLES: &str = include_str!("../../../arc-cli/templates/public/styles.css");
+
+/// Records that `viewer` may read and only `admin` may add to.
+fn record_roles() -> RequireRoles {
+    RequireRoles::new(&["admin", "viewer"]).with_write_roles(&["admin"])
+}
+async fn records(saved: web::Data<AtomicUsize>) -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type(ContentType::html())
+        .body(format!(
+            "<main><h1>Records</h1><p id=\"saved\">{}</p>\
+         <form method=\"post\"><button>Save</button></form></main>",
+            saved.load(Ordering::SeqCst)
+        ))
+}
+async fn save_record(saved: web::Data<AtomicUsize>) -> HttpResponse {
+    saved.fetch_add(1, Ordering::SeqCst);
+    HttpResponse::Created().finish()
+}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -40,14 +72,21 @@ async fn main() -> std::io::Result<()> {
             project_root: std::path::Path::new("/tmp"),
         })
         .await?;
+    let mut connection = diesel::SqliteConnection::establish(&path).unwrap();
+    diesel::connection::SimpleConnection::batch_execute(
+        &mut connection,
+        "INSERT INTO roles (id, name) VALUES ('viewer', 'viewer')",
+    )
+    .unwrap();
+    drop(connection);
     let store = DbIdentityStore::new(&path);
-    for name in ["alice", "bob"] {
+    for (name, role) in [("alice", "admin"), ("bob", "admin"), ("vera", "viewer")] {
         store
             .create_user(
                 name,
                 &format!("{name}@example.test"),
                 "test-only-password",
-                &["admin".into()],
+                &[role.into()],
             )
             .await
             .unwrap();
@@ -60,6 +99,16 @@ async fn main() -> std::io::Result<()> {
     let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
     let sockets = WsServer::new().start();
     let key = Key::generate();
+    let host = UiHost {
+        owner: "fixture",
+        templates: TemplateBundle {
+            templates: &[LAYOUT],
+        },
+        admin_layout: LAYOUT.name,
+        public_layout: LAYOUT.name,
+    };
+    let registry = web::Data::new(UiRegistry::build(Some(&host), &[]).unwrap().unwrap());
+    let saved = web::Data::new(AtomicUsize::new(0));
     let server = HttpServer::new(move || App::new()
         .app_data(web::Data::new(outage_path.clone()))
         .app_data(web::Data::from(identities.clone()))
@@ -67,10 +116,13 @@ async fn main() -> std::io::Result<()> {
         .app_data(web::Data::new(websocket_origins.clone()))
         .app_data(web::Data::from(sessions.clone()))
         .app_data(web::Data::new(sockets.clone()))
+        .app_data(registry.clone())
+        .app_data(saved.clone())
         .wrap(SessionMiddleware::builder(CookieSessionStore::default(), key.clone()).cookie_secure(false).cookie_http_only(true).build())
         .route("/signin", web::get().to(|| async { HttpResponse::Ok().content_type("text/html").body("<main>Sign in required</main>") }))
         .configure(arc_auth_admin::routes)
         .route("/fixture/csrf", web::get().to(|session: Session| async move { HttpResponse::Ok().body(arc_web::helpers::csrf::get_csrf_token(&session)) }))
+        .route("/public/styles.css", web::get().to(|| async { HttpResponse::Ok().content_type("text/css").body(STYLES) }))
         .route("/health", web::get().to(|| async { HttpResponse::Ok().finish() }))
         .route("/", web::get().to(|| async { HttpResponse::Ok().content_type("text/html").body("<main>Security test fixture</main>") }))
         .route("/fixture/login/{name}", web::get().to(|name: web::Path<String>, session: Session, store: web::Data<dyn IdentityStore>, sessions: web::Data<dyn SessionStore>| async move {
@@ -105,6 +157,8 @@ async fn main() -> std::io::Result<()> {
         }))
         .service(web::resource("/resources").wrap(RequireSession).wrap(IdleTimeoutMiddleware::new(900)).route(web::get().to(|| async { HttpResponse::Ok().body("resource-data") })))
         .route("/fixture/expire", web::post().to(|session: Session| async move { session.insert("last_active_at", 1u64).unwrap(); HttpResponse::NoContent().finish() }))
+        .service(web::resource("/browser/records").wrap(record_roles()).wrap(RequireSession).wrap(IdleTimeoutMiddleware::new(900)).route(web::get().to(records)).route(web::post().to(save_record)))
+        .service(web::resource("/api/records").wrap(record_roles()).wrap(JwtMiddleware).route(web::get().to(records)).route(web::post().to(save_record)))
         .service(web::scope("/browser").wrap(RequireRoles::new(&["admin"])).wrap(RequireSession).wrap(IdleTimeoutMiddleware::new(900)).route("/admin", web::get().to(|| async { HttpResponse::Ok().body("admin-data") })))
         .service(web::scope("/api").wrap(RequireRoles::new(&["admin"])).wrap(JwtMiddleware).route("/admin", web::get().to(|| async { HttpResponse::Ok().body("admin-data") })))
         .route("/ws", web::get().to(ws_handler))
