@@ -175,8 +175,9 @@ very large log the pass still runs for a while each interval. Raise
 
 ## `arc: events is append-only (ARC_EVENTS_APPEND_ONLY)`
 
-A statement tried to change or delete saved events, and the application has
-[`ARC_EVENTS_APPEND_ONLY`](append-only-events.md) on. If the change is intended, follow
+A statement tried to change or delete saved events, and a process of the application was started with
+[`ARC_EVENTS_APPEND_ONLY=true`](append-only-events.md). Deleting that line does not turn it off: only a
+start with `ARC_EVENTS_APPEND_ONLY=false` does. If the change is intended, follow
 [Change events on purpose](append-only-events.md#change-events-on-purpose). If a migration fails with
 this error, it runs `UPDATE events` or `DELETE FROM events`: the same steps apply.
 

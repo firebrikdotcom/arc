@@ -203,10 +203,39 @@ The erased fields read as `Erased`. The table `event_personal_erasures` keeps th
 time, but not who the person was. If a row comes back later, from a partly restored backup for example,
 Arc still answers `Erased`, and `erase_subject` deletes it again.
 
-**Database rights (PostgreSQL).** The role that erases needs `SELECT` and `DELETE` on
-`event_personal_data`, and `SELECT` and `INSERT` on `event_personal_erasures`. The app's normal role
-needs `SELECT` and `INSERT` on the first and `SELECT` on the second. Nobody needs `UPDATE` or `DELETE`
-on `events`, so this works with [`ARC_EVENTS_APPEND_ONLY`](append-only-events.md).
+### Database rights (PostgreSQL)
+
+Saving, reading and erasing never need `UPDATE` or `DELETE` on `events`, so all of this works with
+[`ARC_EVENTS_APPEND_ONLY`](append-only-events.md).
+
+| Work | `event_personal_data` | `event_personal_erasures` |
+|---|---|---|
+| Save and read events | `SELECT`, `INSERT` | `SELECT` |
+| Erase a person | `SELECT`, `DELETE` | `SELECT`, `INSERT` |
+
+If your servers use
+[a role that does not own `events`](append-only-events.md#a-role-that-does-not-own-events-postgresql),
+its steps make `arc_app` the owner of both tables, and it can save, read and erase. There is nothing
+more to do. If you turn the setting on later, `arc_app` creates the tables itself.
+
+You can also let only a third role erase, so that the password of the app is not enough for it. Run
+this as a database admin after the other steps, and again each time you repeat them:
+
+```sql
+CREATE ROLE arc_privacy LOGIN PASSWORD 'change-me';   -- the first time only
+GRANT USAGE ON SCHEMA public TO arc_privacy;
+ALTER TABLE event_personal_data OWNER TO arc_owner;
+ALTER TABLE event_personal_erasures OWNER TO arc_owner;
+REVOKE ALL ON event_personal_data, event_personal_erasures FROM arc_app;
+GRANT SELECT, INSERT ON event_personal_data TO arc_app;
+GRANT SELECT ON event_personal_erasures TO arc_app;
+GRANT SELECT, DELETE ON event_personal_data TO arc_privacy;
+GRANT SELECT, INSERT ON event_personal_erasures TO arc_privacy;
+```
+
+`arc_privacy` has no rights on `events`, so do not start a server with it. Erase with a small program
+that calls `PostgresEventStore::new(url).await?.erase_subject("c-1").await?`. The rebuild in step 3
+still runs with `arc_app`.
 
 ## Limits
 

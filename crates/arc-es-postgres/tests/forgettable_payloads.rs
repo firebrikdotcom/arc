@@ -201,3 +201,97 @@ async fn the_write_guard_covers_an_erasure() {
     assert!(error.contains("read only"), "{error}");
     assert_eq!(store.erase_subject("p1").await.unwrap().events, 1);
 }
+
+/// The roles of the two guides, with their own SQL: the servers' role does not own `events`, and
+/// owns the personal tables, or leaves erasing to a third role.
+#[tokio::test]
+async fn the_documented_roles_work() {
+    let sql_blocks = |guide: &str, heading: &str| -> Vec<String> {
+        let section = guide.split(heading).nth(1).unwrap();
+        let section = section.split("\n## ").next().unwrap();
+        let blocks = section.split("```sql").skip(1);
+        blocks
+            .map(|block| block.split("```").next().unwrap().to_string())
+            .collect()
+    };
+    let append_only = include_str!("../../../docs/append-only-events.md");
+    let guide = include_str!("../../../docs/forgettable-payloads.md");
+    let two_roles = sql_blocks(append_only, "\n## A role that does not own");
+    let third_role = sql_blocks(guide, "\n### Database rights (PostgreSQL)").remove(0);
+    let Some(db) = Pg::new().await else {
+        eprintln!("skipped: no live database configured");
+        return;
+    };
+    let id = Uuid::new_v4().simple().to_string();
+    let role = |name: &str| format!("arc_{name}_{id}");
+    let adapt = |sql: &str| {
+        ["owner", "app", "privacy"]
+            .iter()
+            .fold(sql.replace("public", &db.schema), |sql, name| {
+                sql.replace(&format!("arc_{name}"), &role(name))
+            })
+    };
+    let connect = async |name: &str| {
+        let url = format!("{}%20-crole%3D{}", db.url, role(name));
+        let store = PostgresEventStore::new(&url).await.unwrap();
+        store.with_append_only(true).with_forgettable_payloads(true)
+    };
+    // The owner's tables, handed over; `Pg::new` made some of them as the admin.
+    db.exec(&format!("CREATE ROLE {} LOGIN", role("owner")))
+        .await;
+    db.exec(&adapt(&two_roles[0])).await;
+    for table in db.tables().await {
+        db.exec(&format!("ALTER TABLE {table} OWNER TO {}", role("owner")))
+            .await;
+    }
+    let owner = connect("owner").await;
+    owner.initialize_schema().await.unwrap();
+    raw_sql(AssertSqlSafe(adapt(&two_roles[1])))
+        .execute(owner.pool())
+        .await
+        .unwrap();
+
+    let app = connect("app").await;
+    app.initialize_schema().await.unwrap();
+    let customers = bus::<Customer>(app.clone(), &Published::default());
+    let save = async |id: &str| {
+        customers
+            .dispatch(register(id, "p1", "Ada"), ctx())
+            .await
+            .unwrap();
+        lookup(&app, id).await
+    };
+    assert!(matches!(save("c1").await, PersonalLookup::Stored(_)));
+    assert_eq!(app.erase_subject("p1").await.unwrap().events, 1);
+    // Turned on later: the app's role creates the tables.
+    db.exec("DROP TABLE event_personal_data, event_personal_erasures")
+        .await;
+    app.initialize_schema().await.unwrap();
+    assert!(matches!(save("c2").await, PersonalLookup::Stored(_)));
+
+    db.exec(&adapt(&third_role)).await;
+    app.initialize_schema().await.unwrap();
+    assert!(matches!(save("c3").await, PersonalLookup::Stored(_)));
+    let refused = app.erase_subject("p1").await.unwrap_err().to_string();
+    assert!(
+        refused.contains("DELETE on event_personal_data"),
+        "{refused}"
+    );
+    let privacy = connect("privacy").await;
+    assert_eq!(privacy.erase_subject("p1").await.unwrap().events, 2);
+    assert!(privacy.stream_all(0).await.is_err(), "no right on events");
+    assert_eq!(lookup(&app, "c3").await, PersonalLookup::Erased);
+
+    for store in [&owner, &app, &privacy] {
+        store.pool().close().await;
+    }
+    let roles = ["app", "privacy", "owner"].map(role).join(", ");
+    db.exec(&format!("DROP OWNED BY {roles}; DROP ROLE {roles}"))
+        .await;
+}
+
+async fn lookup(store: &PostgresEventStore, id: &str) -> PersonalLookup {
+    let events = store.load_stream("Customer", id).await.unwrap();
+    let ids = [events[0].event_id];
+    store.personal_data(&ids).await.unwrap().remove(0)
+}

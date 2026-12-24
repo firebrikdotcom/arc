@@ -5,6 +5,7 @@ use arc_core::event_store::{AppendRequest, EventStore, EventStoreError, VersionC
 use arc_core::snapshot::Snapshot;
 use arc_es_sqlite::SqliteEventStore;
 use diesel::{connection::SimpleConnection, prelude::*, sql_types};
+use std::cell::RefCell;
 use std::time::Duration;
 
 const REFUSED: &str =
@@ -45,8 +46,8 @@ impl Db {
         let store = SqliteEventStore::new(self.url()).await.unwrap();
         store.with_publication_grace(Duration::ZERO)
     }
-    /// What a process does at its start with the setting on or off.
-    async fn start(&self, on: bool) -> SqliteEventStore {
+    /// What a process does at its start with the setting on, off or (`None`) not set.
+    async fn start(&self, on: impl Into<Option<bool>>) -> SqliteEventStore {
         let store = self.store().await;
         store.apply_append_only(on).await.unwrap();
         store
@@ -132,6 +133,30 @@ async fn append_only_is_off_by_default() {
     db.exec("UPDATE events SET actor_id = 'x'; DELETE FROM events");
 }
 
+/// Not set means: never install, never remove. So one process that has it on is enough, whatever
+/// the order of the starts.
+#[tokio::test]
+async fn an_unset_setting_leaves_the_triggers_as_they_are() {
+    let db = Db::new();
+    for (setting, triggers) in [
+        (None, 0),
+        (Some(true), 2),
+        (None, 2),
+        (Some(true), 2),
+        (Some(false), 0),
+        (None, 0),
+    ] {
+        db.start(setting).await;
+        assert_eq!(db.triggers(), triggers, "{setting:?}");
+    }
+    // It repairs nothing either, and needs no `events` table.
+    db.start(true).await;
+    db.exec("DROP TRIGGER arc_events_no_delete");
+    db.start(None).await;
+    assert_eq!(db.triggers(), 1);
+    Db::empty().start(None).await;
+}
+
 #[tokio::test]
 async fn append_only_refuses_update_and_delete() {
     let db = Db::new();
@@ -176,6 +201,14 @@ async fn replace_into_is_not_refused_without_recursive_triggers() {
     store.append_request(request("a", 1)).await.unwrap();
     db.exec(&duplicate("REPLACE"));
     assert_eq!(store.load("a").await.unwrap()[0].event_type, "Replaced");
+    // Also with a new id, for the same place in the stream.
+    db.exec(
+        &duplicate("REPLACE")
+            .replace("SELECT event_id", "SELECT 'new-' || event_id")
+            .replace("'Replaced'", "'Again'"),
+    );
+    let types = "SELECT count(*) AS n FROM events WHERE event_type = 'Again'";
+    assert_eq!((db.events(), db.number(types)), (1, 1));
 }
 
 #[tokio::test]
@@ -242,9 +275,9 @@ async fn turning_off_removes_only_arcs_triggers_at_next_start() {
 /// A second start writes nothing, and does not wait for a writer.
 #[tokio::test]
 async fn matching_state_only_reads() {
-    for on in [false, true] {
+    for on in [Some(false), Some(true), None] {
         let db = Db::new();
-        db.start(on).await;
+        db.start(on.unwrap_or(true)).await;
         let version = db.schema_version();
         let mut writer = db.connect();
         writer.batch_execute("BEGIN IMMEDIATE").unwrap();
@@ -324,9 +357,11 @@ async fn failures_name_the_setting() {
     assert!(error.contains("run the migrations first"), "{error}");
     db.start(false).await;
 
+    // A process that may only read starts when the setting is not set.
     let db = Db::new();
     let read_only = format!("file:{}?mode=ro", db.url());
     let store = SqliteEventStore::new(&read_only).await.unwrap();
+    store.apply_append_only(None).await.unwrap();
     store.apply_append_only(false).await.unwrap();
     let error = store.apply_append_only(true).await.unwrap_err().to_string();
     assert!(error.contains("ARC_EVENTS_APPEND_ONLY=true"), "{error}");
@@ -380,6 +415,75 @@ async fn migrations_run_with_the_triggers_present() {
     }
     assert!(with_triggers > 20, "{with_triggers}");
     db.refused("UPDATE events SET actor_id = 'x'");
+}
+
+thread_local! {
+    /// This thread's log lines about the setting, with their level.
+    static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Log;
+
+impl tracing::Subscriber for Log {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        if line.0.contains("ARC_EVENTS_APPEND_ONLY") {
+            let line = format!("{} {}", event.metadata().level(), line.0);
+            LINES.with_borrow_mut(|lines| lines.push(line));
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn changes_and_triggers_that_stay_are_logged() {
+    tracing::subscriber::set_global_default(Log).unwrap();
+    let db = Db::new();
+    for (on, expected) in [
+        (None, None),
+        (
+            Some(true),
+            Some("INFO ARC_EVENTS_APPEND_ONLY is true: installed"),
+        ),
+        (Some(true), None),
+        (
+            None,
+            Some("INFO ARC_EVENTS_APPEND_ONLY is not set, and the triggers"),
+        ),
+        // Once in a process: a server builds its stores for every aggregate type.
+        (None, None),
+        (
+            Some(false),
+            Some("WARN ARC_EVENTS_APPEND_ONLY is false: removed"),
+        ),
+        (Some(false), None),
+    ] {
+        db.start(on).await;
+        let lines = LINES.take();
+        assert_eq!(lines.len(), usize::from(expected.is_some()), "{lines:?}");
+        assert!(
+            expected.is_none_or(|text| lines[0].starts_with(text)),
+            "{lines:?}"
+        );
+    }
 }
 
 /// The SQL that the guide gives to apps without another Arc process is what Arc installs.
