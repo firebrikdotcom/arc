@@ -267,6 +267,23 @@ pub struct AppendRequest<'a> {
     pub queue_publication: bool,
 }
 
+/// Why several appends in one database transaction stored nothing.
+#[derive(Debug, Error)]
+#[error("append {index} of the transaction failed: {source}")]
+pub struct BatchAppendError {
+    /// The position of the request that failed; 0 when the transaction failed as a whole (it
+    /// could not begin or commit, for example).
+    pub index: usize,
+    #[source]
+    pub source: EventStoreError,
+}
+
+impl From<EventStoreError> for BatchAppendError {
+    fn from(source: EventStoreError) -> Self {
+        Self { index: 0, source }
+    }
+}
+
 /// Trait for event store implementations.
 ///
 /// `append` MUST invoke `validate_audit_batch` before persisting (HIPAA defense

@@ -242,14 +242,8 @@ impl Default for SnapshotPolicy {
 /// bus.wait_for_deliveries().await;        // tests / shutdown: the email handler ran
 /// ```
 pub struct CommandBus<A: Aggregate> {
-    event_store: Arc<dyn EventStore>,
-    event_bus: Arc<dyn EventBus>,
-    before_response: Option<Arc<dyn EventBus>>,
-    delivery: Delivery,
-    delivery_runtime: Option<tokio::runtime::Handle>,
-    lane: Arc<Lane>,
+    pub(crate) outlet: Outlet,
     snapshot_policy: SnapshotPolicy,
-    durable_publication: bool,
     retry_policy: RetryPolicy,
     /// Asked before each retry; `false` skips it (see [`Self::with_retry_guard`]).
     retry_guard: Option<fn() -> bool>,
@@ -259,14 +253,16 @@ pub struct CommandBus<A: Aggregate> {
 impl<A: Aggregate> CommandBus<A> {
     pub fn new(event_store: Box<dyn EventStore>, event_bus: Box<dyn EventBus>) -> Self {
         Self {
-            event_store: Arc::from(event_store),
-            event_bus: Arc::from(event_bus),
-            before_response: None,
-            delivery: Delivery::default(),
-            delivery_runtime: None,
-            lane: Arc::default(),
+            outlet: Outlet {
+                event_store: Arc::from(event_store),
+                event_bus: Arc::from(event_bus),
+                before_response: None,
+                delivery: Delivery::default(),
+                delivery_runtime: None,
+                lane: Arc::default(),
+                durable_publication: false,
+            },
             snapshot_policy: SnapshotPolicy::default(),
-            durable_publication: false,
             retry_policy: RetryPolicy::default(),
             retry_guard: None,
             _phantom: PhantomData,
@@ -317,7 +313,7 @@ impl<A: Aggregate> CommandBus<A> {
     /// durable publication the event stays pending for the relay (delivered again, at least
     /// once); without it, the delivery is lost. Outside a tokio runtime it runs inline.
     pub fn with_delivery(mut self, delivery: Delivery) -> Self {
-        self.delivery = delivery;
+        self.outlet.delivery = delivery;
         self
     }
 
@@ -325,7 +321,7 @@ impl<A: Aggregate> CommandBus<A> {
     /// `dispatch`. Use the application's main runtime when requests run on worker runtimes
     /// that stop before graceful shutdown waits for deliveries (Actix workers do).
     pub fn with_delivery_runtime(mut self, runtime: tokio::runtime::Handle) -> Self {
-        self.delivery_runtime = Some(runtime);
+        self.outlet.delivery_runtime = Some(runtime);
         self
     }
 
@@ -338,13 +334,13 @@ impl<A: Aggregate> CommandBus<A> {
     /// [`CommandBusError::PublishFailed`] (the events stay committed); with it, the events
     /// stay pending and the relay delivers both buses again.
     pub fn with_before_response(mut self, bus: Box<dyn EventBus>) -> Self {
-        self.before_response = Some(Arc::from(bus));
+        self.outlet.before_response = Some(Arc::from(bus));
         self
     }
 
     /// When the main bus runs.
     pub fn delivery(&self) -> Delivery {
-        self.delivery
+        self.outlet.delivery
     }
 
     /// Queue publication atomically with append. Once committed, a carrier
@@ -352,10 +348,10 @@ impl<A: Aggregate> CommandBus<A> {
     /// The runtime must schedule [`Self::relay_pending_publications`] (or
     /// `publication::relay_pending_publications`).
     pub fn with_durable_publication(mut self) -> Result<Self, EventStoreError> {
-        if !self.event_store.supports_durable_publication() {
+        if !self.outlet.event_store.supports_durable_publication() {
             return Err(EventStoreError::Unsupported);
         }
-        self.durable_publication = true;
+        self.outlet.durable_publication = true;
         Ok(self)
     }
 
@@ -366,14 +362,14 @@ impl<A: Aggregate> CommandBus<A> {
     /// Acknowledgements may still be buffered by the store; [`Self::flush_publications`]
     /// persists them. Don't call it from one of this bus's handlers.
     pub async fn wait_for_deliveries(&self) {
-        self.lane.wait_idle().await;
+        self.outlet.lane.wait_idle().await;
     }
 
     /// Persist the store's buffered publication acknowledgements now (see
     /// [`EventStore::flush_publications`]). Call it on graceful shutdown after
     /// [`Self::wait_for_deliveries`].
     pub async fn flush_publications(&self) -> Result<(), EventStoreError> {
-        self.event_store.flush_publications().await
+        self.outlet.event_store.flush_publications().await
     }
 
     /// Relay one bounded batch of this aggregate type's pending publications through the
@@ -384,11 +380,11 @@ impl<A: Aggregate> CommandBus<A> {
         limit: usize,
     ) -> Result<usize, PublicationError> {
         let chain = DeliveryChain {
-            before_response: self.before_response.clone(),
-            main: Arc::clone(&self.event_bus),
+            before_response: self.outlet.before_response.clone(),
+            main: Arc::clone(&self.outlet.event_bus),
         };
         crate::publication::relay_pending_publications(
-            self.event_store.as_ref(),
+            self.outlet.event_store.as_ref(),
             &chain,
             A::aggregate_type(),
             limit,
@@ -401,6 +397,7 @@ impl<A: Aggregate> CommandBus<A> {
     /// fallback whenever a snapshot is missing, undecodable, or unreadable.
     async fn full_replay(&self, aggregate_id: &str) -> CommandBusResult<(A, i64)> {
         let events = self
+            .outlet
             .event_store
             .load_stream(A::aggregate_type(), aggregate_id)
             .await
@@ -439,7 +436,7 @@ impl<A: Aggregate> CommandBus<A> {
         }
         let aggregate_id = command.aggregate_id().to_string();
         let guard = self.retry_guard;
-        let store = &self.event_store;
+        let store = &self.outlet.event_store;
         self.retry_policy
             .run(
                 A::aggregate_type(),
@@ -458,105 +455,36 @@ impl<A: Aggregate> CommandBus<A> {
     ) -> CommandBusResult<Vec<Event>> {
         let aggregate_id = command.aggregate_id().to_string();
 
-        // Steps 1-2: Load and reconstruct. `loaded_snapshot_version` is the
-        // snapshot version we resumed from (0 after a full replay); the
-        // snapshot threshold measures growth against it.
-        let (aggregate, current_version, loaded_snapshot_version) = match self.snapshot_policy {
-            SnapshotPolicy::Disabled => {
-                let (aggregate, version) = self.full_replay(&aggregate_id).await?;
-                (aggregate, version, 0)
-            }
-            SnapshotPolicy::EveryNEvents(_) => {
-                match self.resume_from_snapshot(&aggregate_id).await? {
-                    Some(loaded) => loaded,
-                    None => {
-                        let (aggregate, version) = self.full_replay(&aggregate_id).await?;
-                        (aggregate, version, 0)
-                    }
-                }
-            }
-        };
-
-        // Step 3: Handle
-        let new_events = aggregate
-            .handle(command)
-            .await
-            .map_err(|e| CommandBusError::handle_failed(&aggregate_id, e.to_string()))?;
-
+        // Steps 1-4.
+        let mut loaded = self.load(&aggregate_id).await?;
+        let new_events = loaded.decide(&aggregate_id, command, context).await?;
         if new_events.is_empty() {
-            return Ok(vec![]);
+            return Ok(new_events);
         }
-
-        // Step 4: Stamp audit and align event timestamps with persisted
-        // whole-second precision. The resulting vector is shared by append,
-        // publish, snapshot application, and the returned dispatch result.
-        let audit = context
-            .to_audit()
-            .map_err(|source| CommandBusError::InvalidAudit {
-                aggregate_id: aggregate_id.clone(),
-                source,
-            })?;
-        let new_events: Vec<Event> = new_events
-            .into_iter()
-            .map(|event| {
-                event
-                    .with_stored_timestamp_precision()
-                    .with_audit(audit.clone())
-            })
-            .collect();
-
-        let version_check = if current_version == 0 {
-            VersionCheck::New
-        } else {
-            VersionCheck::Expected(current_version)
-        };
-        let new_version = new_events
-            .last()
-            .map(|e| e.sequence)
-            .unwrap_or(current_version);
+        let version_check = loaded.version_check();
 
         // Step 5: Fold the new events onto the loaded state and snapshot it.
-        let snapshot = match self.snapshot_policy {
-            SnapshotPolicy::EveryNEvents(n)
-                if new_version - loaded_snapshot_version >= n.max(1) =>
-            {
-                let mut post = aggregate;
-                for event in &new_events {
-                    post.apply(event);
-                }
-                post.to_snapshot().map(|state| {
-                    Snapshot::new(
-                        aggregate_id.clone(),
-                        A::aggregate_type(),
-                        new_version,
-                        SnapshotEnvelope::new(A::SNAPSHOT_REVISION, state).into_value(),
-                    )
-                })
-            }
-            _ => None,
+        let snapshot = if self.snapshot_due(&loaded, &new_events) {
+            loaded.fold(&new_events);
+            loaded.snapshot(&aggregate_id)
+        } else {
+            None
         };
 
-        // Registered before the append, so a relay never takes these events for abandoned
-        // while this process delivers them; the ticket fixes their place in the lane before
-        // a later command of the same aggregate can commit.
-        // Only tracked when something can observe it: a relay (durable publication) or a
-        // background delivery. The default path takes no lock.
-        let job = (self.durable_publication || self.delivery == Delivery::AfterResponse)
-            .then(|| Job::begin(new_events.iter().map(|e| e.event_id).collect(), &self.lane));
-        let ticket = match self.delivery {
-            Delivery::AfterResponse => Some(self.lane.reserve()),
-            Delivery::BeforeResponse => None,
-        };
+        let place = self
+            .outlet
+            .reserve(new_events.iter().map(|e| e.event_id).collect());
 
         // Step 6: Append events (+ snapshot) once; the store re-validates audit.
-        self.event_store
+        self.outlet
+            .event_store
             .append_request(AppendRequest {
                 aggregate_type: A::aggregate_type(),
                 aggregate_id: &aggregate_id,
                 version_check,
                 events: new_events.clone(),
                 snapshot,
-                queue_publication: self.durable_publication,
+                queue_publication: self.outlet.durable_publication,
             })
             .await
             .map_err(|source| CommandBusError::AppendFailed {
@@ -565,20 +493,224 @@ impl<A: Aggregate> CommandBus<A> {
             })?;
 
         // Step 7: Deliver.
-        self.deliver(&aggregate_id, new_events.clone(), job, ticket)
+        self.outlet
+            .deliver(&aggregate_id, new_events.clone(), place)
             .await?;
 
         Ok(new_events)
     }
 
+    /// Steps 1-2 of a dispatch: load and reconstruct the aggregate.
+    pub(crate) async fn load(&self, aggregate_id: &str) -> CommandBusResult<Loaded<A>> {
+        if let SnapshotPolicy::EveryNEvents(_) = self.snapshot_policy {
+            if let Some((aggregate, version, snapshot_version)) =
+                self.resume_from_snapshot(aggregate_id).await?
+            {
+                return Ok(Loaded {
+                    aggregate,
+                    version,
+                    snapshot_version,
+                });
+            }
+        }
+        let (aggregate, version) = self.full_replay(aggregate_id).await?;
+        Ok(Loaded {
+            aggregate,
+            version,
+            snapshot_version: 0,
+        })
+    }
+
+    /// Whether appending `events` after `loaded` calls for a snapshot.
+    pub(crate) fn snapshot_due(&self, loaded: &Loaded<A>, events: &[Event]) -> bool {
+        let new_version = events.last().map_or(loaded.version, |e| e.sequence);
+        match self.snapshot_policy {
+            SnapshotPolicy::EveryNEvents(n) => new_version - loaded.snapshot_version >= n.max(1),
+            SnapshotPolicy::Disabled => false,
+        }
+    }
+
+    /// Resume from the latest snapshot plus the event tail after it. Returns
+    /// `None` (→ full replay) when no snapshot is usable: none stored, a store
+    /// read error, a revision other than `A::SNAPSHOT_REVISION`, or state that
+    /// no longer decodes.
+    async fn resume_from_snapshot(
+        &self,
+        aggregate_id: &str,
+    ) -> CommandBusResult<Option<(A, i64, i64)>> {
+        let snapshot = match self
+            .outlet
+            .event_store
+            .load_snapshot_for(A::aggregate_type(), aggregate_id)
+            .await
+        {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::debug!(%error, %aggregate_id, "snapshot read failed; replaying");
+                return Ok(None);
+            }
+        };
+        let Some(mut aggregate) =
+            SnapshotEnvelope::state_for_revision(snapshot.state, A::SNAPSHOT_REVISION)
+                .and_then(A::from_snapshot)
+        else {
+            return Ok(None);
+        };
+        // Read from the snapshot's own version: that event must exist, so a
+        // snapshot ahead of the stream (events-only restore, truncation, a
+        // non-atomic store) is detected without an extra query and replayed
+        // instead of producing a permanent version conflict.
+        let mut tail = self
+            .outlet
+            .event_store
+            .load_stream_from(A::aggregate_type(), aggregate_id, snapshot.version)
+            .await
+            .map_err(|source| CommandBusError::LoadFailed {
+                aggregate_id: aggregate_id.to_string(),
+                source,
+            })?;
+        if tail.first().map(|event| event.sequence) != Some(snapshot.version) {
+            tracing::debug!(%aggregate_id, snapshot_version = snapshot.version, "snapshot is ahead of the event stream; replaying");
+            return Ok(None);
+        }
+        tail.remove(0);
+        let current_version = tail.last().map(|e| e.sequence).unwrap_or(snapshot.version);
+        for event in &tail {
+            aggregate.apply(event);
+        }
+        Ok(Some((aggregate, current_version, snapshot.version)))
+    }
+
+    pub fn event_store(&self) -> &dyn EventStore {
+        self.outlet.event_store.as_ref()
+    }
+
+    /// The main event bus.
+    pub fn event_bus(&self) -> &dyn EventBus {
+        self.outlet.event_bus.as_ref()
+    }
+
+    /// The before-response bus, if one was added.
+    pub fn before_response_bus(&self) -> Option<&dyn EventBus> {
+        self.outlet.before_response.as_deref()
+    }
+}
+
+/// An aggregate as a command found it.
+pub(crate) struct Loaded<A> {
+    aggregate: A,
+    version: i64,
+    /// The version of the snapshot it was resumed from (0 after a full replay). The snapshot
+    /// threshold measures growth against it.
+    snapshot_version: i64,
+}
+
+impl<A: Aggregate> Loaded<A> {
+    /// Steps 3-4 of a dispatch: handle the command and stamp its events with the audit data
+    /// and the persisted whole-second timestamp precision, so that the append, the delivery,
+    /// the snapshot and the caller all see the same events.
+    pub(crate) async fn decide(
+        &self,
+        aggregate_id: &str,
+        command: A::Command,
+        context: CommandContext,
+    ) -> CommandBusResult<Vec<Event>> {
+        let events = self
+            .aggregate
+            .handle(command)
+            .await
+            .map_err(|e| CommandBusError::handle_failed(aggregate_id, e.to_string()))?;
+        if events.is_empty() {
+            return Ok(events);
+        }
+        let audit = context
+            .to_audit()
+            .map_err(|source| CommandBusError::InvalidAudit {
+                aggregate_id: aggregate_id.to_string(),
+                source,
+            })?;
+        Ok(events
+            .into_iter()
+            .map(|event| {
+                event
+                    .with_stored_timestamp_precision()
+                    .with_audit(audit.clone())
+            })
+            .collect())
+    }
+
+    /// The check for appending right after this state.
+    pub(crate) fn version_check(&self) -> VersionCheck {
+        match self.version {
+            0 => VersionCheck::New,
+            version => VersionCheck::Expected(version),
+        }
+    }
+
+    /// Apply the command's own new events.
+    pub(crate) fn fold(&mut self, events: &[Event]) {
+        for event in events {
+            self.aggregate.apply(event);
+            self.version = event.sequence;
+        }
+    }
+
+    /// Serialize the current state; the next snapshot is due counting from here.
+    pub(crate) fn snapshot(&mut self, aggregate_id: &str) -> Option<Snapshot> {
+        let state = self.aggregate.to_snapshot()?;
+        self.snapshot_version = self.version;
+        Some(Snapshot::new(
+            aggregate_id,
+            A::aggregate_type(),
+            self.version,
+            SnapshotEnvelope::new(A::SNAPSHOT_REVISION, state).into_value(),
+        ))
+    }
+}
+
+/// The delivery half of a [`CommandBus`], without its aggregate type: where its events are
+/// stored, and how they are delivered once committed.
+#[derive(Clone)]
+pub(crate) struct Outlet {
+    pub(crate) event_store: Arc<dyn EventStore>,
+    event_bus: Arc<dyn EventBus>,
+    before_response: Option<Arc<dyn EventBus>>,
+    delivery: Delivery,
+    delivery_runtime: Option<tokio::runtime::Handle>,
+    lane: Arc<Lane>,
+    pub(crate) durable_publication: bool,
+}
+
+/// A batch's place in its bus's deliveries, taken before the append. Dropping it gives the
+/// place up.
+pub(crate) struct Place {
+    job: Option<Job>,
+    ticket: Option<Ticket>,
+}
+
+impl Outlet {
+    /// Registered before the append, so a relay never takes these events for abandoned
+    /// while this process delivers them; the ticket fixes their place in the lane before
+    /// a later command of the same aggregate can commit.
+    /// Only tracked when something can observe it: a relay (durable publication) or a
+    /// background delivery. The default path takes no lock.
+    pub(crate) fn reserve(&self, event_ids: Vec<Uuid>) -> Place {
+        let after_response = self.delivery == Delivery::AfterResponse;
+        Place {
+            job: (self.durable_publication || after_response)
+                .then(|| Job::begin(event_ids, &self.lane)),
+            ticket: after_response.then(|| self.lane.reserve()),
+        }
+    }
+
     /// Run the before-response bus, then the main bus inline (no ticket) or in the
     /// background (with the batch's ticket).
-    async fn deliver(
+    pub(crate) async fn deliver(
         &self,
         aggregate_id: &str,
         events: Vec<Event>,
-        job: Option<Job>,
-        ticket: Option<Ticket>,
+        Place { job, ticket }: Place,
     ) -> CommandBusResult<()> {
         if let Some(bus) = &self.before_response {
             if let Err(source) = bus.publish(events.clone()).await {
@@ -627,70 +759,6 @@ impl<A: Aggregate> CommandBus<A> {
                 source,
             })
         }
-    }
-
-    /// Resume from the latest snapshot plus the event tail after it. Returns
-    /// `None` (→ full replay) when no snapshot is usable: none stored, a store
-    /// read error, a revision other than `A::SNAPSHOT_REVISION`, or state that
-    /// no longer decodes.
-    async fn resume_from_snapshot(
-        &self,
-        aggregate_id: &str,
-    ) -> CommandBusResult<Option<(A, i64, i64)>> {
-        let snapshot = match self
-            .event_store
-            .load_snapshot_for(A::aggregate_type(), aggregate_id)
-            .await
-        {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                tracing::debug!(%error, %aggregate_id, "snapshot read failed; replaying");
-                return Ok(None);
-            }
-        };
-        let Some(mut aggregate) =
-            SnapshotEnvelope::state_for_revision(snapshot.state, A::SNAPSHOT_REVISION)
-                .and_then(A::from_snapshot)
-        else {
-            return Ok(None);
-        };
-        // Read from the snapshot's own version: that event must exist, so a
-        // snapshot ahead of the stream (events-only restore, truncation, a
-        // non-atomic store) is detected without an extra query and replayed
-        // instead of producing a permanent version conflict.
-        let mut tail = self
-            .event_store
-            .load_stream_from(A::aggregate_type(), aggregate_id, snapshot.version)
-            .await
-            .map_err(|source| CommandBusError::LoadFailed {
-                aggregate_id: aggregate_id.to_string(),
-                source,
-            })?;
-        if tail.first().map(|event| event.sequence) != Some(snapshot.version) {
-            tracing::debug!(%aggregate_id, snapshot_version = snapshot.version, "snapshot is ahead of the event stream; replaying");
-            return Ok(None);
-        }
-        tail.remove(0);
-        let current_version = tail.last().map(|e| e.sequence).unwrap_or(snapshot.version);
-        for event in &tail {
-            aggregate.apply(event);
-        }
-        Ok(Some((aggregate, current_version, snapshot.version)))
-    }
-
-    pub fn event_store(&self) -> &dyn EventStore {
-        self.event_store.as_ref()
-    }
-
-    /// The main event bus.
-    pub fn event_bus(&self) -> &dyn EventBus {
-        self.event_bus.as_ref()
-    }
-
-    /// The before-response bus, if one was added.
-    pub fn before_response_bus(&self) -> Option<&dyn EventBus> {
-        self.before_response.as_deref()
     }
 }
 
