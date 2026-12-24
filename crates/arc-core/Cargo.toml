@@ -42,3 +42,7 @@ tracing-subscriber.workspace = true
 [[test]]
 name = "projection_checkpoints"
 required-features = ["test-utils"]
+
+[[test]]
+name = "offline_queue_guide"
+required-features = ["test-utils"]

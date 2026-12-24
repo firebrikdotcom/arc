@@ -6,6 +6,12 @@ aggregate, projectors, schema/migrations, validation, records and exported objec
 `arc-web` and `arc-ffi` are independent sibling adapters. Existing web consumers
 need no changes. `arc-ffi` is part of 0.9.0, published to crates.io; it is not an app migration.
 
+Arc on Android stores events only in a database on the device. Arc does not sync them
+with a server or another device.
+To send offline work to a server, see [Sending offline work](offline-queue.md).
+
+`arc-ffi` has nothing to export, import or replicate events.
+
 ## 0.9.0 SQLite contention behavior
 
 The 0.9.0 `arc-es-sqlite` change applies a 5-second busy timeout to every new
@@ -120,6 +126,11 @@ the same configuration. The closure must never await opening its own
 aggregate/key, including recursive initialization from the same thread.
 
 ## Identity and retention
+
+Arc does not sync. With SQLite, which the Android app uses, events stay in the database
+file on the device. A native app that opens PostgreSQL (the `postgres` feature) connects
+to that database directly and needs the network for it: that is not sync either.
+`sync_all()` above only updates read tables from the events in the same database.
 
 Keys are opaque, cloneable, equal and hashable. SQLite keys canonicalize an
 existing file, including symlinks. For a new file they canonicalize the existing

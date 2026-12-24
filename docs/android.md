@@ -6,6 +6,10 @@ The generated project depends on the published `arc-core`, `arc-stack`, and
 `arc-ffi` crates, pinned to the same version as your `arc` CLI (0.9.0,
 published to crates.io).
 
+Arc on Android stores events only in a database on the device. Arc does not sync them
+with a server or another device.
+To send offline work to a server, see [Sending offline work](offline-queue.md).
+
 ## Before you start
 
 Use Linux. Android builds need the Rust toolchain

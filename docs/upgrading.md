@@ -114,6 +114,9 @@ To let clients send a request again safely, see [Safe retries](command-bus.md#sa
 
 ### Android and offline work
 
+Documentation only; nothing to change. See [Sending offline work](offline-queue.md) if your app
+needs to send work done offline to a server.
+
 ### Roles for reading and changing
 
 ### Role history

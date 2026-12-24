@@ -199,6 +199,7 @@ async fn deposit(
   the command again with a new id.
 
 Arc does not store request ids or first answers of its own; the event is the record.
+For work done offline on a device and sent later, see [Sending offline work](offline-queue.md).
 `arc-web`'s `AppError` answers a `DuplicateEvent` with 409 and
 `{"error":"DuplicateEvent","message":"This event id is already used.","event_id":"..."}`.
 
