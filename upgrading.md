@@ -11,7 +11,8 @@ practical procedure.
 ## Ownership in one paragraph
 
 - **Framework (Arc-owned, consumed by version):** `arc-core`, `arc-es-sqlite`,
-  `arc-es-postgres`, `arc-es-nats`, `arc-stack`, `arc-web`, and `arc-ffi`.
+  `arc-es-postgres`, `arc-es-nats`, `arc-stack`, `arc-web`, `arc-ffi`, and
+  `arc-laravel` (for [Laravel for Rust](laravel.md) apps).
   `arc-stack` owns headless generic event-sourced stack assembly; `arc-web` is
   the Actix web adapter and keeps its prior stack/config imports as re-exports;
   `arc-ffi` supplies native async runtime and registry infrastructure. The
@@ -54,6 +55,9 @@ source:
    ```bash
    cargo update -p arc-web -p arc-stack -p arc-ffi -p arc-core -p arc-es-sqlite
    ```
+   Name only the crates your application uses. A Laravel for Rust application runs
+   `cargo update -p arc-core -p arc-laravel` instead and skips the steps below; its own are in
+   the [Laravel guide](laravel.md#moving-from-laravel-for-rust-02).
 2. **Run migrations** — framework-shipped Diesel migrations are forward-only.
    ```bash
    make migrate
@@ -121,11 +125,15 @@ builds, so appends keep going only on databases already at 0.6 or later; see
 
 ### 0.12 → 0.13 (arc-laravel on Laravel for Rust 0.4.0) — breaking changes
 
-Release 0.13.0 is a lockstep bump; only `arc-laravel` changes. It requires Laravel for Rust
-0.4.0 (`laravel-rust = "=0.4.0"`, edition 2024, Rust 1.99) and no longer runs on 0.2.0.
-Applications that do not use `arc-laravel` only bump the version numbers. For the steps (one
-`Connection` type, `&mut Transaction<'_>` migrations, renamed accessors), see
+**If your application does not use `arc-laravel`, only the version numbers change.** Bump them
+and you are done.
+
+`arc-laravel` 0.13.0 requires Laravel for Rust 0.4.0 (`laravel-rust = "=0.4.0"`) and no longer
+runs on 0.2.0. Types are renamed, and the new SQLite defaults can lose committed events in a power
+loss unless you set `synchronous=full`. Follow the steps in
 [Moving from Laravel for Rust 0.2](laravel.md#moving-from-laravel-for-rust-02).
+
+0.13.1 is compatible with 0.13.0. Bump the version numbers; nothing else changes.
 
 ### Transient-error retry (0.12.0) — breaking changes
 

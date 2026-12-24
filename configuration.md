@@ -115,7 +115,9 @@ ARC_SCHEMA_LOCK_TIMEOUT_SECS=300
 A value that is not a whole number of seconds stops setup before it takes the lock (an
 arc-laravel application refuses to boot). To unblock a
 stuck start, let the named session finish, or end it with `SELECT pg_terminate_backend(<pid>)`.
-See [Postgres Setup](postgres-setup.md#schema-initialization).
+See [Postgres Setup](postgres-setup.md#schema-initialization). An arc-laravel application can also
+fail before it waits, when it finds no session on the server it writes to: see
+[Troubleshooting](troubleshooting.md#arc-laravel-cannot-open-a-schema-lock-session).
 
 ## Authentication configuration
 
@@ -174,7 +176,9 @@ cost grows with that projection's events, not with the whole log (about 20 ms on
 60 ms on SQLite for 100,000 handled events in a 2,000,000-event log). Raise the interval or set
 `0` for very large logs. A value that is not a whole number of seconds fails startup.
 
-On SQLite (rollback-journal mode, Arc's default) a running read holds the database file and
+On SQLite in rollback-journal mode (Arc's default; a file that an
+[arc-laravel](laravel.md#shared-file-with-arc-es-sqlite) application also opens is normally in WAL
+mode, where reads don't hold up commits) a running read holds the database file and
 commits wait for it, so the pass reads in short statements of 10,000 event ids each and commands
 commit between them: on a 1,000,000-event log a pass takes about 0.4 s, and commits made during it
 wait a few milliseconds instead of up to the whole pass. The pass still costs that read time and

@@ -167,7 +167,7 @@ pass retries the failed one.
 
 ## SQLite commands slow down once per catch-up interval
 
-On SQLite a running read holds the database file and commits wait for it. The periodic catch-up
+On SQLite in rollback-journal mode a running read holds the database file and commits wait for it. The periodic catch-up
 pass reads in statements of 10,000 event ids, so a commit waits at most for one of them, but on a
 very large log the pass still runs for a while each interval. Raise
 `ARC_PROJECTIONS_CATCH_UP_SECS` (or set `0`) so passes run less often; see
@@ -178,3 +178,68 @@ very large log the pass still runs for a while each interval. Raise
 A projector's `init` (schema setup) failed. The call that needed it (startup sync, catch-up,
 rebuild or a processed event) fails before anything is applied, and the next call runs `init`
 again. `init` must be idempotent: every engine calls it once, at every start.
+
+## SQLite leaves WAL files next to the database
+
+`app.sqlite-wal` and `app.sqlite-shm` belong to a database in WAL mode, which is the default of an
+[arc-laravel](laravel.md#sqlite-files-wal-and-durability) application. They are not leftovers:
+`-wal` can hold committed transactions that are not in the main file yet.
+
+- **Don't delete them**, not even after a crash. SQLite reads `-wal` at the next open, and removes
+  both files when the last connection closes cleanly.
+- **Back up** with `sqlite3 app.sqlite ".backup 'backup.sqlite'"`, which is safe while the
+  application runs, or stop every process and copy all the files together.
+- **Keep the directory writable** for the application's user, since SQLite creates the files there.
+- **Use a local disk.** WAL mode does not work over a network filesystem.
+
+To go back to the rollback journal, stop every process that uses the file, then start with
+`journal_mode=delete&synchronous=full` in the URL. While another process has the file open, the
+switch fails and the application cannot open its connection.
+
+## arc-laravel cannot open a schema lock session
+
+On PostgreSQL, `migrate` fails, or boot fails on a database that has only some of Arc's tables,
+with:
+
+```text
+couldn't open a session on database "app" (schema "public") on 10.0.0.1:5432 (the one Arc's tables are in, which connection `postgres` writes to) for Arc's event store schema lock; its configuration led to the write endpoint: <reason>, then the source: <reason>
+```
+
+Arc sets up its tables under a lock that only works on the server the application writes to. The
+first server in the message is that one. The rest lists what each address in the connection's
+configuration led to (`the write endpoint` or `write host 1`, `write host 2`, then `the source`,
+which is the connection's own URL). None was usable, so nothing was locked or changed.
+[Laravel for Rust](laravel.md#postgresql) has the order and the rules.
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `database "app" (schema "public") on 10.0.0.2:5432` | The address led to another server, database or schema. | Point `DB_WRITE_URL` (or `DATABASE_URL` without one) at the writer itself. A load balancer or DNS name that picks a different server for each connection causes this. |
+| `database ... in recovery (a standby)` | The server the application writes to is itself a standby. | Point the connection at the primary. During a failover, wait until it ends and run it again. |
+| `an error (...)` | The connection or its first query failed. | Fix the error in the parentheses: credentials, network, or no free connection (the lock needs one more than the application uses). |
+
+A rejected address that is followed by a usable one is only logged at debug level
+(`LOG_LEVEL=info,arc_laravel=debug`).
+
+Related warnings in the log:
+
+- `still waiting for another process to finish setting up Arc's event store schema` and the error
+  `gave up after ...s waiting for Arc's event store schema lock`: another process holds the lock.
+  See [Schema setup lock wait](configuration.md#schema-setup-lock-wait-postgresql).
+- `another process is setting up Arc's event store tables`: the application booted during another
+  process's setup. Nothing to do once that setup finishes.
+- `Arc's event store schema lock was released before its work finished: the session holding it
+  ended`: the lock's connection broke, or a pooler in transaction mode moved it to another
+  session. The setup itself completed, but another process may have run its own at the same time.
+  Check `laravel migrate:status`, and give `migrate` a direct connection to PostgreSQL.
+- `couldn't release Arc's event store schema lock; closing its session releases it`: nothing to do.
+
+## A scheduled task overflows its stack in a debug build
+
+`thread 'tokio-rt-worker' has overflowed its stack` under `schedule:run` or `schedule:work` comes
+from the size of debug builds. Laravel for Rust 0.4's scheduler uses about 1.8 MiB of a worker
+thread's default 2 MiB stack before the task runs. Arc's own relay fits; a task that does much more
+may not. Release builds are far below the limit. For a debug build, give the threads more stack:
+
+```bash
+RUST_MIN_STACK=4194304 cargo run -- schedule:work
+```

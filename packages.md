@@ -1,6 +1,6 @@
 # Published Packages
 
-The latest published package version is **0.13.0**. Source version **0.13.0** is a breaking release for `arc-laravel` apps (Laravel for Rust 0.4.0 required; see [Upgrading](upgrading.md) and [Laravel](laravel.md)); the other crates only take the lockstep version. 0.12.0 added `arc-laravel` (Arc's event store and bus on Laravel for Rust). 0.11.2 stops PostgreSQL schema setup from rebuilding the events stream index on every `migrate` and start, which blocked writes; 0.11.1 packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
+The latest published package version is **0.13.1**. Source version **0.13.1** adds `arc laravel install`, which sets up `arc-laravel` in a Laravel for Rust 0.4 app, and breaks nothing. 0.13.0 was a breaking release for `arc-laravel` apps (Laravel for Rust 0.4.0 required; see [Upgrading](upgrading.md) and [Laravel](laravel.md)); the other crates only take the lockstep version. 0.12.0 added `arc-laravel` (Arc's event store and bus on Laravel for Rust). 0.11.2 stops PostgreSQL schema setup from rebuilding the events stream index on every `migrate` and start, which blocked writes; 0.11.1 packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
 application entirely SQLite or entirely PostgreSQL, PostgreSQL support in `arc-auth-db`
 (`postgres` feature) and a PostgreSQL JWT session store;
 0.9.6 adds the `arc console` write helpers `dispatch` and `dispatch_with`;
@@ -17,10 +17,10 @@ adds the headless `arc-stack` and native `arc-ffi` adapters, and adds native And
 scaffolding with `arc new <name> --android`. Install the latest published CLI from crates.io:
 
 ```bash
-cargo install arc-web-cli --version 0.13.0 --locked --force
+cargo install arc-web-cli --version 0.13.1 --locked --force
 ```
 
-All fourteen matching 0.13.0 packages, and `arc-laravel` 0.13.0, are published to crates.io. `arc-stack` and
+All fourteen matching 0.13.1 packages, and `arc-laravel` 0.13.1, are published to crates.io. `arc-stack` and
 `arc-ffi` first joined the lockstep package set in 0.9.0. Generated
 applications resolve the same framework and authentication-plugin versions.
 Version 0.8.11 gives the generated admin layout a collapsible navigation rail
@@ -53,6 +53,7 @@ Generated applications use published crates; they do not depend on an Arc reposi
 | `arc-auth-admin` | Sign-in, profile, password, and user-management UI |
 | `arc-auth-jwt` | API token issuance and JWT guard |
 | `arc-auth-rbac` | Role-based authorization policy and middleware |
+| `arc-laravel` | Arc's event store and event bus on a Laravel for Rust application's SQLite or PostgreSQL connection (see [Laravel for Rust](laravel.md)) |
 
 > The in-process event bus remains the zero-dependency default and is read-after-write
 > consistent. For distributed delivery, select `EVENT_BUS=nats`; Benthos (Redpanda Connect)
@@ -65,8 +66,8 @@ The CLI writes normal Cargo dependencies:
 
 ```toml
 [dependencies]
-arc-core = "0.13.0"
-arc-web = "0.13.0"
+arc-core = "0.13.1"
+arc-web = "0.13.1"
 ```
 
 You may create the same application manually, but then you must also supply the environment bootstrap, migrations, aggregate, routes, and runtime entry point that the CLI normally generates.

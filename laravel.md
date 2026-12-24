@@ -6,11 +6,8 @@ database and can commit or roll back together in one `db::transaction`.
 
 The crate targets `laravel-rust` **0.4.0** exactly (released 2026-12-16; edition 2024, Rust
 1.99). Laravel for Rust is in beta and each minor version may change its public API, so the pin
-is exact: your app must require the same `laravel-rust = "=0.4.0"`. An app still on 0.2 first
-follows Laravel's own upgrade guide for 0.3 and 0.4 (`AnyConnection`/`AnyTransaction`/`AnyRow`
-became `Connection`/`Transaction`/`Row`, `laravel::db::sqlx` is gone, migrations take
-`&mut Transaction<'_>` or `&Connection`); then see [Moving from Laravel for Rust
-0.2](#moving-from-laravel-for-rust-02).
+is exact: your app must require the same `laravel-rust = "=0.4.0"`. If your app is still on 0.2,
+start with [Moving from Laravel for Rust 0.2](#moving-from-laravel-for-rust-02).
 
 ## The developer choice: CRUD or event sourcing
 
@@ -31,12 +28,49 @@ kind of listener — an Arc `EventHandler` or a Laravel `#[listener]` — or it 
 
 ## Install
 
+Run this from the root of your Laravel for Rust 0.4 app:
+
+```sh
+arc laravel install
+laravel migrate
+```
+
+The command:
+
+- adds `arc-core` and `arc-laravel` to `Cargo.toml`, with the database feature your
+  `laravel-rust` line enables, and pins `laravel-rust` to `=0.4.0`, keeping its features;
+- registers `ArcServiceProvider` in `src/app.rs`;
+- adds two optional settings to `.env` and `.env.example`, commented out.
+
+Running it again changes nothing. When it can't edit a file safely, or the app uses another Laravel
+version, it changes nothing and tells you what to do. Next, [bind a command bus](#wire-it-up) and
+[schedule a relay](#reacting-to-events) for each aggregate.
+
+**`laravel new` creates Laravel for Rust 0.5 apps**, which `arc-laravel` doesn't support yet. Start
+a new app from Laravel's 0.4.0 starter instead:
+
+```sh
+git clone --branch v0.4.0 https://github.com/laravel/rust my-app
+cd my-app
+cp .env.example .env
+laravel key:generate
+```
+
+Generate the key before you install Arc: with `ArcServiceProvider` registered, every command of the
+app, `key:generate` included, needs a database it can reach.
+
+### Install by hand
+
 ```toml
 # Cargo.toml of your Laravel app
 [dependencies]
 arc-core = "0.13"
 arc-laravel = "0.13"
+laravel-rust = "=0.4.0"
 ```
+
+A Laravel app already has a `laravel-rust` line: change its version and keep its features. Don't
+add a second line.
 
 `arc-laravel` enables `laravel-rust`'s `database-sqlite` feature (its default `sqlite`
 feature). For PostgreSQL, enable `postgres` (`features = ["postgres"]`, or
@@ -45,13 +79,19 @@ feature). For PostgreSQL, enable `postgres` (`features = ["postgres"]`, or
 
 ## Wire it up
 
+`arc laravel install` adds the `with_providers` call. The command bus is yours to add, one for each
+aggregate:
+
 ```rust
 // src/app.rs
-use arc_core::command_bus::CommandBus;
 use arc_laravel::{ArcLaravelEventBus, ArcServiceProvider, LaravelEventStore};
+use laravel::Application;
 use laravel::container::Container;
+use laravel::foundation::ApplicationBuilder;
 
 use crate::domain::Account; // your arc_core::aggregate::Aggregate
+
+laravel::db::migrations!(fn migrations = "database/migrations"); // your app's own migrations
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
@@ -66,7 +106,7 @@ pub fn configure() -> ApplicationBuilder {
                 Ok(arc_laravel::command_bus::<Account>(&store, &bus)?)
             });
         })
-        // ...
+    // ... your routes, schedule and the rest
 }
 ```
 
@@ -86,7 +126,7 @@ pub fn configure() -> ApplicationBuilder {
   | `ARC_BUSY_RETRY_BUDGET_MS` | No retry starts a pause ending later than this many milliseconds after the first attempt (`1..=600000`, default `15000`); the last attempt can add up to the database's busy or lock timeout. |
   | `ARC_PUBLICATION_GRACE_MS` | How old an event must be before the relay sees it as pending, so it doesn't redeliver events still being delivered after their commit (after-response delivery included). Default `5000`; `0` turns the window off (tests). |
   | `ARC_PUBLICATION_ACK_FLUSH_MS` | How long a delivery acknowledgement may stay only in memory before a background flush persists it, batched, in a transaction of its own. Default `250`. Must be below a non-zero grace window, or boot fails. |
-  | `ARC_EVENT_INTEGRITY_KEY` | HMAC key (at least 32 bytes, raw) that signs events and is verified on every load. Falls back to `EVENT_INTEGRITY_KEY`. Both unset: no signing. |
+  | `ARC_EVENT_INTEGRITY_KEY` | HMAC key (at least 32 bytes, raw) that signs events and is verified on every load. Falls back to `EVENT_INTEGRITY_KEY`. Both unset: no signing. Set it before the first event is saved: events saved without a key can't be loaded once a key is set. Create one with `openssl rand -base64 48`. |
   | `ARC_EVENT_INTEGRITY_KEY_ID` | Stored with each signature. Falls back to `EVENT_INTEGRITY_KEY_ID`, then `default`. |
   | `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` | The variables Arc's own stack reads. Used only when the `ARC_` variable is unset, so an Arc process and a Laravel app sharing one file sign with the same key. |
 
@@ -207,6 +247,10 @@ policy from `ARC_BUSY_RETRY_*` (`ARC_BUSY_RETRY_ATTEMPTS=0` turns it off).
   `SQLITE_BUSY_SNAPSHOT` after another connection committed in between. The wait for a rival
   writer happens once, at the start, under the busy timeout; a start that stays busy is
   retried like any busy attempt. PostgreSQL needs nothing like it.
+- **Keep SQLite transactions short, even read-only ones.** `BEGIN IMMEDIATE` doesn't depend on
+  what the closure does, so a transaction that only reads also holds the write lock from its
+  beginning to its end, and every other writer waits for it. Run plain reads outside a
+  transaction, and slow work (HTTP calls, mail) before or after it.
 - **Only the outermost transaction retries.** Called inside an open transaction (any of the
   helper, `db::transaction`, a handler running in one) it runs the closure once, in a
   savepoint, and returns the error for the outer call to handle.
@@ -462,7 +506,7 @@ dispatched commands, or from a listener or handler: it would wait for itself.
 ## Group commit
 
 Off by default. Under many concurrent writers, each standalone command pays for its own
-`COMMIT` (an fsync) while the others wait for SQLite's write lock. Group commit shares one.
+`COMMIT` (on SQLite an fsync, unless the file is in WAL mode with `synchronous = NORMAL`) while the others wait for SQLite's write lock. Group commit shares one.
 
 **SQLite or PostgreSQL.** Recommended on SQLite, whose single writer serializes commands
 anyway. On PostgreSQL leave it off unless contention on a few hot streams dominates: there
@@ -497,9 +541,10 @@ and hands every caller its own result.
 
 - A command that fails (a business rule, a version conflict, an integrity error) rolls back its
   savepoint alone and gets its own error; the others commit.
-- If the `COMMIT` fails, every command of the batch fails with that error
+- If the batch's transaction cannot begin (SQLite was busy) or its `COMMIT` fails, every command
+  of the batch fails with that error
   (`CommandBusError::AppendFailed`; transient, and so retried in a new batch, when the database
-  was busy), even the ones that succeeded in their savepoint.
+  was busy). After a failed `COMMIT` that includes the ones that succeeded in their savepoint.
 - A grouped command's failed before-response delivery doesn't fail it (or the batch): it is
   reported, and its events stay pending for the relay, as for a standalone command.
 - If a command panics before the commit (in its aggregate, or in a handler of core's
@@ -542,8 +587,8 @@ deletes the acknowledgements it passed. Flushes run in short transactions of the
 
 A process's flushes run one at a time, so each acknowledgement is written once.
 
-This is safe on SQLite because an append holds the database's write lock from its first
-statement until the outermost commit, so ids commit in order, and a rollback (savepoint or
+This is safe on SQLite because the transaction an append runs in holds the database's write lock
+from its beginning until the outermost commit, so ids commit in order, and a rollback (savepoint or
 whole transaction) gives its ids back to the next insert: no undelivered event can hide below
 a committed id. PostgreSQL commits ids out of order; see [PostgreSQL](#postgresql) for how the
 cursor stays safe there.
@@ -577,13 +622,39 @@ What to expect:
   `arc-es-sqlite` uses the same cursor and acknowledgement tables, so its events on the same
   file are pending under the same cursor.
 
+## SQLite files: WAL and durability
+
+Laravel for Rust 0.4 opens a writable SQLite file in WAL mode unless the URL sets `journal_mode`,
+and with `synchronous = NORMAL` unless the URL sets `synchronous`, whatever the journal mode.
+
+**With the defaults, a power loss or an operating system crash can lose recently committed
+transactions**, model rows and events alike, even events whose listeners already ran. The file
+stays consistent, and a crash of the application alone loses nothing. If a committed event must
+survive a power loss, set `synchronous=full`:
+
+```dotenv
+DATABASE_URL=sqlite://database/app.sqlite?mode=rwc&synchronous=full
+```
+
+| URL parameters | Journal | After a power loss |
+|---|---|---|
+| none (the default) | WAL | Recent commits can be lost. |
+| `synchronous=full` | WAL | Commits are kept; each one waits for the disk. |
+| `journal_mode=delete&synchronous=full` | Rollback journal, the setup of Laravel for Rust 0.2 | Commits are kept; readers and the writer block each other. |
+| `journal_mode=delete` alone | Rollback journal | Not the setup of 0.2: `synchronous` is still `NORMAL`, and SQLite documents a small risk of corruption on older filesystems. |
+
+WAL mode adds a `-wal` and a `-shm` file next to the database. Back up and move the three
+together; see [Troubleshooting](troubleshooting.md#sqlite-leaves-wal-files-next-to-the-database),
+also for going back to the rollback journal. The journal mode is stored in the file, so it applies
+to every process that opens it; `synchronous` is a setting of each connection.
+
 ## PostgreSQL
 
 Enable the `postgres` feature and point the application's default connection at PostgreSQL;
 the store follows the connection's driver, so nothing else changes:
 
 ```toml
-arc-laravel = { git = "https://github.com/firebrikdotcom/arc", features = ["postgres"] }
+arc-laravel = { version = "0.13", features = ["postgres"] }
 ```
 
 `migrate` creates the same tables, columns, defaults, constraints and indexes that
@@ -611,6 +682,22 @@ that holds the lock; `ARC_SCHEMA_LOCK_TIMEOUT_SECS` (whole seconds; unset, empty
 limit) makes a longer wait fail `migrate` with an error naming that session, and a value that is
 not a whole number fails boot. See
 [Configuration](configuration.md#schema-setup-lock-wait-postgresql).
+
+**The lock's session.** `migrate` takes the lock on one extra connection of its own, outside the
+application's pools. So does boot, when only some of Arc's tables exist. The lock only works on
+the server the application writes to, so arc-laravel tries these in order and keeps the first
+that matches:
+
+1. each host of the connection's write endpoint, one at a time: `DB_WRITE_URL`, or the hosts of
+   `.write(Endpoint::hosts(["pg1", "pg2"]))` in `src/config/database.rs` (Laravel has no
+   environment variable for a list of write hosts);
+2. the connection's own URL (`DATABASE_URL`).
+
+A match has the same database, schema, server address and port as the application's writer, and
+is not in recovery, so a standby is never locked by mistake. Under `refresh_database`, the
+database is the test's copy (such as `app_1`). When nothing matches, `migrate` or boot fails and
+names the servers it found: see
+[Troubleshooting](troubleshooting.md#arc-laravel-cannot-open-a-schema-lock-session).
 
 **Index on a large table.** When `idx_events_type_id` is missing, the migration builds it
 inside its transaction, which blocks appends while it builds. On a large existing `events`
@@ -723,6 +810,10 @@ encoding and integrity chain. `arc_es_sqlite::SqliteEventStore` can read and app
 that `LaravelEventStore` writes, and the reverse (the crate's `tests/parity.rs` checks
 both, and compares the schemas).
 
+WAL mode stays in the file once a Laravel process has opened it, so the Arc processes that share
+it run in WAL mode too. Both stores work in either mode. Arc's own connections don't take the
+`synchronous` setting from the Laravel URL: they keep SQLite's default, `FULL`.
+
 ## Projections and checkpoints
 
 This crate has no read-model store and no projection engine; its migration creates the event
@@ -751,54 +842,57 @@ own projection names. `tests/parity.rs` covers both ways on SQLite.
 
 ## Moving from Laravel for Rust 0.2
 
-`arc-laravel` 0.12.0 ran on Laravel for Rust 0.2.0; this version runs on 0.4.0 only. Move the
-app to 0.4.0 with Laravel's upgrade guide (sections 0.3 and 0.4), then:
+`arc-laravel` 0.12.0 runs on Laravel for Rust 0.2.0; 0.13 runs on 0.4.0 only. Both need Rust
+1.99. Arc's tables do not change.
 
-- **Require `laravel-rust = "=0.4.0"`** in the app's `Cargo.toml`. Two Laravel versions can't
-  share one application.
+1. **Back up the database.** On SQLite, stop the application first.
+2. **Change the versions** in `Cargo.toml`: `arc-core` and `arc-laravel` to `"0.13"`, and
+   `laravel-rust` to `"=0.4.0"` (see [Install](#install)). Two Laravel versions can't share one
+   application.
+3. **Follow Laravel's [upgrade guide](https://docs.rs/crate/laravel-rust/0.4.0/source/docs/upgrade.md)**,
+   sections 0.3.0 and 0.4.0. It also covers changes that have nothing to do with Arc.
+4. **Rename the types and methods** that touch Arc:
+
+   | Before | After |
+   |---|---|
+   | `AnyTransaction<'_>`, also in closures and functions you pass to `arc_laravel::transaction` (`async \|_\|` needs no change) | `Transaction<'_>` |
+   | `AnyConnection`, `Connection<Sqlite>` | `Connection` |
+   | `AnyRow` | `Row` |
+   | `store.any_connection()` | `store.connection()` |
+   | `store.any_connection_in(&manager)` | `store.connection_in(&manager)` |
+   | `LaravelEventStore::missing_tables_in(&connection)` | `LaravelEventStore::missing_tables(&connection)` |
+   | `downcast_ref::<laravel::db::sqlx::Error>()` | `downcast_ref::<laravel::db::DatabaseError>()`, then `as_server_error()` |
+
+5. **On SQLite, choose the journal and sync settings.** The defaults changed, and with the new
+   ones a power loss can lose committed events. Add `synchronous=full` to the database URL to
+   prevent that, or `journal_mode=delete&synchronous=full` to keep the setup of 0.2. See
+   [SQLite files: WAL and durability](#sqlite-files-wal-and-durability).
+6. **Check the result.** `cargo tree -i laravel-rust` shows 0.4.0 only, your tests pass,
+   `laravel migrate:status` lists `create_arc_event_store_tables` as already run, the application
+   boots without an Arc warning, and a dispatched command reaches its listeners.
+
+### What changed
+
 - **One connection type.** `LaravelEventStore::connection()`, `connection_in(&manager)` and
-  `missing_tables(&connection)` return or take `laravel::db::Connection` on SQLite and
-  PostgreSQL alike (before, they were SQLite-only `Connection<Sqlite>`, and `connection()`
-  failed on PostgreSQL). `any_connection()`, `any_connection_in()` and `missing_tables_in()`
-  still compile, as deprecated aliases. Arc's migration takes `&Connection`, as Laravel 0.4
-  requires.
-- **Database errors are `laravel::db::DatabaseError`.** Code that downcast a store or bus
-  error's cause to `sqlx::Error` should downcast to `DatabaseError` and read
-  `as_server_error()`, or keep using `arc_laravel::is_retryable` and `is_busy`, which
-  recognise the new errors (SQLite `BUSY`/`LOCKED` of any extended code, PostgreSQL `40001`,
-  `40P01`, `55P03`).
-- **SQLite begins with `BEGIN IMMEDIATE`.** Laravel now takes the write lock as a transaction
-  on a writable SQLite connection begins, so Arc no longer runs its own write-locking
-  statement first. A busy database now fails a transaction as it begins rather than at its
-  first Arc read; the error is the same retryable busy error, and `arc_laravel::transaction`
-  retries it as before. A plain `db::transaction` that reads before it writes no longer fails
-  with `SQLITE_BUSY_SNAPSHOT` in WAL mode either.
-- **SQLite database files open in WAL mode** (with `synchronous = NORMAL`) unless the URL sets
-  `journal_mode`. Readers no longer block the writer; the file gets `-wal` and `-shm`
-  companions, so back up and move the three together and keep the directory writable. A file
-  shared with `arc_es_sqlite::SqliteEventStore` works in either mode. Add
-  `journal_mode=delete` to the URL to keep the rollback journal 0.2 used.
-- **Scheduled tasks in debug builds.** Laravel for Rust 0.4's scheduler (`schedule:run`,
-  `schedule:work`) wraps each task in futures that, in a debug build, use about 1.8 MiB of a
-  tokio worker's default 2 MiB stack before the task runs. arc-laravel boxes its delivery
-  futures so a scheduled relay fits, but a debug build of a task that does much more can
-  overflow the stack (`thread 'tokio-rt-worker' has overflowed its stack`). Release builds are
-  far below the limit; for a debug build, raise the workers' stack with
-  `RUST_MIN_STACK=4194304`.
-- **PostgreSQL schema lock.** `migrate` (and boot, on a partly migrated database) holds Arc's
-  schema advisory lock on a session of its own: an unregistered one-connection Laravel
-  connection to the same writer, outside the application's pools. It opens one extra
-  connection while it runs, as before. The session connects to the database the application's
-  connection is on, which it asks the connection for: under `refresh_database`, that is the
-  test's copy (such as `app_1`), not the configured database, which need not exist. It tries
-  each host of the write endpoint (`DB_WRITE_URL` or write hosts) in turn, one candidate per host
-  (Laravel picks among a list's hosts at random, so a failover list would otherwise land on a
-  server other than the writer's), then the source, and keeps a
-  session only on the server the application writes to: the same database, schema, server
-  address and port as the application's writer, and not in recovery. A source that is a hot
-  standby of the write endpoint, with the same database name, is never used, since a lock
-  there would exclude nothing. When no candidate matches, `migrate` fails naming the expected
-  server and what each candidate reached (no credentials) instead of locking the wrong one.
+  `missing_tables(&connection)` work on SQLite and PostgreSQL alike. Before, they were
+  SQLite-only, and `connection()` failed on PostgreSQL. The old `any_connection()`,
+  `any_connection_in()` and `missing_tables_in()` still compile, as deprecated aliases.
+- **Database errors are `laravel::db::DatabaseError`.** `arc_laravel::is_retryable` and `is_busy`
+  recognise the new errors and keep their meaning, so code that uses them needs no change.
+- **SQLite transactions begin with `BEGIN IMMEDIATE`.** Arc no longer runs a write-locking
+  statement of its own. A busy database now fails a transaction as it begins, not at its first
+  Arc read; the error is the same retryable one. A plain `db::transaction` that reads before it
+  writes no longer fails with `SQLITE_BUSY_SNAPSHOT` in WAL mode. Transactions that only read
+  now take the write lock too: see
+  [One transaction, retried](#one-transaction-retried-arc_laraveltransaction).
+- **SQLite files open in WAL mode with `synchronous = NORMAL`**: see
+  [SQLite files: WAL and durability](#sqlite-files-wal-and-durability).
+- **The PostgreSQL schema lock has a session of its own**, checked to be on the server the
+  application writes to. `migrate` can fail when it finds no such session, and so can boot on a
+  partly migrated database. See [PostgreSQL](#postgresql).
+- **Scheduled tasks use more stack in debug builds.** arc-laravel boxes its delivery futures so
+  a scheduled relay fits, but a larger task of yours can overflow: see
+  [Troubleshooting](troubleshooting.md#a-scheduled-task-overflows-its-stack-in-a-debug-build).
 
 ## Caveats
 
