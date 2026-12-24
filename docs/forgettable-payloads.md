@@ -207,7 +207,8 @@ fn payload_name(event: &Event) -> ProjectionResult<String> {
 ```
 
 The `UserProjector` that older versions of `arc new` generated has the same problem in its function
-`field`. Its `users_view` allows an e-mail address only once, so the text must differ for each user:
+`field`, in `src/domain/user/projector.rs`. Its `users_view` allows an e-mail address only once, so the
+text must differ for each user. Add `use arc_core::personal::Personal;` there too:
 
 ```rust
 fn field(event: &Event, name: &str) -> ProjectionResult<String> {
@@ -376,6 +377,13 @@ Arc can erase its own table. It does not know which copies your app made. Work t
    `log_parameter_max_length_on_error` at `0`. These settings do not cover the text of an error
    itself, such as `invalid input syntax for type integer: "..."`, which repeats the value.
 
+   Arc has tables with copies of its own, which `erase_subject` does not change either:
+   - `access_log`, if you use the [access log](access-logging.md): the id of the reader and of the
+     record, and the IP address and `User-Agent` if you turned those on. With the `sqlite` driver, it is
+     in a file of its own.
+   - `users` of [`arc-auth-db`](auth-plugins.md#arc-auth-db): name, e-mail address and password hash.
+     `role_changes` keeps the user's id, also after you delete the user.
+
 Every step is safe to repeat.
 
 **After an erasure**, signatures still verify, aggregates load, commands work, and read models rebuild.
@@ -435,6 +443,9 @@ still runs with `arc_app`.
 - **Code that appends events without a command bus** (`append`, `append_to`) saves payloads as they
   are. Call `arc_core::personal::split` first, and pass both results to `append_request`.
 - **[`arc-laravel`](laravel.md) does not support it.** A command with chosen fields is refused there.
+  It cannot read them either: on a database that a Laravel app shares with an Arc process, a
+  `ProjectionEngine` over `LaravelEventStore` stops at the first event with such fields, with "operation
+  is not supported by this store". Run those projections in the Arc process.
 
 ## Turn it off
 

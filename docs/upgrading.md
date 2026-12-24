@@ -261,7 +261,7 @@ route.
 Only for applications with `arc-auth-db`:
 
 1. **Run `make setup` again** on each database, with the new version and before you serve it. It
-   adds the `role_changes` table and changes nothing else. Until then, changing roles and creating a
+   adds the `role_changes` table, and also runs the application's pending migrations. Until then, changing roles and creating a
    user with roles fail with "run `make setup`"; signing in and reading keep working. If you manage
    the PostgreSQL schema yourself, apply `arc_auth_db::POSTGRES_ROLE_CHANGES_MIGRATION`.
 2. **Say who changes roles.** `set_roles` has a third argument:

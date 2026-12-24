@@ -839,7 +839,9 @@ store's tables only, not `projection_checkpoints`, which belongs to the read-mod
 models over events a Laravel app appends:
 
 - **[Forgettable payloads](forgettable-payloads.md) are not supported.** A command whose aggregate
-  chooses forgettable fields is refused, and nothing is saved.
+  chooses forgettable fields is refused, and nothing is saved. If an Arc process on the same database
+  saves such events, run every projection that handles them in the Arc process: a `ProjectionEngine`
+  over `LaravelEventStore` stops there with "operation is not supported by this store".
 - **An append-only `events` table.** `arc-laravel` does not read `ARC_EVENTS_APPEND_ONLY`, but works on
   a database where an Arc process turned it on. See
   [Append-only events table](append-only-events.md#rust-code-and-laravel-apps).

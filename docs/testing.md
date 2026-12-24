@@ -102,7 +102,8 @@ A test that empties `events` with `DELETE` or `TRUNCATE` fails when
 to `true` for that database (it is off by default), or follow
 [Change events on purpose](append-only-events.md#change-events-on-purpose).
 
-`migrate --fresh` deletes the SQLite file, so it works with the setting on.
+To start again with an empty SQLite database, stop the app, delete the database file and run
+`make setup`. This works with the setting on.
 
 ## Which level to test
 
