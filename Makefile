@@ -157,6 +157,7 @@ publish-check: ## Package reusable crates and compile them outside the workspace
 scaffold-check: ## Generate and compile clean-room minimal and UI Arc applications
 	@echo "$(GREEN)Checking arc new outside the workspace...$(NC)"
 	bash scripts/check-arc-scaffold.sh
+	bash scripts/check-forgettable-scaffold.sh
 
 benthos-config: ## Generate Benthos pipeline config from handler manifests
 	@echo "$(GREEN)Generating Benthos config...$(NC)"

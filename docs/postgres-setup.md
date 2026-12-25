@@ -28,7 +28,7 @@ The application pins the backend (`const DATABASE` in `src/main.rs`, arc-web's
 | Projection checkpoints ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)) | `projection_checkpoints` | arc-web at startup (`PostgresReadModelStore`) |
 | Resource read models | `<name>_view` (`data JSONB`) | `arc generate resource` migration |
 | JWT session registry | `jwt_sessions` | arc-web at startup (`PostgresSessionStore`) |
-| Identities and roles (with `arc plugin add auth-db`) | `users`, `roles`, `user_roles`, `browser_sessions` | `DbIdentityPlugin` setup |
+| Identities and roles (with `arc plugin add auth-db`) | `users`, `roles`, `user_roles`, `browser_sessions`, `role_changes` | `DbIdentityPlugin` setup |
 
 No SQLite file is opened. Building needs the libpq client library, because the
 generated `migrate` command and `arc-auth-db` use Diesel's `postgres` driver.
@@ -65,6 +65,8 @@ The `initialize_schema()` method is called during application startup (in `build
 - `snapshots`: The aggregate snapshots table.
 - `event_publications`: Legacy durable publication markers; `initialize_schema()` converts any it finds.
 - `event_publication_cursors` and `event_publication_acks`: Durable publication, a per-type cursor plus acknowledged ids above it.
+- `event_personal_data` and `event_personal_erasures`: only with
+  [`ARC_FORGETTABLE_PAYLOADS`](forgettable-payloads.md) on.
 - `users_view`: The default projection table for users.
 - `projection_checkpoints`: Per projection and aggregate, the projector
   version and the last applied sequence, so startup catches up instead of
@@ -99,6 +101,10 @@ several replicas at once (for example each one running `migrate`):
 - Calls take turns under a session advisory lock. A call that has to wait polls
   for the lock and logs a warning every 30 seconds, naming the session that
   holds it, until it gets it (or until `ARC_SCHEMA_LOCK_TIMEOUT_SECS` runs out).
+- With [`ARC_EVENTS_APPEND_ONLY=true`](append-only-events.md), the last step installs a trigger on
+  `events`; with `false` it removes it. Only a change takes a lock, in attempts of half a second more
+  than the server's `deadlock_timeout` (1.5 seconds by default, 10 seconds at most). New events wait
+  during an attempt; reads also wait while the trigger is removed.
 - The stream index `idx_events_aggregate` must be a valid index on
   `(aggregate_type, aggregate_id, sequence)`. If it is missing, still has the
   `(aggregate_id, sequence)` shape of databases created before 0.6, or is
@@ -211,4 +217,7 @@ has the expected schema.
 - **Audit Metadata**: Audit fields (who, when, from where, why) are persisted inline on each event row.
 - **Integrity Metadata**: When `EVENT_INTEGRITY_KEY` is configured, signatures and key ids are persisted inline on each event row and verified on load/stream.
 - **Upgrading to 0.10.0 with `EVENT_INTEGRITY_KEY` set**: before 0.10.0 the stores built by `arc-stack` (and so every Arc application) ignored `EVENT_INTEGRITY_KEY` on PostgreSQL and wrote unsigned events. From 0.10.0 the key is honoured, so a PostgreSQL deployment that already sets the key over that unsigned history fails appends with `IntegrityError::BrokenAt`. Before upgrading, either unset `EVENT_INTEGRITY_KEY` (keep writing unsigned events) or begin signing on a fresh event log; unsigned history is never resealed.
-- **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first query of every event-store write transaction (appends, publication acknowledgements, snapshot saves; each is READ COMMITTED whatever `default_transaction_isolation` says), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.
+- **Append-only Events (optional)**: `ARC_EVENTS_APPEND_ONLY=true` makes the database refuse `UPDATE`, `DELETE` and `TRUNCATE` on `events`. The role that installs the trigger needs the `TRIGGER` right on `events`, and must own the table to remove it. `false` removes the trigger; deleting the line does not. See [Append-only events table](append-only-events.md), also for [an app role that does not own `events`](append-only-events.md#a-role-that-does-not-own-events-postgresql).
+- **Forgettable Payloads (optional)**: `ARC_FORGETTABLE_PAYLOADS=true` keeps chosen personal fields in `event_personal_data`. Saving, reading and erasing need [different rights](forgettable-payloads.md#database-rights-postgresql) on it and on `event_personal_erasures`. The server log can hold statement parameters: set `log_parameter_max_length = 0`. See [Forgettable payloads](forgettable-payloads.md#erase-a-person).
+- **Access Log (optional)**: `ACCESS_LOG_DRIVER=postgres` saves who read sensitive data in an `access_log` table of this database, shared by every server. Each logged read adds one write and one row, and each server opens up to four more connections. See [Access logging](access-logging.md#save-entries-in-postgres).
+- **Write Guard (optional)**: `PostgresEventStore::with_write_guard` runs an application-supplied `WriteGuard` as the first query of every event-store write transaction (appends, publication acknowledgements, snapshot saves, erasures; each is READ COMMITTED whatever `default_transaction_isolation` says), for example a `SELECT ... FOR SHARE` on a writer-epoch row to fence superseded writers. A refusal rolls back and persists nothing; locks the guard takes are held until the write commits. Disabled by default; with a guard, acknowledgements and snapshot saves use an explicit transaction. The guard runs under the connection's own `statement_timeout`/`lock_timeout`. See the `arc-es-postgres` README for the full semantics.

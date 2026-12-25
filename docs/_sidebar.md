@@ -11,6 +11,7 @@
   * [Build a Resource](resources.md)
   * [Add a UI Page](ui.md)
   * [Native Adapters](ffi.md)
+  * [Sending offline work](offline-queue.md)
   * [Laravel for Rust](laravel.md)
   * [Configuration](configuration.md)
   * [Testing](testing.md)
@@ -36,6 +37,8 @@
   * [Idle Timeout](idle-timeout.md)
   * [Session Revocation](session-revocation.md)
   * [Integrity Chain](integrity-chain.md)
+  * [Append-only Events](append-only-events.md)
+  * [Forgettable Payloads](forgettable-payloads.md)
 
 * Operations
   * [Postgres Setup](postgres-setup.md)
@@ -53,6 +56,8 @@
   * [ADR 0004: Android Scaffold](architecture-decisions/0004-android-scaffold.md)
   * [ADR 0005: One Database Backend](architecture-decisions/0005-single-database-backend-per-app.md)
   * [ADR 0006: Projection Checkpoints](architecture-decisions/0006-projection-checkpoints.md)
+  * [ADR 0007: Multi-aggregate Transactions](architecture-decisions/0007-multi-aggregate-transactions.md)
+  * [ADR 0008: Forgettable Payloads](architecture-decisions/0008-forgettable-payloads.md)
 
 * Help
   * [Troubleshooting](troubleshooting.md)

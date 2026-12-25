@@ -6,6 +6,12 @@ aggregate, projectors, schema/migrations, validation, records and exported objec
 `arc-web` and `arc-ffi` are independent sibling adapters. Existing web consumers
 need no changes. `arc-ffi` is part of 0.9.0, published to crates.io; it is not an app migration.
 
+Arc on Android stores events only in a database on the device. Arc does not sync them
+with a server or another device, and `arc-ffi` has nothing to export, import or replicate events.
+To send offline work to a server, see [Sending offline work](offline-queue.md). A native app that
+opens PostgreSQL (the `postgres` feature) connects to that database directly and needs the network
+for it: that is not sync either.
+
 ## 0.9.0 SQLite contention behavior
 
 The 0.9.0 `arc-es-sqlite` change applies a 5-second busy timeout to every new
@@ -85,8 +91,13 @@ CoreKey::postgres(namespace: String) -> Result<CoreKey, FfiError>
 `snapshot_policy: None` keeps the default, a snapshot every 5 events; pass
 `Some(SnapshotPolicy::Disabled)` to turn snapshots off.
 Only the driver is explicit: the SQLite event store still reads
-`EVENT_INTEGRITY_KEY` and `EVENT_INTEGRITY_KEY_ID` from the process environment.
+`EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` and
+[`EVENT_INTEGRITY_SIGN_ACTOR`](integrity-chain.md#sign-the-actor) from the process environment.
 A native host that does not set them before `build_stack` stores unsigned events.
+[`ARC_EVENTS_APPEND_ONLY`](append-only-events.md) is read the same way; a host that does not set it
+leaves the append-only triggers as they are, and only `false` removes them.
+Without [`ARC_FORGETTABLE_PAYLOADS`](forgettable-payloads.md), commands with forgettable fields are
+refused.
 When `build_stack` fails it logs a fixed cause category (`event_store`,
 `read_model_store`, `event_bus` or `other`) before returning
 `StackInitializationFailed`.
@@ -112,7 +123,8 @@ let result = core.run(|stack| async move {
 }).await?;
 ```
 
-There is no implicit replay. Prepare schema (including the
+`sync_all()` only updates read tables from the events in the same database. There is no implicit
+replay. Prepare schema (including the
 `projection_checkpoints` table, which the generated Android `arc_base`
 migration creates) and call `sync_all()` before returning readiness. Initialization side effects must be idempotent: an ordinary failure
 or panic unblocks all current waiters and permits a later explicit retry with

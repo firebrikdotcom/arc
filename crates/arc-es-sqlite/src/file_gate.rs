@@ -393,6 +393,21 @@ impl FileGate {
         self.admit_writer()
     }
 
+    /// What tells the database file behind `pool` from every other one while a store uses it:
+    /// the address of the file's gate, or `None` for a database without a file.
+    pub(crate) fn file_identity(&self, pool: &ConnectionPool) -> Result<Option<usize>, String> {
+        if self.target.get().is_none() {
+            let mut conn = pool.get().map_err(|e| e.to_string())?;
+            drop(self.resolve(&mut conn));
+        }
+        match self.target.get() {
+            Some(target) => Ok(target
+                .as_ref()
+                .map(|target| Arc::as_ptr(&target.gate) as usize)),
+            None => Err("SQLite did not report the database file".to_string()),
+        }
+    }
+
     /// If the connection cannot be asked, this operation runs ungated and
     /// the next one asks again. Returns the permit the question was asked
     /// under while reads of the file are gated; a writer drops it before it
@@ -524,8 +539,13 @@ impl WritePermit {
     /// wait for them inside SQLite and they do not poll for the file against
     /// it. Nothing to do in WAL mode.
     pub(crate) fn exclude_readers(&self) {
+        self.exclude_readers_within(DRAIN_GRACE);
+    }
+
+    /// As [`exclude_readers`](Self::exclude_readers), with a grace of the caller's.
+    pub(crate) fn exclude_readers_within(&self, grace: Duration) {
         if let Some(held) = self.held.as_ref().filter(|held| held.readers_gated) {
-            held.gate.exclude_readers(DRAIN_GRACE);
+            held.gate.exclude_readers(grace);
         }
     }
 

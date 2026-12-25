@@ -113,7 +113,7 @@ impl SchemaLockPolicy {
     }
 }
 
-/// The session holding the schema lock, from `pg_locks` and `pg_stat_activity`. Fields this
+/// The session holding the schema lock or a lock on `events`, from `pg_locks` and `pg_stat_activity`. Fields this
 /// role may not read (another user's session without `pg_read_all_stats`) are `None`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LockHolder {
@@ -184,9 +184,46 @@ pub(crate) async fn lock_holder(
         .fetch_optional(&mut *conn)
         .await
         .map_err(|error| EventStoreError::database(error.to_string()))?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
+    row.map(|row| holder(&row)).transpose()
+}
+
+/// The oldest transaction with a lock on `events` that conflicts with ACCESS EXCLUSIVE ($1 true)
+/// or SHARE ROW EXCLUSIVE.
+const EVENTS_LOCK_HOLDER: &str = "SELECT l.pid, a.application_name, a.state, \
+       EXTRACT(EPOCH FROM now() - a.state_change)::float8 AS state_secs, \
+       EXTRACT(EPOCH FROM now() - a.xact_start)::float8 AS xact_secs, \
+       CASE WHEN a.wait_event IS NULL THEN NULL \
+            ELSE a.wait_event_type || '/' || a.wait_event END AS wait_event, \
+       left(a.query, $2) AS query \
+     FROM pg_locks l \
+     LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+     WHERE l.locktype = 'relation' AND l.granted AND l.relation = 'events'::regclass \
+       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+       AND l.pid IS DISTINCT FROM pg_backend_pid() \
+       AND ($1 OR l.mode NOT IN ('AccessShareLock', 'RowShareLock')) \
+     ORDER BY a.xact_start NULLS LAST \
+     LIMIT 1";
+
+/// A description of the session whose lock on `events` is in the way of a change to its trigger,
+/// for a log line or error.
+pub(crate) async fn describe_events_lock(
+    conn: &mut sqlx::PgConnection,
+    needs_exclusive: bool,
+) -> String {
+    let row = sqlx::query(EVENTS_LOCK_HOLDER)
+        .bind(needs_exclusive)
+        .bind(QUERY_PREVIEW_CHARS as i32)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| EventStoreError::database(error.to_string()));
+    match row.and_then(|row| row.map(|row| holder(&row)).transpose()) {
+        Ok(Some(holder)) => holder.to_string(),
+        Ok(None) => "a session that has just finished".to_string(),
+        Err(error) => format!("an unknown session (holder lookup failed: {error})"),
+    }
+}
+
+fn holder(row: &sqlx::postgres::PgRow) -> EventStoreResult<LockHolder> {
     let get_text = |column: &str| -> EventStoreResult<Option<String>> {
         row.try_get::<Option<String>, _>(column)
             .map_err(|error| EventStoreError::database(error.to_string()))
@@ -195,7 +232,7 @@ pub(crate) async fn lock_holder(
         row.try_get::<Option<f64>, _>(column)
             .map_err(|error| EventStoreError::database(error.to_string()))
     };
-    Ok(Some(LockHolder {
+    Ok(LockHolder {
         pid: row
             .try_get::<Option<i32>, _>("pid")
             .map_err(|error| EventStoreError::database(error.to_string()))?,
@@ -205,7 +242,7 @@ pub(crate) async fn lock_holder(
         xact_secs: get_secs("xact_secs")?,
         wait_event: get_text("wait_event")?,
         query: get_text("query")?.map(|query| one_line(&query)),
-    }))
+    })
 }
 
 /// `query` on one line, with runs of whitespace collapsed, at most [`QUERY_PREVIEW_CHARS`].

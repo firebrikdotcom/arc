@@ -64,6 +64,7 @@ use crate::event::Event;
 use crate::event::NewEvent;
 use crate::event_bus::EventHandler;
 use crate::event_store::{EventStore, ProjectionRead};
+use crate::personal::{self, Filled, FilledStore};
 use crate::read_model_store::{
     Checkpoint, CheckpointKey, CheckpointWrite, ProjectionCheckpoints, ProjectionReset,
     ReadModelStore, ReadModelTransaction, ResetCondition,
@@ -652,10 +653,21 @@ impl ProjectionEngine {
                     }
                     result => result?,
                 },
-                None => projection
-                    .handle_authoritative(event, self.event_store.as_ref())
-                    .await
-                    .map_err(|e| handle_failed(projection.as_ref(), event, e))?,
+                None => {
+                    let events = FilledStore::new(self.event_store.as_ref());
+                    let mut readable = [event.clone()];
+                    events
+                        .fill(&mut readable)
+                        .await
+                        .map_err(|e| handle_failed(projection.as_ref(), event, e))?;
+                    projection
+                        .handle_authoritative(&readable[0], &events)
+                        .await
+                        .map_err(|e| {
+                            let message = events.explain(e.to_string());
+                            handle_failed(projection.as_ref(), event, message)
+                        })?
+                }
             }
         }
         Ok(())
@@ -705,6 +717,8 @@ impl ProjectionEngine {
                 );
                 return Ok(());
             }
+            // For every attempt: the person can have been erased since the last one.
+            let events = FilledStore::new(self.event_store.as_ref());
             if event.sequence > last + 1 {
                 let mut missing = self
                     .event_store
@@ -717,17 +731,25 @@ impl ProjectionEngine {
                         && handles.contains(&stored.event_type)
                 });
                 missing.sort_by_key(|stored| stored.sequence);
+                events
+                    .fill(&mut missing)
+                    .await
+                    .map_err(|e| handle_failed(projection, event, e))?;
                 for stored in &missing {
-                    projection
-                        .apply_in(stored, &tx)
-                        .await
-                        .map_err(|e| handle_failed(projection, stored, e))?;
+                    projection.apply_in(stored, &tx).await.map_err(|e| {
+                        handle_failed(projection, stored, events.explain(e.to_string()))
+                    })?;
                 }
             }
-            projection
-                .apply_authoritative_in(event, &tx, self.event_store.as_ref())
+            let mut readable = [event.clone()];
+            events
+                .fill(&mut readable)
                 .await
                 .map_err(|e| handle_failed(projection, event, e))?;
+            projection
+                .apply_authoritative_in(&readable[0], &tx, &events)
+                .await
+                .map_err(|e| handle_failed(projection, event, events.explain(e.to_string())))?;
             tx.advance_checkpoint(CheckpointWrite {
                 key: key.clone(),
                 expected: checkpoint,
@@ -746,7 +768,11 @@ impl ProjectionEngine {
                         "checkpoint conflict; retrying"
                     );
                 }
-                Err(error) => return Err(handle_failed(projection, event, error)),
+                Err(error) => {
+                    // The database can repeat a value of a row that it refuses.
+                    let message = events.redact(error.to_string());
+                    return Err(handle_failed(projection, event, message));
+                }
             }
         }
     }
@@ -841,12 +867,9 @@ impl ProjectionEngine {
             .filter(|projection| projection.checkpoint_target().is_none())
         {
             let events = match &all_events {
-                Some(events) => events.clone(),
+                Some(events) => events,
                 None => match self.event_store.stream_all(0).await {
-                    Ok(events) => {
-                        all_events = Some(events.clone());
-                        events
-                    }
+                    Ok(events) => &*all_events.insert(events),
                     Err(error) => {
                         report.failures.push(SyncFailure {
                             projection: projection.name().to_string(),
@@ -857,7 +880,7 @@ impl ProjectionEngine {
                     }
                 },
             };
-            if let Err(error) = projection.rebuild(events).await {
+            if let Err(error) = self.replay(projection.as_ref(), events).await {
                 report.failures.push(SyncFailure {
                     projection: projection.name().to_string(),
                     aggregate: None,
@@ -1133,11 +1156,15 @@ impl ProjectionEngine {
             let Some(last_applied) = pending.last().map(|event| event.sequence) else {
                 return Ok(0);
             };
+            let filled = self
+                .fill(pending.iter_mut())
+                .await
+                .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
             for event in &pending {
-                projection
-                    .apply_in(event, &tx)
-                    .await
-                    .map_err(|e| handle_failed(projection, event, e))?;
+                projection.apply_in(event, &tx).await.map_err(|e| {
+                    let message = filled.explain(&pending, e.to_string());
+                    handle_failed(projection, event, message)
+                })?;
             }
             tx.advance_checkpoint(CheckpointWrite {
                 key: key.clone(),
@@ -1153,31 +1180,76 @@ impl ProjectionEngine {
                 Err(error) => {
                     return Err(ProjectionError::read_model_error(
                         projection.name(),
-                        error.to_string(),
+                        filled.redact(&pending, error.to_string()),
                     ))
                 }
             }
         }
     }
 
-    /// Replay every handled event into a staged transaction that first resets
-    /// the projection, write one checkpoint per aggregate, and commit it all
-    /// at once.
+    /// [`rebuild_checkpointed_once`](Self::rebuild_checkpointed_once), again when a person was
+    /// erased while it ran: it read their fields before that, and committed them after.
     async fn rebuild_checkpointed(
         &self,
         projection: &dyn Projection,
         target: CheckpointTarget<'_>,
-        condition: ResetCondition,
+        mut condition: ResetCondition,
     ) -> Result<RebuildOutcome, RebuildError> {
+        let name = projection.name();
+        for _ in 0..REBUILD_ATTEMPTS {
+            let (outcome, filled) = self
+                .rebuild_checkpointed_once(projection, target, condition)
+                .await?;
+            let outdated = matches!(outcome, RebuildOutcome::Rebuilt)
+                && filled
+                    .is_outdated(self.event_store.as_ref())
+                    .await
+                    .map_err(|e| {
+                        RebuildError::Read(ProjectionError::EventStoreError(e.to_string()))
+                    })?;
+            if !outdated {
+                return Ok(outcome);
+            }
+            // This rebuild wrote the marker, so `UnlessBuilt` would do nothing now. A newer
+            // projector that took over since then builds its own rows.
+            let state = target
+                .store
+                .projection_checkpoints(name)
+                .await
+                .map_err(|e| {
+                    RebuildError::Read(ProjectionError::read_model_error(name, e.to_string()))
+                })?;
+            if state.is_ahead_of(projection.version()) {
+                return Ok(RebuildOutcome::AlreadyBuilt);
+            }
+            log_erased_meanwhile(name);
+            condition = ResetCondition::Always;
+        }
+        Err(RebuildError::Apply(erased_meanwhile(name)))
+    }
+
+    /// Replay every handled event into a staged transaction that first resets
+    /// the projection, write one checkpoint per aggregate, and commit it all
+    /// at once. Also returns which events personal fields were read for.
+    async fn rebuild_checkpointed_once(
+        &self,
+        projection: &dyn Projection,
+        target: CheckpointTarget<'_>,
+        condition: ResetCondition,
+    ) -> Result<(RebuildOutcome, Filled), RebuildError> {
         let name = projection.name();
         let version = projection.version();
         let handles = projection.handles();
         tracing::info!(projection = name, version, "Rebuilding projection");
-        let events = self
+        let mut events = self
             .event_store
             .stream_for_projection(&handles, ProjectionRead::All)
             .await
             .map_err(|e| RebuildError::Read(ProjectionError::EventStoreError(e.to_string())))?;
+        events.retain(|event| handles.contains(&event.event_type));
+        let filled = self.fill(events.iter_mut()).await.map_err(|e| {
+            RebuildError::Apply(ProjectionError::rebuild_failed(name, e.to_string()))
+        })?;
         let tx = ReadModelTransaction::begin_with_reset(
             target.store,
             ProjectionReset {
@@ -1189,12 +1261,15 @@ impl ProjectionEngine {
         )
         .map_err(|e| RebuildError::Apply(ProjectionError::rebuild_failed(name, e.to_string())))?;
         let mut highest: BTreeMap<(String, String), i64> = BTreeMap::new();
-        for event in events
-            .iter()
-            .filter(|event| handles.contains(&event.event_type))
-        {
+        for event in &events {
             projection.apply_in(event, &tx).await.map_err(|e| {
-                RebuildError::Apply(ProjectionError::rebuild_failed(name, e.to_string()))
+                // Its row holds what the earlier events of the same aggregate wrote.
+                let same_stream = events.iter().filter(|other| {
+                    other.aggregate_id == event.aggregate_id
+                        && other.aggregate_type == event.aggregate_type
+                });
+                let message = filled.explain(same_stream, e.to_string());
+                RebuildError::Apply(ProjectionError::rebuild_failed(name, message))
             })?;
             let entry = highest
                 .entry((event.aggregate_type.clone(), event.aggregate_id.clone()))
@@ -1214,16 +1289,54 @@ impl ProjectionEngine {
         match tx.commit().await {
             Ok(()) => {
                 tracing::info!(projection = name, "Rebuilt projection");
-                Ok(RebuildOutcome::Rebuilt)
+                Ok((RebuildOutcome::Rebuilt, filled))
             }
             Err(error) if error.is_conflict() && condition != ResetCondition::Always => {
-                Ok(RebuildOutcome::AlreadyBuilt)
+                Ok((RebuildOutcome::AlreadyBuilt, filled))
             }
             Err(error) => Err(RebuildError::Apply(ProjectionError::rebuild_failed(
                 name,
-                error.to_string(),
+                filled.redact(&events, error.to_string()),
             ))),
         }
+    }
+
+    /// Clear a projection without checkpoints and replay `events` into it, again when a person was
+    /// erased meanwhile (see [`rebuild_checkpointed`](Self::rebuild_checkpointed)).
+    async fn replay(&self, projection: &dyn Projection, events: &[Event]) -> ProjectionResult<()> {
+        let handles = projection.handles();
+        for _ in 0..REBUILD_ATTEMPTS {
+            let mut events = events.to_vec();
+            let filled = self
+                .fill(
+                    events
+                        .iter_mut()
+                        .filter(|event| handles.contains(&event.event_type)),
+                )
+                .await
+                .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
+            if filled.is_empty() {
+                return projection.rebuild(events).await;
+            }
+            projection.rebuild(events.clone()).await.map_err(|error| {
+                let message = filled.explain(&events, error.to_string());
+                ProjectionError::rebuild_failed(projection.name(), message)
+            })?;
+            let outdated = filled.is_outdated(self.event_store.as_ref()).await;
+            if !outdated.map_err(|e| ProjectionError::EventStoreError(e.to_string()))? {
+                return Ok(());
+            }
+            log_erased_meanwhile(projection.name());
+        }
+        Err(erased_meanwhile(projection.name()))
+    }
+
+    /// Put the values of forgettable fields into `events`, just before a projector reads them.
+    async fn fill(
+        &self,
+        events: impl Iterator<Item = &mut Event> + Send,
+    ) -> crate::event_store::EventStoreResult<Filled> {
+        personal::fill(self.event_store.as_ref(), events).await
     }
 
     /// Force a rebuild of one projection: a checkpointed one atomically, with
@@ -1244,7 +1357,7 @@ impl ProjectionEngine {
                 }),
             None => {
                 let events = match all_events {
-                    Some(events) => events.clone(),
+                    Some(events) => events,
                     None => {
                         let events = self
                             .event_store
@@ -1252,13 +1365,11 @@ impl ProjectionEngine {
                             .await
                             .map_err(|e| ProjectionError::EventStoreError(e.to_string()))?;
                         tracing::info!("Loaded {} events for rebuild", events.len());
-                        *all_events = Some(events.clone());
-                        events
+                        &*all_events.insert(events)
                     }
                 };
                 tracing::info!("Rebuilding projection: {}", name);
-                projection
-                    .rebuild(events)
+                self.replay(projection, events)
                     .await
                     .map_err(|e| ProjectionError::rebuild_failed(name, e.to_string()))?;
                 tracing::info!("Rebuilt projection: {}", name);
@@ -1467,6 +1578,24 @@ fn handle_failed(
         &event.event_type,
         event.event_id.to_string(),
         error.to_string(),
+    )
+}
+
+/// How often a rebuild starts again because a person was erased while it ran.
+const REBUILD_ATTEMPTS: usize = 3;
+
+fn log_erased_meanwhile(projection: &str) {
+    tracing::warn!(
+        projection,
+        "a person was erased while the projection was rebuilt; rebuilding it again without them"
+    );
+}
+
+fn erased_meanwhile(projection: &str) -> ProjectionError {
+    ProjectionError::rebuild_failed(
+        projection,
+        "people were erased while it ran, so its rows can still hold their personal fields; \
+         rebuild it again",
     )
 }
 
@@ -2242,6 +2371,9 @@ mod tests {
             .with_ansi(false)
             .with_max_level(tracing::Level::WARN)
             .finish();
+        // With only one subscriber alive, tracing can remember from a parallel test that has none
+        // that nobody wants this warning. A second one turns that shortcut off.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let result = {
             let _guard = tracing::subscriber::set_default(subscriber);
             handler.handle(&event("a", 2, "Renamed")).await

@@ -508,6 +508,148 @@ backend_tests! {
     }
 }
 
+/// Every way to read the stream `actor` from `sequence` on. True when it verifies.
+async fn actor_reads(store: &LaravelEventStore, sequence: i64) -> Vec<(&'static str, bool)> {
+    use arc_core::event_store::{EventStoreResult, ProjectionRead};
+    let ok = |result: EventStoreResult<usize>| match result {
+        Ok(found) => {
+            assert!(found > 0);
+            true
+        }
+        Err(EventStoreError::Integrity { .. }) => false,
+        Err(error) => panic!("{error:?}"),
+    };
+    let len = |events: Vec<Event>| events.len();
+    let handles = ["UserCreated".to_string()];
+    vec![
+        ("load", ok(store.load("actor").await.map(len))),
+        (
+            "load_from",
+            ok(store.load_from("actor", sequence).await.map(len)),
+        ),
+        (
+            "load_stream",
+            ok(store.load_stream("User", "actor").await.map(len)),
+        ),
+        (
+            "load_stream_from",
+            ok(store
+                .load_stream_from("User", "actor", sequence)
+                .await
+                .map(len)),
+        ),
+        (
+            "load_event",
+            ok(store
+                .load_event("User", "actor", sequence)
+                .await
+                .map(|event| event.iter().count())),
+        ),
+        ("stream_all", ok(store.stream_all(0).await.map(len))),
+        (
+            "pending",
+            ok(store.pending_publications("User", 10).await.map(len)),
+        ),
+        (
+            "projection",
+            ok(store
+                .stream_for_projection(&handles, ProjectionRead::All)
+                .await
+                .map(len)),
+        ),
+    ]
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn changed_actor_breaks_v2_chain() {
+        with_store(true, async |off| {
+            let on = off.clone().with_actor_signing(true).unwrap();
+            // Both formats in one stream: 1 without the actor, 2 and 3 with it, 4 without.
+            for (store, sequences) in [(&off, vec![1]), (&on, vec![2, 3]), (&off, vec![4])] {
+                let check = match sequences[0] - 1 {
+                    0 => VersionCheck::New,
+                    version => VersionCheck::Expected(version),
+                };
+                let events = sequences
+                    .iter()
+                    .map(|n| stamped_event("User", "actor", *n, "UserCreated", json!({})))
+                    .collect();
+                store
+                    .append_to_with_publication("User", "actor", check, events)
+                    .await
+                    .unwrap();
+            }
+            let actor = off.load_event("User", "actor", 1).await.unwrap().unwrap();
+            let actor = actor.audit.actor_id;
+            for (sequence, covered) in [(1, false), (2, true), (3, true), (4, false)] {
+                for store in [&off, &on] {
+                    for (path, verifies) in actor_reads(store, sequence).await {
+                        assert!(verifies, "{path} {sequence}");
+                    }
+                }
+                exec(&format!(
+                    "UPDATE events SET actor_id = 'someone-else' WHERE sequence = {sequence}"
+                ))
+                .await;
+                for store in [&off, &on] {
+                    for (path, verifies) in actor_reads(store, sequence).await {
+                        assert_eq!(verifies, !covered, "{path} {sequence}");
+                    }
+                }
+                // Removing or adding the marker does not hide it.
+                let changed = if covered {
+                    "substr(integrity_signature, 4)"
+                } else {
+                    "'v2:' || integrity_signature"
+                };
+                let original: String = app_db()
+                    .query(q(&format!(
+                        "SELECT integrity_signature FROM events WHERE sequence = {sequence}"
+                    )))
+                    .select_one()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .try_get(0)
+                    .unwrap();
+                assert_eq!(original.starts_with("v2:"), covered);
+                exec(&format!(
+                    "UPDATE events SET integrity_signature = {changed} WHERE sequence = {sequence}"
+                ))
+                .await;
+                for (path, verifies) in actor_reads(&on, sequence).await {
+                    assert!(!verifies, "{path} {sequence}");
+                }
+                exec(&format!(
+                    "UPDATE events SET integrity_signature = '{original}', actor_id = '{actor}' \
+                     WHERE sequence = {sequence}"
+                ))
+                .await;
+            }
+        })
+        .await;
+    }
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn snapshot_with_v2_base_verifies() {
+        with_store(true, async |off| {
+            let on = off.clone().with_actor_signing(true).unwrap();
+            let event = stamped_event("User", "snap", 1, "UserCreated", json!({}));
+            on.append_to("User", "snap", VersionCheck::New, vec![event]).await.unwrap();
+            let snapshot = Snapshot::new("snap", "User", 1, json!({ "state": {} }));
+            on.save_snapshot(&snapshot).await.unwrap();
+            for store in [&off, &on] {
+                let loaded = store.load_snapshot_for("User", "snap").await.unwrap();
+                assert_eq!(loaded.unwrap().state, snapshot.state);
+            }
+        })
+        .await;
+    }
+}
+
 backend_tests! {
     #[tokio::test]
     async fn test_integrity_load_rejects_missing_signature() {
@@ -637,6 +779,97 @@ backend_tests! {
                     ..
                 })
             ));
+        })
+        .await;
+    }
+}
+
+fn user_event(id: &str, sequence: i64) -> Event {
+    stamped_event("User", id, sequence, "Changed", json!({}))
+}
+
+fn is_duplicate(result: &Result<(), EventStoreError>, id: Uuid) -> bool {
+    matches!(result, Err(EventStoreError::DuplicateEvent { event_id }) if *event_id == id)
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn duplicate_event_id() {
+        with_store(true, async |store| {
+            let first = user_event("dup-a", 1);
+            let taken = first.event_id;
+            store
+                .append("dup-a", VersionCheck::New, vec![first])
+                .await
+                .unwrap();
+
+            // Another stream, after a new event; then the same stream; then one new id twice.
+            let mut copy = user_event("dup-b", 2);
+            copy.event_id = taken;
+            let other = store
+                .append("dup-b", VersionCheck::New, vec![user_event("dup-b", 1), copy])
+                .await;
+            let mut copy = user_event("dup-a", 2);
+            copy.event_id = taken;
+            let same = store
+                .append("dup-a", VersionCheck::Expected(1), vec![copy])
+                .await;
+            for result in [other, same] {
+                assert!(is_duplicate(&result, taken), "{result:?}");
+            }
+            let twice = user_event("dup-c", 1);
+            let id = twice.event_id;
+            let mut copy = user_event("dup-c", 2);
+            copy.event_id = id;
+            let repeated = store
+                .append("dup-c", VersionCheck::New, vec![twice, copy])
+                .await;
+            assert!(is_duplicate(&repeated, id), "{repeated:?}");
+            assert_eq!(store.stream_all(0).await.unwrap().len(), 1);
+        })
+        .await;
+    }
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn resend_with_stale_version_reports_duplicate() {
+        with_store(false, async |store| {
+            let sent = vec![user_event("resend", 1), user_event("resend", 2)];
+            let first = sent[0].event_id;
+            store
+                .append("resend", VersionCheck::New, sent.clone())
+                .await
+                .unwrap();
+            // A taken sequence, an invalid sequence, and a version past the stream's head.
+            for (check, events) in [
+                (VersionCheck::New, sent.clone()),
+                (VersionCheck::Auto, sent.clone()),
+                (VersionCheck::Expected(5), {
+                    let mut event = user_event("resend", 6);
+                    event.event_id = first;
+                    vec![event]
+                }),
+            ] {
+                let result = store.append("resend", check, events).await;
+                assert!(is_duplicate(&result, first), "{check:?}: {result:?}");
+            }
+            // New ids with the old version are still a conflict.
+            let stale = store
+                .append("resend", VersionCheck::New, vec![user_event("resend", 1)])
+                .await;
+            assert!(
+                matches!(
+                    stale,
+                    Err(EventStoreError::ConcurrencyConflict {
+                        expected: 0,
+                        actual: 2,
+                        ..
+                    })
+                ),
+                "{stale:?}"
+            );
+            assert_eq!(store.stream_all(0).await.unwrap().len(), 2);
         })
         .await;
     }

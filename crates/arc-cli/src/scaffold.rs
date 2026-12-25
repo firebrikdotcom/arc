@@ -434,6 +434,46 @@ mod tests {
         std::env::temp_dir().join(format!("arc-cli-test-{}-{nonce}", std::process::id()))
     }
 
+    /// `RUST_LOG` of a new application drops the log lines of every crate that it does not name.
+    #[test]
+    fn generated_log_filter_shows_every_arc_crate_that_logs() {
+        fn logs(path: &Path) -> bool {
+            if path.is_dir() {
+                return fs::read_dir(path)
+                    .unwrap()
+                    .any(|entry| logs(&entry.unwrap().path()));
+            }
+            path.extension().is_some_and(|extension| extension == "rs")
+                && fs::read_to_string(path).unwrap().contains("tracing::")
+        }
+        let filter = include_str!("../templates/env.example.tpl")
+            .lines()
+            .find_map(|line| line.strip_prefix("RUST_LOG="))
+            .unwrap();
+        let names: Vec<_> = filter
+            .split(',')
+            .filter_map(|directive| directive.strip_suffix("=info"))
+            .collect();
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut checked = 0;
+        for entry in fs::read_dir(crates).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().replace('-', "_");
+            // Not libraries of a generated web application.
+            if ["arc_app", "arc_cli", "arc_ffi", "arc_laravel"].contains(&name.as_str())
+                || !logs(&entry.path().join("src"))
+            {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                names.iter().any(|listed| name.starts_with(listed)),
+                "{name} logs, but RUST_LOG={filter} hides it"
+            );
+        }
+        assert!(checked >= 5, "only {checked} crates found");
+    }
+
     #[test]
     fn git_init_ignores_inherited_repository_environment() {
         struct Cleanup(Vec<PathBuf>);
@@ -497,6 +537,53 @@ mod tests {
         fs::remove_dir_all(destination).unwrap();
     }
 
+    /// Fails when a template links to a page no generated app serves. Add new routes here.
+    #[test]
+    fn template_links_lead_to_served_routes() {
+        const SERVED: &[&str] = &[
+            "/",
+            "/admin",
+            "/admin/profile",
+            "/admin/profile/password",
+            "/health",
+            "/public/styles.css",
+            "/public/workbench.js",
+            "/signin",
+        ];
+        assert!(include_str!("../templates/src/ui.rs").contains(r#"#[get("/")]"#));
+        let templates = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut pending = vec![templates.join("resources/views")];
+        let mut links = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(
+                    fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+                continue;
+            }
+            let html = fs::read_to_string(path).unwrap();
+            for attribute in [r#"href="/"#, r#"src="/"#, r#"action="/"#] {
+                for rest in html.split(attribute).skip(1) {
+                    links.push(format!("/{}", rest.split('"').next().unwrap()));
+                }
+            }
+        }
+        // The generated README names its pages in backticks.
+        let readme = include_str!("../templates/README.md.tpl");
+        let quoted = readme.split('`').skip(1).step_by(2);
+        links.extend(
+            quoted
+                .filter(|text| text.starts_with('/') && !text.starts_with("/api/"))
+                .map(str::to_owned),
+        );
+        assert!(!links.is_empty());
+        for link in links {
+            assert!(SERVED.contains(&link.as_str()), "`{link}` is not served");
+        }
+    }
+
     #[test]
     fn ui_flag_adds_web_files_and_routes() {
         let destination = temp_root();
@@ -528,6 +615,7 @@ mod tests {
         let ui_source = fs::read_to_string(root.join("src/ui.rs")).unwrap();
         assert!(ui_source.contains("pub fn host()->UiHost"));
         assert!(ui_source.contains("HOST_TEMPLATES"));
+        assert!(ui_source.contains("TemplateName(\"errors/403.html\")"));
         let mut tera = tera::Tera::default();
         tera.add_raw_templates([
             (
@@ -545,6 +633,10 @@ mod tests {
             (
                 "components/ui.html",
                 fs::read_to_string(root.join("resources/views/components/ui.html")).unwrap(),
+            ),
+            (
+                "errors/403.html",
+                fs::read_to_string(root.join("resources/views/errors/403.html")).unwrap(),
             ),
             (
                 "admin/dashboard.html",

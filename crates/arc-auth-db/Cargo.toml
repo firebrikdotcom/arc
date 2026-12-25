@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Database identity and role provider plugin for Arc"
 readme = "../../README.md"
 keywords = ["arc", "authentication", "database", "roles", "identity"]
+# Needs crates that are published after this one, and the templates of arc-web-cli.
+exclude = ["tests/admin_pages.rs"]
 
 [features]
 default = []
@@ -23,8 +25,15 @@ async-trait.workspace = true
 diesel.workspace = true
 rand.workspace = true
 rpassword.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+actix-session.workspace = true
+actix-web.workspace = true
+# No version: these two are published after this crate, and `cargo publish` drops them.
+arc-auth-admin = { path = "../arc-auth-admin" }
+arc-auth-session = { path = "../arc-auth-session" }
 serial_test.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

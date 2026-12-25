@@ -2,14 +2,14 @@
 
 use actix_session::Session;
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
-use arc_auth_core::{Identity, IdentityStore};
+use arc_auth_core::{AuthError, Identity, IdentityStore, RoleActor, RoleChange};
 use arc_auth_session::{identity, RequireSession};
 use arc_web::ui::{
     ActionMethod, AdminAction, AdminNavItem, Audience, Breadcrumb, TemplateBundle, TemplateDef,
     TemplateName, UiContribution, UiPage,
 };
 use arc_web::{ArcAppBuilder, ArcPlugin, UiRegistry};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tera::Context;
 
 const TEMPLATES: &[TemplateDef] = &[
@@ -203,7 +203,7 @@ async fn signin(
         Ok(_) => HttpResponse::SeeOther()
             .insert_header(("Location", "/admin"))
             .finish(),
-        Err(arc_auth_core::AuthError::Store(_)) => {
+        Err(AuthError::Store(_)) => {
             HttpResponse::ServiceUnavailable().body("Authentication is temporarily unavailable.")
         }
         Err(_) => signin_response(
@@ -424,19 +424,52 @@ async fn user_new(
     if let Err(r) = admin(&session) {
         return *r;
     }
-    user_form(&req, &session, &registry, None, None, StatusCode::OK)
+    user_form(
+        &req,
+        &session,
+        &registry,
+        UserFields::default(),
+        None,
+        StatusCode::OK,
+    )
+}
+/// What the user form shows: a stored user to edit, or what was typed for a new one.
+#[derive(Default)]
+struct UserFields<'a> {
+    user: Option<&'a Identity>,
+    name: &'a str,
+    email: &'a str,
+    roles: &'a str,
+}
+impl<'a> From<&'a Identity> for UserFields<'a> {
+    fn from(user: &'a Identity) -> Self {
+        Self {
+            user: Some(user),
+            name: &user.name,
+            email: &user.email,
+            roles: "",
+        }
+    }
 }
 fn user_form(
     req: &HttpRequest,
     session: &Session,
     registry: &UiRegistry,
-    user: Option<&Identity>,
-    error: Option<&str>,
+    fields: UserFields<'_>,
+    error: Option<&AuthError>,
     status: StatusCode,
 ) -> HttpResponse {
+    let user = fields.user;
     let mut c = Context::new();
     c.insert("user", &user);
-    c.insert("error", &error);
+    c.insert("name", fields.name);
+    c.insert("email", fields.email);
+    c.insert("roles", fields.roles);
+    // An unknown role is shown beside its field, any other error above the form.
+    let message = error.map(ToString::to_string).unwrap_or_default();
+    let in_roles = matches!(error, Some(AuthError::UnknownRoles(_)));
+    c.insert("error", if in_roles { "" } else { message.as_str() });
+    c.insert("roles_error", if in_roles { message.as_str() } else { "" });
     c.insert("creating", &user.is_none());
     c.insert("notice", &take_notice(session));
     render(
@@ -485,11 +518,18 @@ async fn user_create(
     if !csrf(&session, &form.csrf_token) {
         return HttpResponse::Forbidden().finish();
     }
-    if let Err(r) = admin(&session) {
-        return *r;
-    }
+    let admin = match admin(&session) {
+        Ok(admin) => admin,
+        Err(r) => return *r,
+    };
     match store
-        .create_user(&form.name, &form.email, &form.password, &roles(&form.roles))
+        .create_user_as(
+            &form.name,
+            &form.email,
+            &form.password,
+            &roles(&form.roles),
+            &RoleActor::User(admin.id),
+        )
         .await
     {
         Ok(user) => {
@@ -502,10 +542,42 @@ async fn user_create(
             &req,
             &session,
             &registry,
-            None,
-            Some(&e.to_string()),
+            UserFields {
+                user: None,
+                name: &form.name,
+                email: &form.email,
+                roles: &form.roles,
+            },
+            Some(&e),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
+    }
+}
+/// Role changes shown on a user's page.
+const HISTORY_LIMIT: usize = 50;
+
+/// One role change as the page shows it. `by_id` is `None` for the system and `by_name` for a
+/// user who no longer exists, so nobody can pass for the system by taking its name.
+#[derive(Serialize)]
+struct HistoryRow {
+    at: i64,
+    by_id: Option<String>,
+    by_name: Option<String>,
+    old_roles: Vec<String>,
+    new_roles: Vec<String>,
+}
+impl From<RoleChange> for HistoryRow {
+    fn from(change: RoleChange) -> Self {
+        Self {
+            at: change.changed_at_us.div_euclid(1_000_000),
+            by_id: match change.changed_by {
+                RoleActor::User(id) => Some(id),
+                RoleActor::System => None,
+            },
+            by_name: change.changed_by_name,
+            old_roles: change.old_roles,
+            new_roles: change.new_roles,
+        }
     }
 }
 async fn user_detail(
@@ -518,27 +590,62 @@ async fn user_detail(
     if let Err(r) = admin(&session) {
         return *r;
     }
-    match store.get(&id).await {
-        Ok(Some(user)) => {
-            let mut c = Context::new();
-            c.insert("user", &user);
-            c.insert("notice", &take_notice(&session));
-            render(
-                &registry,
-                &req,
-                &session,
-                "capabilities/auth-admin/users/detail.html",
-                PageRender {
-                    title: "User detail",
-                    context: c,
-                    status: StatusCode::OK,
-                    breadcrumbs: users_breadcrumb(&user.name),
-                },
-            )
-        }
-        Ok(None) => HttpResponse::NotFound().finish(),
-        Err(e) => HttpResponse::InternalServerError().body(e.to_string()),
-    }
+    detail_response(&req, &session, &registry, store.get_ref(), &id, None).await
+}
+/// The user's page. `refused` is a role change that was not made: what was typed, and why.
+async fn detail_response(
+    req: &HttpRequest,
+    session: &Session,
+    registry: &UiRegistry,
+    store: &dyn IdentityStore,
+    id: &str,
+    refused: Option<(&str, AuthError)>,
+) -> HttpResponse {
+    let user = match store.get(id).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return HttpResponse::NotFound().finish(),
+        Err(e) => return HttpResponse::InternalServerError().body(e.to_string()),
+    };
+    let mut c = Context::new();
+    let status = match &refused {
+        None => StatusCode::OK,
+        Some((_, AuthError::OwnRoleChange)) => StatusCode::FORBIDDEN,
+        Some((_, AuthError::Store(_))) => StatusCode::INTERNAL_SERVER_ERROR,
+        Some(_) => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    let (typed, error) = match refused {
+        Some((typed, error)) => (typed.to_owned(), error.to_string()),
+        None => (user.roles.join(","), String::new()),
+    };
+    c.insert("roles", &typed);
+    c.insert("roles_error", &error);
+    // One more than shown, to know whether there are older ones. The rest of the page works
+    // without the history, so an error is shown in its place.
+    let (mut history, history_error) = match store.role_history(id, HISTORY_LIMIT as u32 + 1).await
+    {
+        Ok(changes) => (changes, String::new()),
+        Err(e) => (Vec::new(), e.to_string()),
+    };
+    c.insert("history_limit", &HISTORY_LIMIT);
+    c.insert("history_has_more", &(history.len() > HISTORY_LIMIT));
+    history.truncate(HISTORY_LIMIT);
+    let rows: Vec<HistoryRow> = history.into_iter().map(Into::into).collect();
+    c.insert("history", &rows);
+    c.insert("history_error", &history_error);
+    c.insert("user", &user);
+    c.insert("notice", &take_notice(session));
+    render(
+        registry,
+        req,
+        session,
+        "capabilities/auth-admin/users/detail.html",
+        PageRender {
+            title: "User detail",
+            context: c,
+            status,
+            breadcrumbs: users_breadcrumb(&user.name),
+        },
+    )
 }
 async fn user_edit(
     req: HttpRequest,
@@ -551,7 +658,14 @@ async fn user_edit(
         return *r;
     }
     match store.get(&id).await {
-        Ok(Some(user)) => user_form(&req, &session, &registry, Some(&user), None, StatusCode::OK),
+        Ok(Some(user)) => user_form(
+            &req,
+            &session,
+            &registry,
+            (&user).into(),
+            None,
+            StatusCode::OK,
+        ),
         Ok(None) => HttpResponse::NotFound().finish(),
         Err(e) => HttpResponse::InternalServerError().body(e.to_string()),
     }
@@ -589,8 +703,8 @@ async fn user_update(
                 &req,
                 &session,
                 &registry,
-                user.as_ref(),
-                Some(&e.to_string()),
+                user.as_ref().map(Into::into).unwrap_or_default(),
+                Some(&e),
                 StatusCode::UNPROCESSABLE_ENTITY,
             )
         }
@@ -602,26 +716,49 @@ struct RolesForm {
     csrf_token: String,
 }
 async fn roles_save(
+    req: HttpRequest,
     id: web::Path<String>,
     form: web::Form<RolesForm>,
     session: Session,
     store: web::Data<dyn IdentityStore>,
+    registry: web::Data<UiRegistry>,
 ) -> HttpResponse {
     if !csrf(&session, &form.csrf_token) {
         return HttpResponse::Forbidden().finish();
     }
+    let admin = match admin(&session) {
+        Ok(admin) => admin,
+        Err(r) => return *r,
+    };
+    match store
+        .set_roles(&id, &roles(&form.roles), &RoleActor::User(admin.id))
+        .await
+    {
+        Ok(_) => {
+            set_notice(&session, "Roles updated.");
+            // The form posts to `#roles`, which shows a refusal; go back to the notice on top.
+            HttpResponse::SeeOther()
+                .insert_header(("Location", format!("/admin/users/{id}#workspace")))
+                .finish()
+        }
+        Err(e) => {
+            let refused = Some((form.roles.as_str(), e));
+            detail_response(&req, &session, &registry, store.get_ref(), &id, refused).await
+        }
+    }
+}
+/// A refused role change is answered at the form's own address. Reloading or reopening that
+/// address goes to the user's page.
+async fn roles_address(req: HttpRequest, session: Session) -> HttpResponse {
     if let Err(r) = admin(&session) {
         return *r;
     }
-    match store.set_roles(&id, &roles(&form.roles)).await {
-        Ok(_) => {
-            set_notice(&session, "Roles updated.");
-            HttpResponse::SeeOther()
-                .insert_header(("Location", format!("/admin/users/{id}")))
-                .finish()
-        }
-        Err(e) => HttpResponse::BadRequest().body(e.to_string()),
-    }
+    // The path as it was sent, so an escaped id stays escaped.
+    let path = req.path();
+    let user = path.strip_suffix("/roles").unwrap_or(path);
+    HttpResponse::SeeOther()
+        .insert_header(("Location", user))
+        .finish()
 }
 #[derive(Deserialize)]
 struct ActivationForm {
@@ -675,6 +812,7 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
                 .route("/{id}", web::get().to(user_detail))
                 .route("/{id}/edit", web::get().to(user_edit))
                 .route("/{id}/edit", web::post().to(user_update))
+                .route("/{id}/roles", web::get().to(roles_address))
                 .route("/{id}/roles", web::post().to(roles_save))
                 .route("/{id}/activation", web::post().to(activation)),
         );

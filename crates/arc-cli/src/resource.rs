@@ -15,6 +15,8 @@ pub struct NewResource {
     pub api_auth: Option<String>,
     pub ui_auth: Option<String>,
     pub roles: Vec<String>,
+    /// Roles that may change data; empty means `roles` applies to every method.
+    pub write_roles: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -22,6 +24,8 @@ pub struct CreatedResource {
     pub type_name: String,
     pub files: Vec<PathBuf>,
     pub api_path: Option<String>,
+    /// Things the person should know about what was generated.
+    pub warnings: Vec<String>,
 }
 
 struct Names {
@@ -68,6 +72,7 @@ pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String
         resource.api_auth.as_deref(),
         effective_ui_auth,
         &resource.roles,
+        &resource.write_roles,
     );
     if crate::scaffold::Database::of_manifest(&manifest) == crate::scaffold::Database::Postgres {
         // PostgreSQL read models store `data` as JSONB (PostgresReadModelStore).
@@ -144,7 +149,22 @@ pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String
     }
     format_project(&resource.root)?;
 
+    let mut warnings = Vec::new();
+    if !resource.roles.is_empty() && open_api(resource) {
+        warnings.push(format!(
+            "the API routes under /api/{} are open: --roles guards only the browser pages. To guard the API, add `.wrap(RequireRoles::new(..))` and `.wrap(RequireJwt)` to them, or generate with --api-auth jwt",
+            names.view
+        ));
+    }
+    if !resource.roles.is_empty() && open_ui(resource, &manifest) {
+        warnings.push(format!(
+            "the browser pages under /admin/{} are open, for reading and for changing: --roles guards only the API. To guard the pages, run `arc plugin add auth-db-session` and add `.wrap(RequireRoles::new(..))` and `.wrap(RequireSession)` to them. Next time, add that plugin before you generate",
+            names.view
+        ));
+    }
+
     Ok(CreatedResource {
+        warnings,
         type_name: names.type_name,
         files: files.into_iter().map(|file| file.relative).collect(),
         api_path: resource.api.then(|| format!("/api/{}", names.view)),
@@ -162,6 +182,16 @@ fn format_project(root: &Path) -> Result<(), String> {
     } else {
         Err("cargo fmt failed for generated resource".into())
     }
+}
+
+/// An API is generated and nothing authenticates it, so no role list can guard it.
+fn open_api(resource: &NewResource) -> bool {
+    resource.api && resource.api_auth.as_deref() != Some("jwt")
+}
+
+/// Browser pages are generated and the application has no sessions, so no role list can guard them.
+fn open_ui(resource: &NewResource, manifest: &str) -> bool {
+    resource.ui && !manifest.contains("arc-auth-session")
 }
 
 fn validate_auth(resource: &NewResource) -> Result<(), String> {
@@ -189,7 +219,25 @@ fn validate_auth(resource: &NewResource) -> Result<(), String> {
         && resource.api_auth.as_deref() != Some("jwt")
         && resource.ui_auth.as_deref() != Some("session")
     {
-        return Err("--roles requires an authenticated resource".into());
+        return Err("--roles requires an authenticated resource; add --api-auth jwt (with --api) or --ui-auth session (with --ui)".into());
+    }
+    if !resource.write_roles.is_empty() && resource.roles.is_empty() {
+        return Err("--write-roles requires --roles (the roles that may read)".into());
+    }
+    for (flag, roles) in [
+        ("--roles", &resource.roles),
+        ("--write-roles", &resource.write_roles),
+    ] {
+        if let Some(role) = roles.iter().find(|role| {
+            role.is_empty() || role.trim() != role.as_str() || role.contains(['"', '\\', '\n'])
+        }) {
+            return Err(format!(
+                "{flag} has an invalid role name `{role}`; use names separated by commas, without spaces: editor,admin"
+            ));
+        }
+    }
+    if !resource.write_roles.is_empty() && open_api(resource) {
+        return Err("--write-roles cannot guard an API without authentication; add --api-auth jwt, or remove --api".into());
     }
     let manifest =
         fs::read_to_string(resource.root.join("Cargo.toml")).map_err(|e| e.to_string())?;
@@ -201,6 +249,9 @@ fn validate_auth(resource: &NewResource) -> Result<(), String> {
     }
     if !resource.roles.is_empty() && !manifest.contains("arc-auth-rbac") {
         return Err("install RBAC capability first: arc plugin add auth-rbac".into());
+    }
+    if !resource.write_roles.is_empty() && open_ui(resource, &manifest) {
+        return Err("--write-roles cannot guard browser pages without authentication; run `arc plugin add auth-db-session` first, or remove --ui".into());
     }
     Ok(())
 }
@@ -453,6 +504,7 @@ fn next_migration_version(migrations: &Path) -> Result<String, String> {
     Ok(format!("{:014}", max + 1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generated_files(
     names: &Names,
     migration_version: String,
@@ -461,6 +513,7 @@ fn generated_files(
     api_auth: Option<&str>,
     ui_auth: Option<&str>,
     roles: &[String],
+    write_roles: &[String],
 ) -> Vec<GeneratedFile> {
     render_files(
         names,
@@ -470,6 +523,7 @@ fn generated_files(
         api_auth,
         ui_auth,
         roles,
+        write_roles,
         Path::new(""),
     )
 }
@@ -483,6 +537,7 @@ fn render_files(
     api_auth: Option<&str>,
     ui_auth: Option<&str>,
     roles: &[String],
+    write_roles: &[String],
     prefix: &Path,
 ) -> Vec<GeneratedFile> {
     let base = prefix.join(format!("src/domain/{}", names.module));
@@ -491,14 +546,16 @@ fn render_files(
         migration_version, names.view
     ));
     let replacements = |template: &str| {
-        let role_wrap = format!(
-            ".wrap(RequireRoles::new(&[{}]))",
-            roles
-                .iter()
-                .map(|r| format!("\"{r}\""))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let list = |roles: &[String]| {
+            let quoted = roles.iter().map(|r| format!("\"{r}\"")).collect::<Vec<_>>();
+            quoted.join(",")
+        };
+        let write_list = if write_roles.is_empty() {
+            String::new()
+        } else {
+            format!(".with_write_roles(&[{}])", list(write_roles))
+        };
+        let role_wrap = format!(".wrap(RequireRoles::new(&[{}]){write_list})", list(roles));
         let rendered = template
             .replace("{{Type}}", &names.type_name)
             .replace("{{module}}", &names.module)
@@ -749,6 +806,7 @@ fn android_files(
         None,
         None,
         &[],
+        &[],
         Path::new("rust"),
     );
     files
@@ -879,9 +937,10 @@ fn create_android_resource(
         || resource.api_auth.is_some()
         || resource.ui_auth.is_some()
         || !resource.roles.is_empty()
+        || !resource.write_roles.is_empty()
     {
         return Err(
-            "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, or --roles".into(),
+            "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, --roles, or --write-roles".into(),
         );
     }
     // Kotlin and UniFFI names occupy namespaces beyond the Rust module namespace.
@@ -1015,6 +1074,7 @@ fn create_android_resource(
                 type_name: names.type_name.clone(),
                 files: vec![],
                 api_path: None,
+                warnings: vec![],
             });
         }
         return Err(android_conflict([format!(
@@ -1120,6 +1180,7 @@ fn create_android_resource(
         type_name: names.type_name.clone(),
         files: created,
         api_path: None,
+        warnings: vec![],
     })
 }
 
@@ -1301,6 +1362,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
             name: "OrderItem".to_string(),
             root: root.clone(),
             api: true,
@@ -1333,6 +1395,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
             name: "Product".to_string(),
             root: root.clone(),
             api: false,
@@ -1384,6 +1447,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
             name: "Product".to_string(),
             root: root.clone(),
             api: true,
@@ -1409,6 +1473,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
             name: "Product".to_string(),
             root: temp_root(),
             api: false,
@@ -1433,6 +1498,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
             name: "OrderItem".to_string(),
             root: root.clone(),
             api: true,
@@ -1468,6 +1534,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
             name: "Product".to_string(),
             root: root.clone(),
             api: true,
@@ -1506,6 +1573,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
             name: "Secret".into(),
             root: root.clone(),
             api: false,
@@ -1517,6 +1585,213 @@ mod tests {
         assert!(ui.contains("IdleTimeoutMiddleware::from_env()"));
         fs::remove_dir_all(destination).unwrap();
     }
+    /// A `--ui --api` application with every authentication capability, and `Record` in it.
+    fn role_resource(
+        destination: &Path,
+        roles: &str,
+        write_roles: &str,
+    ) -> Result<PathBuf, String> {
+        let generated = generate_role_resource(destination, roles, write_roles, Some("jwt"))?;
+        Ok(generated.0)
+    }
+
+    fn generate_role_resource(
+        destination: &Path,
+        roles: &str,
+        write_roles: &str,
+        api_auth: Option<&str>,
+    ) -> Result<(PathBuf, CreatedResource), String> {
+        generate_role_resource_with(destination, roles, write_roles, api_auth, Some("session"))
+    }
+
+    fn generate_role_resource_with(
+        destination: &Path,
+        roles: &str,
+        write_roles: &str,
+        api_auth: Option<&str>,
+        ui_auth: Option<&str>,
+    ) -> Result<(PathBuf, CreatedResource), String> {
+        let root = create_project(&NewProject {
+            api: false,
+            name: "role-lists".into(),
+            destination: destination.to_path_buf(),
+            ui: true,
+            git: false,
+            database: crate::scaffold::Database::Sqlite,
+        })?;
+        for plugin in ["auth-db-session", "auth-jwt"] {
+            crate::plugin::add_plugin(root.clone(), plugin)?;
+        }
+        let list = |value: &str| -> Vec<String> {
+            let names = value.split(',').filter(|_| !value.is_empty());
+            names.map(str::to_owned).collect()
+        };
+        let created = create_resource(&NewResource {
+            name: "Record".into(),
+            root: root.clone(),
+            api: true,
+            ui: true,
+            api_auth: api_auth.map(str::to_owned),
+            ui_auth: ui_auth.map(str::to_owned),
+            roles: list(roles),
+            write_roles: list(write_roles),
+        })?;
+        Ok((root, created))
+    }
+    fn role_calls(root: &Path) -> Vec<String> {
+        ["ui.rs", "api.rs"]
+            .map(|file| {
+                let path = root.join("src/domain/record").join(file);
+                let code = fs::read_to_string(path).unwrap();
+                let code: String = code.split_whitespace().collect();
+                let start = code.find("RequireRoles::new").unwrap();
+                let end = start + code[start..].find(".wrap(Require").unwrap();
+                code[start..end].trim_end_matches(')').to_owned()
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn write_roles_are_generated() {
+        let destination = temp_root();
+        let root = role_resource(&destination, "viewer,editor", "editor").unwrap();
+        let expected = r#"RequireRoles::new(&["viewer","editor"]).with_write_roles(&["editor"]"#;
+        assert_eq!(role_calls(&root), [expected, expected]);
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn output_without_flag_is_unchanged() {
+        let destination = temp_root();
+        let root = role_resource(&destination, "viewer,editor", "").unwrap();
+        let expected = r#"RequireRoles::new(&["viewer","editor"]"#;
+        assert_eq!(role_calls(&root), [expected, expected]);
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn write_roles_require_roles() {
+        let destination = temp_root();
+        let error = role_resource(&destination, "", "editor").unwrap_err();
+        assert!(error.contains("--write-roles requires --roles"), "{error}");
+        fs::remove_dir_all(destination).unwrap();
+        for invalid in ["editor,", "editor, admin", "edi\"tor"] {
+            let destination = temp_root();
+            let error = role_resource(&destination, "viewer", invalid).unwrap_err();
+            assert!(error.contains("invalid role name"), "{invalid}: {error}");
+            assert!(!destination.join("role-lists/src/domain/record").exists());
+            fs::remove_dir_all(destination).unwrap();
+        }
+    }
+
+    #[test]
+    fn write_roles_are_refused_for_an_open_api() {
+        for api_auth in [None, Some("none")] {
+            let destination = temp_root();
+            let error = generate_role_resource(&destination, "viewer", "editor", api_auth)
+                .map(|_| ())
+                .expect_err("an unguarded API must be refused");
+            assert!(error.contains("add --api-auth jwt"), "{error}");
+            assert!(!destination.join("role-lists/src/domain/record").exists());
+            fs::remove_dir_all(destination).unwrap();
+        }
+    }
+
+    #[test]
+    fn roles_without_api_auth_warn_that_the_api_is_open() {
+        let destination = temp_root();
+        let (_, created) = generate_role_resource(&destination, "viewer,editor", "", None).unwrap();
+        let warnings = created.warnings.join("\n");
+        assert!(warnings.contains("/api/records are open"), "{warnings}");
+        fs::remove_dir_all(destination).unwrap();
+
+        let destination = temp_root();
+        let (_, created) = generate_role_resource(&destination, "viewer", "", Some("jwt")).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    /// Only `auth-db-jwt` is installed: nothing can guard the browser pages.
+    fn generate_without_sessions(
+        destination: &Path,
+        ui: bool,
+        write_roles: &[&str],
+    ) -> Result<CreatedResource, String> {
+        let root = create_project(&NewProject {
+            api: false,
+            name: "role-lists".into(),
+            destination: destination.to_path_buf(),
+            ui: true,
+            git: false,
+            database: crate::scaffold::Database::Sqlite,
+        })?;
+        crate::plugin::add_plugin(root.clone(), "auth-db-jwt")?;
+        create_resource(&NewResource {
+            name: "Record".into(),
+            root,
+            api: true,
+            ui,
+            api_auth: Some("jwt".into()),
+            ui_auth: None,
+            roles: vec!["viewer".into()],
+            write_roles: write_roles.iter().map(|role| role.to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn write_roles_are_refused_for_open_browser_pages() {
+        let destination = temp_root();
+        let error = generate_without_sessions(&destination, true, &["editor"])
+            .map(|_| ())
+            .expect_err("unguarded browser pages must be refused");
+        assert!(error.contains("arc plugin add auth-db-session"), "{error}");
+        assert!(!destination.join("role-lists/src/domain/record").exists());
+        fs::remove_dir_all(destination).unwrap();
+
+        // Without --ui there is no page to guard.
+        let destination = temp_root();
+        let created = generate_without_sessions(&destination, false, &["editor"]).unwrap();
+        assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn roles_without_sessions_warn_that_the_browser_pages_are_open() {
+        let destination = temp_root();
+        let created = generate_without_sessions(&destination, true, &[]).unwrap();
+        let ui = destination.join("role-lists/src/domain/record/ui.rs");
+        assert!(!fs::read_to_string(ui).unwrap().contains("RequireRoles"));
+        let warnings = created.warnings.join("\n");
+        assert!(warnings.contains("/admin/records are open"), "{warnings}");
+        assert!(!warnings.contains("API routes"), "{warnings}");
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn roles_require_a_login_flag() {
+        let destination = temp_root();
+        let error = generate_role_resource_with(&destination, "viewer", "", None, None)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.contains("add --api-auth jwt"), "{error}");
+        assert!(error.contains("--ui-auth session"), "{error}");
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn roles_with_invalid_names_are_refused() {
+        for invalid in ["viewer,", "viewer, editor", "vie\"wer"] {
+            let destination = temp_root();
+            let error = role_resource(&destination, invalid, "").unwrap_err();
+            assert!(
+                error.contains("--roles has an invalid role name"),
+                "{invalid}: {error}"
+            );
+            assert!(!destination.join("role-lists/src/domain/record").exists());
+            fs::remove_dir_all(destination).unwrap();
+        }
+    }
+
     #[test]
     fn kotlin_record_names_follow_uniffi_acronym_boundaries() {
         assert_eq!(kotlin_record_name("Note"), "NoteRecord");
@@ -1544,6 +1819,7 @@ mod tests {
             api_auth: None,
             ui_auth: None,
             roles: vec![],
+            write_roles: vec![],
         }
     }
 
@@ -1592,6 +1868,7 @@ mod tests {
             false,
             None,
             None,
+            &[],
             &[],
         ) {
             if file.relative.ends_with("mod.rs") {

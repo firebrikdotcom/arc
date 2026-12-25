@@ -1,11 +1,13 @@
-//! Database identity provider for Arc: `users`, `roles`, `user_roles` and
-//! `browser_sessions`, bootstrapped by [`DbIdentityPlugin`] setup.
+//! Database identity provider for Arc: `users`, `roles`, `user_roles`,
+//! `browser_sessions` and `role_changes`, bootstrapped by [`DbIdentityPlugin`] setup.
 //!
 //! SQLite is always available. PostgreSQL is available with the `postgres`
 //! cargo feature; the backend is chosen from the database URL
 //! (`postgres://` or `postgresql://` selects PostgreSQL, anything else is a
 //! SQLite path).
-use arc_auth_core::{AuthError, CollectionPage, CollectionQuery, Identity, IdentityStore};
+use arc_auth_core::{
+    AuthError, CollectionPage, CollectionQuery, Identity, IdentityStore, RoleActor, RoleChange,
+};
 use arc_web::{ArcAppBuilder, ArcPlugin, PluginSetupContext};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -25,6 +27,8 @@ const IDENTITY_ROLES_MIGRATION: &str =
     include_str!("../migrations/90000000000000_identity_roles/up.sql");
 const BROWSER_SESSIONS_MIGRATION: &str =
     include_str!("../migrations/90000000000001_browser_sessions/up.sql");
+const ROLE_CHANGES_MIGRATION: &str =
+    include_str!("../migrations/90000000000002_role_changes/up.sql");
 
 /// PostgreSQL DDL for the `users`, `roles` and `user_roles` tables (and the
 /// seeded `admin`/`user` roles). [`DbIdentityPlugin`] setup applies it; it is
@@ -34,6 +38,12 @@ pub const POSTGRES_IDENTITY_ROLES_MIGRATION: &str =
 /// PostgreSQL DDL for the `browser_sessions` table.
 pub const POSTGRES_BROWSER_SESSIONS_MIGRATION: &str =
     include_str!("../migrations/postgres/90000000000001_browser_sessions/up.sql");
+/// PostgreSQL DDL for the `role_changes` table, the history of role changes.
+pub const POSTGRES_ROLE_CHANGES_MIGRATION: &str =
+    include_str!("../migrations/postgres/90000000000002_role_changes/up.sql");
+
+/// Refuses a user's change to their own roles when `true`. Off by default.
+const BLOCK_OWN_ROLE_CHANGE: &str = "AUTH_BLOCK_OWN_ROLE_CHANGE";
 
 /// Applied to every SQLite connection: wait up to 5 s for a lock held by
 /// another connection.
@@ -45,6 +55,9 @@ const POSTGRES_SETUP_LOCK: i64 = 0x6172_635f_6175_7468; // "arc_auth"
 /// Serializes the Postgres first-administrator bootstrap (arbitrary, stable key).
 #[cfg(feature = "postgres")]
 const POSTGRES_BOOTSTRAP_LOCK: i64 = 0x6172_635f_6164_6d6e; // "arc_admn"
+/// Serializes Postgres role changes (arbitrary, stable key).
+#[cfg(feature = "postgres")]
+const POSTGRES_ROLES_LOCK: i64 = 0x6172_635f_726f_6c65; // "arc_role"
 
 /// Storage backend selected from a database URL by Arc's shared resolver
 /// (`arc_stack::config`, ADR 0005).
@@ -133,12 +146,16 @@ trait Dialect: Connection + Sized {
     where
         F: FnOnce(&mut Self) -> Result<T, E>,
         E: From<diesel::result::Error>;
-    /// Idempotently create the identity and browser-session tables.
+    /// Idempotently create every table this crate owns.
     fn install_schema(&mut self) -> QueryResult<()>;
     /// Inside a [`Self::write_transaction`], serialize the first-administrator
     /// bootstrap against concurrent setups. SQLite's `BEGIN IMMEDIATE` already
     /// does; PostgreSQL takes a transaction-level advisory lock.
     fn serialize_bootstrap(&mut self) -> QueryResult<()>;
+    /// Inside a [`Self::write_transaction`], let one role change or (de)activation run at a
+    /// time, so each one reads what the previous one left and counts the administrators that
+    /// remain.
+    fn serialize_role_change(&mut self) -> QueryResult<()>;
 }
 impl Dialect for SqliteConnection {
     const POSTGRES: bool = false;
@@ -156,10 +173,14 @@ impl Dialect for SqliteConnection {
         // setups do not exhaust the busy timeout.
         self.immediate_transaction(|c| {
             c.batch_execute(IDENTITY_ROLES_MIGRATION)?;
-            c.batch_execute(BROWSER_SESSIONS_MIGRATION)
+            c.batch_execute(BROWSER_SESSIONS_MIGRATION)?;
+            c.batch_execute(ROLE_CHANGES_MIGRATION)
         })
     }
     fn serialize_bootstrap(&mut self) -> QueryResult<()> {
+        Ok(())
+    }
+    fn serialize_role_change(&mut self) -> QueryResult<()> {
         Ok(())
     }
 }
@@ -171,7 +192,9 @@ impl Dialect for diesel::PgConnection {
         F: FnOnce(&mut Self) -> Result<T, E>,
         E: From<diesel::result::Error>,
     {
-        self.transaction(f)
+        // Whatever the server's default is: a statement that waited for an advisory lock
+        // must be followed by statements that see what the lock's last holder committed.
+        self.build_transaction().read_committed().run(f)
     }
     fn install_schema(&mut self) -> QueryResult<()> {
         self.transaction(|c| {
@@ -179,12 +202,19 @@ impl Dialect for diesel::PgConnection {
                 .bind::<diesel::sql_types::BigInt, _>(POSTGRES_SETUP_LOCK)
                 .execute(c)?;
             c.batch_execute(POSTGRES_IDENTITY_ROLES_MIGRATION)?;
-            c.batch_execute(POSTGRES_BROWSER_SESSIONS_MIGRATION)
+            c.batch_execute(POSTGRES_BROWSER_SESSIONS_MIGRATION)?;
+            c.batch_execute(POSTGRES_ROLE_CHANGES_MIGRATION)
         })
     }
     fn serialize_bootstrap(&mut self) -> QueryResult<()> {
         sql_query("SELECT pg_advisory_xact_lock($1)")
             .bind::<diesel::sql_types::BigInt, _>(POSTGRES_BOOTSTRAP_LOCK)
+            .execute(self)
+            .map(|_| ())
+    }
+    fn serialize_role_change(&mut self) -> QueryResult<()> {
+        sql_query("SELECT pg_advisory_xact_lock($1)")
+            .bind::<diesel::sql_types::BigInt, _>(POSTGRES_ROLES_LOCK)
             .execute(self)
             .map(|_| ())
     }
@@ -214,6 +244,8 @@ fn same<C: Dialect>(statement: &'static str) -> Cow<'static, str> {
     sql::<C>(statement, statement)
 }
 
+const MISSING_HISTORY: &str = "the role_changes table is missing; run `make setup` to create it";
+
 struct BrowserStoreError(AuthError);
 impl From<AuthError> for BrowserStoreError {
     fn from(error: AuthError) -> Self {
@@ -229,15 +261,43 @@ impl From<diesel::result::Error> for BrowserStoreError {
 #[derive(Clone)]
 pub struct DbIdentityStore {
     database_url: String,
+    block_own_role_change: bool,
 }
 impl DbIdentityStore {
+    /// Reads `AUTH_BLOCK_OWN_ROLE_CHANGE` once, here.
     pub fn new(database_url: impl Into<String>) -> Self {
         Self {
             database_url: database_url.into(),
+            block_own_role_change: block_own_role_change(
+                std::env::var_os(BLOCK_OWN_ROLE_CHANGE).as_deref(),
+            ),
         }
+    }
+    /// Refuse (`true`) or allow a user's change to their own roles, whatever
+    /// `AUTH_BLOCK_OWN_ROLE_CHANGE` says. [`RoleActor::System`] is never refused.
+    pub fn with_block_own_role_change(mut self, block: bool) -> Self {
+        self.block_own_role_change = block;
+        self
     }
     fn connect(&self) -> Result<AnyConnection, AuthError> {
         AnyConnection::establish(&self.database_url).map_err(AuthError::Store)
+    }
+}
+
+/// A value that is neither `true` nor `false` counts as `true`: a typing mistake must not
+/// switch a protection off.
+fn block_own_role_change(value: Option<&std::ffi::OsStr>) -> bool {
+    let value = value.unwrap_or_default().to_string_lossy();
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "0" => false,
+        "true" | "1" => true,
+        _ => {
+            tracing::error!(
+                setting = BLOCK_OWN_ROLE_CHANGE,
+                "invalid value; use true or false. Changes to one's own roles are refused"
+            );
+            true
+        }
     }
 }
 
@@ -258,6 +318,21 @@ struct UserRow {
 struct RoleRow {
     #[diesel(sql_type = diesel::sql_types::Text)]
     name: String,
+}
+#[derive(QueryableByName)]
+struct RoleChangeRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    user_id: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    changed_by: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    changed_by_name: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    old_roles: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    new_roles: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    changed_at: i64,
 }
 #[derive(QueryableByName)]
 struct Count {
@@ -289,6 +364,15 @@ fn hash(password: &str) -> Result<String, AuthError> {
         .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
         .map(|h| h.to_string())
         .map_err(|e| AuthError::Store(e.to_string()))
+}
+/// Role names without surrounding spaces, sorted and without repeats.
+fn role_names(names: &[String]) -> Vec<String> {
+    let names: std::collections::BTreeSet<_> = names.iter().map(|name| name.trim()).collect();
+    names.into_iter().map(str::to_owned).collect()
+}
+fn roles_from_json(value: &str) -> Result<Vec<String>, AuthError> {
+    serde_json::from_str(value)
+        .map_err(|e| AuthError::Store(format!("unreadable row in role_changes: {e}")))
 }
 fn store_error(e: diesel::result::Error) -> AuthError {
     AuthError::Store(e.to_string())
@@ -350,16 +434,83 @@ macro_rules! identity_ops {
                     .bind::<diesel::sql_types::Text, _>(id)
                     .execute(c)
             }
-            fn assign_roles(c: &mut C, id: &str, assigned: &[String]) -> diesel::QueryResult<()> {
+            /// Every name must be a row of `roles`; the error lists all that are not.
+            fn check_roles_exist(c: &mut C, assigned: &[String]) -> Result<(), AuthError> {
+                let mut unknown = Vec::new();
                 for role in assigned {
-                    sql_query(same::<C>(
+                    if role.is_empty() {
+                        return Err(AuthError::InvalidInput("a role name is empty".into()));
+                    }
+                    let known = sql_query(same::<C>(
+                        "SELECT COUNT(*) AS count FROM roles WHERE name = ?",
+                    ))
+                    .bind::<diesel::sql_types::Text, _>(role)
+                    .get_result::<Count>(c)
+                    .map_err(store_error)?;
+                    if known.count == 0 {
+                        unknown.push(role.clone());
+                    }
+                }
+                if unknown.is_empty() {
+                    Ok(())
+                } else {
+                    Err(AuthError::UnknownRoles(unknown))
+                }
+            }
+            /// A database set up by an older Arc has no history table yet.
+            fn check_history_table(c: &mut C) -> Result<(), AuthError> {
+                let tables = sql_query(sql::<C>(
+                    "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'role_changes'",
+                    "SELECT COUNT(to_regclass('role_changes')) AS count",
+                ))
+                .get_result::<Count>(c)
+                .map_err(store_error)?;
+                if tables.count == 0 {
+                    return Err(AuthError::Store(MISSING_HISTORY.into()));
+                }
+                Ok(())
+            }
+            /// Replace the roles of `id`, from `old` to `new`, and record it. Runs inside the
+            /// caller's write transaction, after [`check_roles_exist`]. Both lists are sorted.
+            fn replace_roles(
+                c: &mut C,
+                id: &str,
+                old: &[String],
+                new: &[String],
+                changed_by: &RoleActor,
+            ) -> Result<(), AuthError> {
+                check_history_table(c)?;
+                sql_query(same::<C>("DELETE FROM user_roles WHERE user_id=?"))
+                    .bind::<diesel::sql_types::Text, _>(id)
+                    .execute(c)
+                    .map_err(store_error)?;
+                for role in new {
+                    let added = sql_query(same::<C>(
                         "INSERT INTO user_roles (user_id,role_id) SELECT ?,id FROM roles WHERE name = ?",
                     ))
                     .bind::<diesel::sql_types::Text, _>(id)
                     .bind::<diesel::sql_types::Text, _>(role)
-                    .execute(c)?;
+                    .execute(c)
+                    .map_err(store_error)?;
+                    // Deleted since the check.
+                    if added == 0 {
+                        return Err(AuthError::UnknownRoles(vec![role.clone()]));
+                    }
                 }
-                Ok(())
+                let (kind, actor) = match changed_by {
+                    RoleActor::User(id) => ("user", Some(id.as_str())),
+                    RoleActor::System => ("system", None),
+                };
+                sql_query(same::<C>("INSERT INTO role_changes (user_id,changed_by_kind,changed_by,old_roles,new_roles,changed_at) VALUES (?,?,?,?,?,?)"))
+                    .bind::<diesel::sql_types::Text, _>(id)
+                    .bind::<diesel::sql_types::Text, _>(kind)
+                    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(actor)
+                    .bind::<diesel::sql_types::Text, _>(serde_json::json!(old).to_string())
+                    .bind::<diesel::sql_types::Text, _>(serde_json::json!(new).to_string())
+                    .bind::<diesel::sql_types::BigInt, _>(now_us())
+                    .execute(c)
+                    .map(|_| ())
+                    .map_err(store_error)
             }
 
             pub(super) fn get(c: &mut C, id: &str) -> Result<Option<Identity>, AuthError> {
@@ -498,26 +649,16 @@ macro_rules! identity_ops {
                 email: &str,
                 password: &str,
                 assigned: &[String],
+                created_by: &RoleActor,
             ) -> Result<Identity, AuthError> {
                 let email = validate(name, email)?;
                 let id = Uuid::new_v4().to_string();
                 let password_hash = hash(password)?;
-                c.transaction::<_, diesel::result::Error, _>(|c| {
-                    insert_user(c, &id, name, &email, &password_hash, assigned)
+                c.write_transaction::<_, BrowserStoreError, _>(|c| {
+                    insert_user(c, &id, name, &email, &password_hash, assigned, created_by)
+                        .map_err(BrowserStoreError)
                 })
-                .map_err(|e| {
-                    if matches!(
-                        e,
-                        diesel::result::Error::DatabaseError(
-                            diesel::result::DatabaseErrorKind::UniqueViolation,
-                            _
-                        )
-                    ) {
-                        AuthError::DuplicateEmail
-                    } else {
-                        store_error(e)
-                    }
-                })?;
+                .map_err(|e| e.0)?;
                 get(c, &id)?.ok_or(AuthError::NotFound)
             }
             fn insert_user(
@@ -527,7 +668,8 @@ macro_rules! identity_ops {
                 email: &str,
                 password_hash: &str,
                 assigned: &[String],
-            ) -> diesel::QueryResult<()> {
+                created_by: &RoleActor,
+            ) -> Result<(), AuthError> {
                 let now = now_us();
                 sql_query(same::<C>("INSERT INTO users (id,name,email,password_hash,active,created_at,updated_at) VALUES (?,?,?,?,1,?,?)"))
                     .bind::<diesel::sql_types::Text, _>(id)
@@ -536,8 +678,20 @@ macro_rules! identity_ops {
                     .bind::<diesel::sql_types::Text, _>(password_hash)
                     .bind::<diesel::sql_types::BigInt, _>(now)
                     .bind::<diesel::sql_types::BigInt, _>(now)
-                    .execute(c)?;
-                assign_roles(c, id, assigned)
+                    .execute(c)
+                    .map_err(|e| match e {
+                        diesel::result::Error::DatabaseError(
+                            diesel::result::DatabaseErrorKind::UniqueViolation,
+                            _,
+                        ) => AuthError::DuplicateEmail,
+                        e => store_error(e),
+                    })?;
+                let assigned = role_names(assigned);
+                if assigned.is_empty() {
+                    return Ok(());
+                }
+                check_roles_exist(c, &assigned)?;
+                replace_roles(c, id, &[], &assigned, created_by)
             }
             /// Create the first administrator unless any user exists, as one
             /// serialized write: SQLite `BEGIN IMMEDIATE` (waiting through
@@ -557,7 +711,9 @@ macro_rules! identity_ops {
                     if has_users(c)? {
                         return Ok(false);
                     }
-                    insert_user(c, &id, name, &email, &password_hash, &["admin".into()])?;
+                    let roles = ["admin".into()];
+                    let system = RoleActor::System;
+                    insert_user(c, &id, name, &email, &password_hash, &roles, &system)?;
                     Ok(true)
                 })
                 .map_err(|e| e.0)
@@ -601,44 +757,76 @@ macro_rules! identity_ops {
                 c: &mut C,
                 id: &str,
                 assigned: &[String],
+                changed_by: &RoleActor,
+                block_own: bool,
             ) -> Result<Identity, AuthError> {
-                if !assigned.iter().any(|role| role == "admin") {
-                    ensure_not_final_admin(c, id)?;
-                }
-                c.transaction::<_, diesel::result::Error, _>(|c| {
+                let new = role_names(assigned);
+                c.write_transaction::<_, BrowserStoreError, _>(|c| {
+                    c.serialize_role_change()?;
+                    let user = get(c, id)?.ok_or(AuthError::NotFound)?;
+                    if block_own && matches!(changed_by, RoleActor::User(actor) if actor == id) {
+                        return Err(AuthError::OwnRoleChange.into());
+                    }
+                    // PostgreSQL returns them in its own collation's order.
+                    let mut old = user.roles.clone();
+                    old.sort();
+                    if old == new {
+                        return Ok(user);
+                    }
+                    check_roles_exist(c, &new)?;
+                    if !new.iter().any(|role| role == "admin") {
+                        ensure_not_final_admin(c, id)?;
+                    }
+                    replace_roles(c, id, &old, &new, changed_by)?;
                     delete_user_sessions(c, id)?;
-                    sql_query(same::<C>("DELETE FROM user_roles WHERE user_id=?"))
-                        .bind::<diesel::sql_types::Text, _>(id)
-                        .execute(c)?;
-                    assign_roles(c, id, assigned)
+                    Ok(get(c, id)?.ok_or(AuthError::NotFound)?)
                 })
-                .map_err(store_error)?;
-                get(c, id)?.ok_or(AuthError::NotFound)
+                .map_err(|e| e.0)
+            }
+            pub(super) fn role_history(
+                c: &mut C,
+                id: &str,
+                limit: u32,
+            ) -> Result<Vec<RoleChange>, AuthError> {
+                check_history_table(c)?;
+                sql_query(same::<C>("SELECT h.user_id, h.changed_by, users.name AS changed_by_name, h.old_roles, h.new_roles, h.changed_at FROM role_changes h LEFT JOIN users ON users.id = h.changed_by WHERE h.user_id = ? ORDER BY h.id DESC LIMIT ?"))
+                    .bind::<diesel::sql_types::Text, _>(id)
+                    .bind::<diesel::sql_types::BigInt, _>(i64::from(limit))
+                    .load::<RoleChangeRow>(c)
+                    .map_err(store_error)?
+                    .into_iter()
+                    .map(|row| {
+                        Ok(RoleChange {
+                            user_id: row.user_id,
+                            changed_by: row.changed_by.map_or(RoleActor::System, RoleActor::User),
+                            changed_by_name: row.changed_by_name,
+                            old_roles: roles_from_json(&row.old_roles)?,
+                            new_roles: roles_from_json(&row.new_roles)?,
+                            changed_at_us: row.changed_at,
+                        })
+                    })
+                    .collect()
             }
             pub(super) fn set_active(
                 c: &mut C,
                 id: &str,
                 active: bool,
             ) -> Result<Identity, AuthError> {
-                if !active {
-                    ensure_not_final_admin(c, id)?;
-                }
-                let changed = c
-                    .transaction::<_, diesel::result::Error, _>(|c| {
-                        let changed =
-                            sql_query(same::<C>("UPDATE users SET active=?,updated_at=? WHERE id=?"))
-                                .bind::<diesel::sql_types::Integer, _>(i32::from(active))
-                                .bind::<diesel::sql_types::BigInt, _>(now_us())
-                                .bind::<diesel::sql_types::Text, _>(id)
-                                .execute(c)?;
-                        delete_user_sessions(c, id)?;
-                        Ok(changed)
-                    })
-                    .map_err(store_error)?;
-                if changed == 0 {
-                    return Err(AuthError::NotFound);
-                }
-                get(c, id)?.ok_or(AuthError::NotFound)
+                c.write_transaction::<_, BrowserStoreError, _>(|c| {
+                    // A role change can take away the other administrator, so they share a lock.
+                    c.serialize_role_change()?;
+                    if !active {
+                        ensure_not_final_admin(c, id)?;
+                    }
+                    sql_query(same::<C>("UPDATE users SET active=?,updated_at=? WHERE id=?"))
+                        .bind::<diesel::sql_types::Integer, _>(i32::from(active))
+                        .bind::<diesel::sql_types::BigInt, _>(now_us())
+                        .bind::<diesel::sql_types::Text, _>(id)
+                        .execute(c)?;
+                    delete_user_sessions(c, id)?;
+                    Ok(get(c, id)?.ok_or(AuthError::NotFound)?)
+                })
+                .map_err(|e| e.0)
             }
             fn ensure_not_final_admin(c: &mut C, id: &str) -> Result<(), AuthError> {
                 let target = sql_query(same::<C>("SELECT COUNT(*) AS count FROM users JOIN user_roles ON users.id=user_roles.user_id JOIN roles ON roles.id=user_roles.role_id WHERE users.id=? AND users.active=1 AND roles.name='admin'"))
@@ -729,8 +917,22 @@ impl IdentityStore for DbIdentityStore {
         password: &str,
         assigned: &[String],
     ) -> Result<Identity, AuthError> {
+        self.create_user_as(name, email, password, assigned, &RoleActor::System)
+            .await
+    }
+    async fn create_user_as(
+        &self,
+        name: &str,
+        email: &str,
+        password: &str,
+        assigned: &[String],
+        created_by: &RoleActor,
+    ) -> Result<Identity, AuthError> {
         validate(name, email)?;
-        dispatch!(self, create_user(name, email, password, assigned))
+        dispatch!(
+            self,
+            create_user(name, email, password, assigned, created_by)
+        )
     }
     async fn update_profile(
         &self,
@@ -744,8 +946,17 @@ impl IdentityStore for DbIdentityStore {
     async fn change_password(&self, id: &str, password: &str) -> Result<(), AuthError> {
         dispatch!(self, change_password(id, password))
     }
-    async fn set_roles(&self, id: &str, assigned: &[String]) -> Result<Identity, AuthError> {
-        dispatch!(self, set_roles(id, assigned))
+    async fn set_roles(
+        &self,
+        id: &str,
+        assigned: &[String],
+        changed_by: &RoleActor,
+    ) -> Result<Identity, AuthError> {
+        let block_own = self.block_own_role_change;
+        dispatch!(self, set_roles(id, assigned, changed_by, block_own))
+    }
+    async fn role_history(&self, id: &str, limit: u32) -> Result<Vec<RoleChange>, AuthError> {
+        dispatch!(self, role_history(id, limit))
     }
     async fn set_active(&self, id: &str, active: bool) -> Result<Identity, AuthError> {
         dispatch!(self, set_active(id, active))
@@ -832,6 +1043,7 @@ fn bootstrap_value(key: &str, label: &str, secret: bool) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_auth_core::RoleActor::System;
 
     struct RemoveFile(String);
     impl Drop for RemoveFile {
@@ -847,6 +1059,17 @@ mod tests {
             "admin@example.test"
         );
         assert!(hash("password").is_ok());
+    }
+
+    #[test]
+    fn the_own_role_setting_is_off_unless_set_and_a_typing_mistake_turns_it_on() {
+        let on = |value: Option<&str>| block_own_role_change(value.map(std::ffi::OsStr::new));
+        for value in [None, Some(""), Some("  "), Some("false"), Some("0")] {
+            assert!(!on(value), "{value:?}");
+        }
+        for value in [Some("true"), Some(" TRUE "), Some("1"), Some("ture")] {
+            assert!(on(value), "{value:?}");
+        }
     }
 
     #[test]
@@ -953,10 +1176,12 @@ mod tests {
         url: &str,
         identity_migration: &str,
         browser_migration: &str,
+        history_migration: &str,
     ) {
         let store = DbIdentityStore::new(url);
         let mut c = store.connect().unwrap();
         c.batch_execute(identity_migration).unwrap();
+        c.batch_execute(history_migration).unwrap();
         let user = store
             .create_user("User", "user@example.test", "password", &["user".into()])
             .await
@@ -981,8 +1206,11 @@ mod tests {
                 .is_some());
             match change {
                 "roles" => {
-                    store.set_roles(&user.id, &[]).await.unwrap();
-                    store.set_roles(&user.id, &["user".into()]).await.unwrap();
+                    store.set_roles(&user.id, &[], &System).await.unwrap();
+                    store
+                        .set_roles(&user.id, &["user".into()], &System)
+                        .await
+                        .unwrap();
                 }
                 "active" => {
                     store.set_active(&user.id, false).await.unwrap();
@@ -1078,9 +1306,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(renamed.email, "renamed@example.test");
-        store.set_roles(&user.id, &["user".into()]).await.unwrap();
+        store
+            .set_roles(&user.id, &["user".into()], &System)
+            .await
+            .unwrap();
         assert!(store.set_active(&admin.id, false).await.is_err());
-        assert!(store.set_roles(&admin.id, &[]).await.is_err());
+        assert!(store.set_roles(&admin.id, &[], &System).await.is_err());
         let inactive = store.set_active(&user.id, false).await.unwrap();
         assert!(!inactive.active);
         assert!(store
@@ -1178,8 +1409,13 @@ mod tests {
     #[tokio::test]
     async fn migration_upgrade_and_durable_invalidation() {
         let db = sqlite_path("session");
-        exercise_browser_sessions(&db.0, IDENTITY_ROLES_MIGRATION, BROWSER_SESSIONS_MIGRATION)
-            .await;
+        exercise_browser_sessions(
+            &db.0,
+            IDENTITY_ROLES_MIGRATION,
+            BROWSER_SESSIONS_MIGRATION,
+            ROLE_CHANGES_MIGRATION,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1246,6 +1482,7 @@ mod postgres_tests {
             &schema.url,
             POSTGRES_IDENTITY_ROLES_MIGRATION,
             POSTGRES_BROWSER_SESSIONS_MIGRATION,
+            POSTGRES_ROLE_CHANGES_MIGRATION,
         )
         .await;
     }

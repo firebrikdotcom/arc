@@ -104,7 +104,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         Some("generate") => {
             let kind = args.next().ok_or_else(|| {
-                "usage: arc generate resource <name> [--ffi] [--api] [--ui] [--api-auth jwt|none] [--ui-auth session|none] [--roles LIST] (alias: aggregate; --ffi is incompatible with --api, --ui, --api-auth, --ui-auth, and --roles)".to_string()
+                "usage: arc generate resource <name> [--ffi] [--api] [--ui] [--api-auth jwt|none] [--ui-auth session|none] [--roles LIST] [--write-roles LIST] (alias: aggregate; --ffi is incompatible with --api, --ui, --api-auth, --ui-auth, --roles, and --write-roles)".to_string()
             })?;
             if kind != "resource" && kind != "aggregate" {
                 return Err(format!(
@@ -112,7 +112,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 ));
             }
             let name = args.next().ok_or_else(|| {
-                "usage: arc generate resource <name> [--ffi] [--api] [--ui] [--api-auth jwt|none] [--ui-auth session|none] [--roles LIST] (alias: aggregate; --ffi is incompatible with --api, --ui, --api-auth, --ui-auth, and --roles)".to_string()
+                "usage: arc generate resource <name> [--ffi] [--api] [--ui] [--api-auth jwt|none] [--ui-auth session|none] [--roles LIST] [--write-roles LIST] (alias: aggregate; --ffi is incompatible with --api, --ui, --api-auth, --ui-auth, --roles, and --write-roles)".to_string()
             })?;
             if name.starts_with('-') {
                 return Err("resource name is required; run `arc generate resource --help`".into());
@@ -121,12 +121,12 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 && args.as_slice().iter().any(|arg| {
                     matches!(
                         arg.as_str(),
-                        "--api" | "--ui" | "--api-auth" | "--ui-auth" | "--roles"
+                        "--api" | "--ui" | "--api-auth" | "--ui-auth" | "--roles" | "--write-roles"
                     )
                 })
             {
                 return Err(
-                    "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, or --roles"
+                    "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, --roles, or --write-roles"
                         .into(),
                 );
             }
@@ -135,12 +135,13 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             let mut api_auth = None;
             let mut ui_auth = None;
             let mut roles = Vec::new();
+            let mut write_roles = Vec::new();
             let mut ffi = false;
             let mut web_option = false;
             while let Some(argument) = args.next() {
                 if matches!(
                     argument.as_str(),
-                    "--api" | "--ui" | "--api-auth" | "--ui-auth" | "--roles"
+                    "--api" | "--ui" | "--api-auth" | "--ui-auth" | "--roles" | "--write-roles"
                 ) {
                     web_option = true;
                 }
@@ -162,13 +163,21 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                             .map(str::to_owned)
                             .collect()
                     }
+                    "--write-roles" => {
+                        write_roles = args
+                            .next()
+                            .ok_or("--write-roles requires a comma-separated value")?
+                            .split(',')
+                            .map(str::to_owned)
+                            .collect()
+                    }
                     _ => return Err(format!("unknown option `{argument}`")),
                 }
             }
 
             if ffi && web_option {
                 return Err(
-                    "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, or --roles"
+                    "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, --roles, or --write-roles"
                         .into(),
                 );
             }
@@ -189,6 +198,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 api_auth,
                 ui_auth,
                 roles,
+                write_roles,
             };
             let created = create_resource(&resource)?;
             println!();
@@ -206,6 +216,9 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     "Run `make migrate` and add routes that dispatch {}Command.",
                     created.type_name
                 );
+            }
+            for warning in created.warnings {
+                eprintln!("warning: {warning}");
             }
             Ok(())
         }
@@ -305,7 +318,7 @@ fn print_requested_help(args: &[String]) -> Result<bool, String> {
         Some("console") => print_console_help(),
         Some("doctor") => println!("Diagnose Android prerequisites without installing anything\n\nUsage:\n  arc doctor --android\n\nOptions:\n  --android  Check Rust, SDK, NDK, Java and emulator tooling\n  -h, --help Show help"),
         Some("generate") => match subcommand {
-            None => println!("Generate application resources\n\nUsage:\n  arc generate <command>\n\nCommands:\n  resource    Generate an event-sourced CRUD resource\n  aggregate   Alias for resource\n\nOptions:\n  --ffi  Generate native resource adapters in an Arc Android project; incompatible with --api, --ui, --api-auth, --ui-auth, and --roles\n  -h, --help  Show help"),
+            None => println!("Generate application resources\n\nUsage:\n  arc generate <command>\n\nCommands:\n  resource    Generate an event-sourced CRUD resource\n  aggregate   Alias for resource\n\nOptions:\n  --ffi  Generate native resource adapters in an Arc Android project; incompatible with --api, --ui, --api-auth, --ui-auth, --roles, and --write-roles\n  -h, --help  Show help"),
             Some(kind @ ("resource" | "aggregate")) => print_generate_help(kind),
             Some(kind) => return Err(format!("unknown generator `{kind}`; expected `resource` or `aggregate`")),
         },
@@ -338,7 +351,7 @@ Usage:
   arc plugin migrate-auth-ui
   arc doctor --android
   arc console [--no-app-modules] [-- IRUST_ARGS...]
-  arc generate resource <name> [--api] [--ui] [--api-auth jwt] [--ui-auth session] [--roles admin,user]
+  arc generate resource <name> [--api] [--ui] [--api-auth jwt] [--ui-auth session] [--roles viewer,editor] [--write-roles editor]
   arc generate aggregate <name> [--api] [--ui]
   arc laravel install
 
@@ -385,16 +398,18 @@ fn print_generate_help(kind: &str) {
         "Generate and register an event-sourced aggregate resource
 
 Usage:
-  arc generate {kind} <name> [--ffi] [--api] [--ui] [--api-auth jwt|none] [--ui-auth session|none] [--roles LIST]
+  arc generate {kind} <name> [--ffi] [--api] [--ui] [--api-auth jwt|none] [--ui-auth session|none] [--roles LIST] [--write-roles LIST]
 
 Options:
   --ffi  Generate native resource adapters in an Arc Android project
-          Incompatible with --api, --ui, --api-auth, --ui-auth, and --roles
+          Incompatible with --api, --ui, --api-auth, --ui-auth, --roles, and --write-roles
   --api  Add public JSON CRUD endpoints
   --ui   Add browser CRUD pages (session-protected when auth-session is installed)
   --api-auth jwt      Explicitly protect this API resource
   --ui-auth session   Explicitly protect this browser resource
-  --roles LIST        Require any listed role (requires auth)
+  --roles LIST        Require any listed role (requires --api-auth jwt or --ui-auth session)
+  --write-roles LIST  Require one of these roles to create, change or delete, and --roles
+                      to read; name a role in both lists to allow both
   -h, --help          Show help
 
 Run this command from the root of an application created by `arc new`."
@@ -479,15 +494,25 @@ mod android_options_tests {
             );
         }
         for kind in ["resource", "aggregate"] {
-            for option in ["--api", "--ui", "--api-auth", "--ui-auth", "--roles"] {
+            for option in [
+                "--api",
+                "--ui",
+                "--api-auth",
+                "--ui-auth",
+                "--roles",
+                "--write-roles",
+            ] {
                 let mut args = vec!["generate", kind, "Note", "--ffi", option];
-                if matches!(option, "--api-auth" | "--ui-auth" | "--roles") {
-                    assert_eq!(invoke(&args).unwrap_err(), "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, or --roles");
+                if matches!(
+                    option,
+                    "--api-auth" | "--ui-auth" | "--roles" | "--write-roles"
+                ) {
+                    assert_eq!(invoke(&args).unwrap_err(), "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, --roles, or --write-roles");
                     args.push("none");
                 }
                 assert_eq!(
                     invoke(&args).unwrap_err(),
-                    "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, or --roles"
+                    "--ffi cannot be combined with --api, --ui, --api-auth, --ui-auth, --roles, or --write-roles"
                 );
             }
             assert_eq!(

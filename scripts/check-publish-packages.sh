@@ -35,7 +35,9 @@ for crate in "${crates[@]}"; do
             exit 1
             ;;
     esac
-    tar -xzf "$package_archive" -C "$repo_root/target/package"
+    # -m: Cargo gives packaged files one fixed old date, so with the dates of the archive a later run
+    # would take changed sources for the ones it has already compiled.
+    tar -xmzf "$package_archive" -C "$repo_root/target/package"
 
     if [[ ! -d "$package_dir" ]]; then
         echo "Packaged source directory missing: $package_dir" >&2

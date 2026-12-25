@@ -1,8 +1,8 @@
 //! TEST ONLY. Deliberately exposes fixture controls; never deploy this example.
 use actix::{Actor, Addr};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
-use actix_web::{cookie::Key, web, App, HttpResponse, HttpServer};
-use arc_auth_core::IdentityStore;
+use actix_web::{cookie::Key, http::header::ContentType, web, App, HttpResponse, HttpServer};
+use arc_auth_core::{IdentityStore, RoleActor::System};
 use arc_auth_db::{DbIdentityPlugin, DbIdentityStore};
 use arc_auth_rbac::RequireRoles;
 use arc_auth_session::{authenticate, cache_identity, sign_out, RequireSession};
@@ -18,8 +18,49 @@ use arc_web::{
         server::{BroadcastToRoom, BroadcastToUser, WsServer},
     },
 };
-use arc_web::{ArcPlugin, PluginSetupContext};
-use std::sync::Arc;
+use arc_web::{
+    ui::{TemplateBundle, TemplateDef, TemplateName, UiHost},
+    ArcApp, ArcPlugin, PluginSetupContext,
+};
+use diesel::Connection;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+macro_rules! view {
+    ($name:literal) => {
+        TemplateDef {
+            name: TemplateName($name),
+            source: include_str!(concat!("host/", $name)),
+        }
+    };
+}
+/// The layouts, components and stylesheet every `arc new --ui` application starts with.
+const VIEWS: &[TemplateDef] = &[
+    view!("layouts/public.html"),
+    view!("layouts/admin.html"),
+    view!("components/ui.html"),
+];
+const STYLES: &str = include_str!("host/styles.css");
+
+/// Records that `viewer` may read and only `admin` may add to.
+fn record_roles() -> RequireRoles {
+    RequireRoles::new(&["admin", "viewer"]).with_write_roles(&["admin"])
+}
+async fn records(saved: web::Data<AtomicUsize>) -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type(ContentType::html())
+        .body(format!(
+            "<main><h1>Records</h1><p id=\"saved\">{}</p>\
+         <form method=\"post\"><button>Save</button></form></main>",
+            saved.load(Ordering::SeqCst)
+        ))
+}
+async fn save_record(saved: web::Data<AtomicUsize>) -> HttpResponse {
+    saved.fetch_add(1, Ordering::SeqCst);
+    HttpResponse::Created().finish()
+}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -31,6 +72,7 @@ async fn main() -> std::io::Result<()> {
     std::env::set_var("JWT_SECRET", "fixture-only-secret-at-least-32-bytes");
     let path = format!("/tmp/arc-test-security-{}.db", uuid::Uuid::new_v4());
     std::env::set_var("DATABASE_DRIVER", "sqlite");
+    std::env::set_var("AUTH_BLOCK_OWN_ROLE_CHANGE", "true");
     std::env::set_var("ARC_SETUP_ADMIN_NAME", "fixture-admin");
     std::env::set_var("ARC_SETUP_ADMIN_EMAIL", "fixture-admin@example.test");
     std::env::set_var("ARC_SETUP_ADMIN_PASSWORD", "fixture-only-password");
@@ -40,14 +82,26 @@ async fn main() -> std::io::Result<()> {
             project_root: std::path::Path::new("/tmp"),
         })
         .await?;
+    let mut connection = diesel::SqliteConnection::establish(&path).unwrap();
+    diesel::connection::SimpleConnection::batch_execute(
+        &mut connection,
+        "INSERT INTO roles (id, name) VALUES ('viewer', 'viewer')",
+    )
+    .unwrap();
+    drop(connection);
     let store = DbIdentityStore::new(&path);
-    for name in ["alice", "bob"] {
+    for (name, role) in [
+        ("alice", "admin"),
+        ("bob", "admin"),
+        ("vera", "viewer"),
+        ("rosa", "user"),
+    ] {
         store
             .create_user(
                 name,
                 &format!("{name}@example.test"),
                 "test-only-password",
-                &["admin".into()],
+                &[role.into()],
             )
             .await
             .unwrap();
@@ -60,6 +114,20 @@ async fn main() -> std::io::Result<()> {
     let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
     let sockets = WsServer::new().start();
     let key = Key::generate();
+    let host = UiHost {
+        owner: "fixture",
+        templates: TemplateBundle { templates: VIEWS },
+        admin_layout: TemplateName("layouts/admin.html"),
+        public_layout: TemplateName("layouts/public.html"),
+    };
+    let registry = ArcApp::builder()
+        .register_ui_host(host)
+        .register_plugin(arc_auth_admin::AuthAdminPlugin)
+        .build_ui_registry()
+        .unwrap()
+        .unwrap();
+    let registry = web::Data::new(registry);
+    let saved = web::Data::new(AtomicUsize::new(0));
     let server = HttpServer::new(move || App::new()
         .app_data(web::Data::new(outage_path.clone()))
         .app_data(web::Data::from(identities.clone()))
@@ -67,10 +135,13 @@ async fn main() -> std::io::Result<()> {
         .app_data(web::Data::new(websocket_origins.clone()))
         .app_data(web::Data::from(sessions.clone()))
         .app_data(web::Data::new(sockets.clone()))
+        .app_data(registry.clone())
+        .app_data(saved.clone())
         .wrap(SessionMiddleware::builder(CookieSessionStore::default(), key.clone()).cookie_secure(false).cookie_http_only(true).build())
         .route("/signin", web::get().to(|| async { HttpResponse::Ok().content_type("text/html").body("<main>Sign in required</main>") }))
         .configure(arc_auth_admin::routes)
         .route("/fixture/csrf", web::get().to(|session: Session| async move { HttpResponse::Ok().body(arc_web::helpers::csrf::get_csrf_token(&session)) }))
+        .route("/public/styles.css", web::get().to(|| async { HttpResponse::Ok().content_type("text/css").body(STYLES) }))
         .route("/health", web::get().to(|| async { HttpResponse::Ok().finish() }))
         .route("/", web::get().to(|| async { HttpResponse::Ok().content_type("text/html").body("<main>Security test fixture</main>") }))
         .route("/fixture/login/{name}", web::get().to(|name: web::Path<String>, session: Session, store: web::Data<dyn IdentityStore>, sessions: web::Data<dyn SessionStore>| async move {
@@ -89,9 +160,9 @@ async fn main() -> std::io::Result<()> {
         .route("/fixture/change/{name}/{change}", web::post().to(|p: web::Path<(String,String)>, store: web::Data<dyn IdentityStore>| async move {
             let user = store.list().await.unwrap().into_iter().find(|u| u.name == p.0).unwrap();
             match p.1.as_str() {
-                "remove-role" => { store.set_roles(&user.id, &[]).await.unwrap(); },
+                "remove-role" => { store.set_roles(&user.id, &[], &System).await.unwrap(); },
                 "disable" => { store.set_active(&user.id, false).await.unwrap(); },
-                "reset" => { store.set_roles(&user.id, &["admin".into()]).await.unwrap(); store.set_active(&user.id, true).await.unwrap(); },
+                "reset" => { store.set_roles(&user.id, &["admin".into()], &System).await.unwrap(); store.set_active(&user.id, true).await.unwrap(); },
                 _ => panic!("unknown fixture operation"),
             }
             HttpResponse::NoContent().finish()
@@ -105,6 +176,8 @@ async fn main() -> std::io::Result<()> {
         }))
         .service(web::resource("/resources").wrap(RequireSession).wrap(IdleTimeoutMiddleware::new(900)).route(web::get().to(|| async { HttpResponse::Ok().body("resource-data") })))
         .route("/fixture/expire", web::post().to(|session: Session| async move { session.insert("last_active_at", 1u64).unwrap(); HttpResponse::NoContent().finish() }))
+        .service(web::resource("/browser/records").wrap(record_roles()).wrap(RequireSession).wrap(IdleTimeoutMiddleware::new(900)).route(web::get().to(records)).route(web::post().to(save_record)))
+        .service(web::resource("/api/records").wrap(record_roles()).wrap(JwtMiddleware).route(web::get().to(records)).route(web::post().to(save_record)))
         .service(web::scope("/browser").wrap(RequireRoles::new(&["admin"])).wrap(RequireSession).wrap(IdleTimeoutMiddleware::new(900)).route("/admin", web::get().to(|| async { HttpResponse::Ok().body("admin-data") })))
         .service(web::scope("/api").wrap(RequireRoles::new(&["admin"])).wrap(JwtMiddleware).route("/admin", web::get().to(|| async { HttpResponse::Ok().body("admin-data") })))
         .route("/ws", web::get().to(ws_handler))
