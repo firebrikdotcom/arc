@@ -540,6 +540,10 @@ impl AccessLogger for PostgresAccessLogger {
 
 /// Run against a live PostgreSQL database when `ARC_POSTGRES_TEST_DATABASE_URL`
 /// is set (each test in its own schema); otherwise each test returns early.
+///
+/// The tests with a database are serial, like the others of this crate: a statement that waits or
+/// sleeps holds a snapshot, `CREATE INDEX CONCURRENTLY` waits for it in every schema of the
+/// database, and the index tests give up after a `lock_timeout` of 2 s.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,6 +668,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn log_access_round_trips_entry() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -686,6 +691,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn two_loggers_share_one_table() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -703,6 +709,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[serial_test::serial]
     async fn concurrent_initialization_is_safe() {
         const SERVERS: usize = 12;
         for _ in 0..4 {
@@ -739,6 +746,7 @@ mod tests {
     /// A server that starts must not wait for, or hold up, writers of the
     /// others: the DDL is skipped when the table is complete.
     #[tokio::test]
+    #[serial_test::serial]
     async fn a_server_cut_off_during_startup_does_not_stop_the_others() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -757,6 +765,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn initialization_does_not_block_behind_writers() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -775,6 +784,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn initialization_fails_when_the_table_is_unusable() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -808,6 +818,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn search_by_resource() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -824,6 +835,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn search_by_actor() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -839,6 +851,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn search_by_date_range() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -860,6 +873,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn search_combines_filters() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -882,6 +896,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn paging_is_stable_while_rows_arrive() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -908,6 +923,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn equal_timestamps_are_not_skipped() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -934,6 +950,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn invalid_query_is_rejected() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -963,6 +980,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn privacy_flags_drop_ip_and_user_agent() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -998,6 +1016,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn oversized_names_are_rejected_and_the_largest_fit() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1030,6 +1049,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn a_blocked_write_gives_up_and_recovers() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1052,6 +1072,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn errors_contain_no_entry_data() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1086,6 +1107,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn connect_errors_give_a_safe_reason() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1207,8 +1229,8 @@ mod tests {
             lock
         }
 
-        /// Wait until `count` statements wait for the table lock. It gives up after a while: the
-        /// open lock also stops the index builds of the other tests in this database.
+        /// Wait until `count` statements wait for the table lock. It gives up after a while,
+        /// so that a statement that never arrives fails the test instead of hanging it.
         async fn wait_for_blocked(&self, lock: &mut PgConnection, count: i64) {
             let sql = format!(
                 "SELECT count(*) FROM pg_locks \
@@ -1244,6 +1266,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn writes_recover_after_a_silent_network_cut() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1276,6 +1299,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn no_operation_keeps_its_connection_after_a_silent_network_cut() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1320,6 +1344,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn slow_searches_leave_connections_for_writes() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1362,6 +1387,7 @@ mod tests {
 
     /// The columns are right and the insert works, but `id` stays empty.
     #[tokio::test]
+    #[serial_test::serial]
     async fn initialization_fails_when_entries_cannot_be_read_back() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1385,6 +1411,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn a_nul_character_is_a_validation_error() {
         let Some(test) = Isolated::new().await else {
             return;
@@ -1424,6 +1451,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn purge_before_removes_only_older() {
         let Some(test) = Isolated::new().await else {
             return;
