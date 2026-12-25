@@ -149,7 +149,6 @@ mod tests {
     #[tokio::test]
     async fn migrate_creates_the_tables_for_forgettable_payloads() {
         let Ok(base) = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL") else {
-            eprintln!("skipped: no live database configured");
             return;
         };
         let schema = format!("arc_migrate_{}", uuid::Uuid::new_v4().simple());
