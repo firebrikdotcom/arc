@@ -7,7 +7,8 @@ use arc_core::command_bus::CommandBusError;
 use arc_core::read_model_store::ReadModelStore;
 use arc_es_sqlite::{SqliteEventStore, SqliteReadModelStore};
 use diesel::{connection::SimpleConnection, prelude::*, r2d2};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use transaction_scenarios::{bus, ctx, deposit, Account, Backend, Published};
 
@@ -139,7 +140,8 @@ mod append_only {
 }
 
 /// Another process holds the file past the busy timeout: the whole transaction runs again
-/// until the file is free.
+/// until the file is free. The second run frees it, so the first is refused however slow the
+/// machine is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_file_reruns_the_transaction() {
     let db = Sqlite::new().await.unwrap();
@@ -150,24 +152,22 @@ async fn a_busy_file_reruns_the_transaction() {
     // This pool has no busy timeout: a locked file is refused at once.
     let published = Published::default();
     let accounts = &bus::<Account>(SqliteEventStore::with_pool(pool), &published);
-    let mut outside = db.connect();
-    outside.batch_execute("BEGIN IMMEDIATE").unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
-        outside.batch_execute("COMMIT").unwrap();
-    });
-    let runs = &std::sync::atomic::AtomicUsize::new(0);
+    let outside = &Mutex::new(db.connect());
+    let execute = |sql: &str| outside.lock().unwrap().batch_execute(sql).unwrap();
+    execute("BEGIN IMMEDIATE");
+    let runs = &AtomicUsize::new(0);
     accounts
         .transaction(|tx| async move {
-            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if runs.fetch_add(1, Ordering::SeqCst) == 1 {
+                execute("COMMIT");
+            }
             tx.dispatch(accounts, deposit("a", 1), ctx()).await?;
             tx.dispatch(accounts, deposit("b", 1), ctx()).await?;
             Ok::<_, CommandBusError>(())
         })
         .await
         .unwrap();
-    release.join().unwrap();
-    assert!(runs.load(std::sync::atomic::Ordering::SeqCst) > 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
     assert_eq!(db.count("events").await, 2);
     assert_eq!(published.len(), 2);
 }
