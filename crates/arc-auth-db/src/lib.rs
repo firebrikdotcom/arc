@@ -42,8 +42,9 @@ pub const POSTGRES_BROWSER_SESSIONS_MIGRATION: &str =
 pub const POSTGRES_ROLE_CHANGES_MIGRATION: &str =
     include_str!("../migrations/postgres/90000000000002_role_changes/up.sql");
 
-/// Refuses a user's change to their own roles when `true`. Off by default.
-const BLOCK_OWN_ROLE_CHANGE: &str = "AUTH_BLOCK_OWN_ROLE_CHANGE";
+/// Refuses a user's change to their own roles when `true`. Off by default. Another value than
+/// `true`, `false`, `1` or `0` refuses to start ([`DbIdentityStore::check`]).
+pub const BLOCK_OWN_ROLE_CHANGE: &str = "AUTH_BLOCK_OWN_ROLE_CHANGE";
 
 /// Applied to every SQLite connection: wait up to 5 s for a lock held by
 /// another connection.
@@ -61,7 +62,7 @@ const POSTGRES_ROLES_LOCK: i64 = 0x6172_635f_726f_6c65; // "arc_role"
 
 /// Storage backend selected from a database URL by Arc's shared resolver
 /// (`arc_stack::config`, ADR 0005).
-use arc_web::helpers::config::{DatabaseConfig, DatabaseDriver as Backend};
+use arc_web::helpers::config::{parse_on_off_setting, DatabaseConfig, DatabaseDriver as Backend};
 
 /// Checks that `DATABASE_DRIVER` (when set and non-empty) is known and agrees
 /// with the URL's backend, using the same rule as the rest of Arc. Cargo
@@ -106,6 +107,13 @@ impl AnyConnection {
             Self::Sqlite(c) => c.install_schema(),
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => c.install_schema(),
+        }
+    }
+    fn check_history_table(&mut self) -> Result<(), AuthError> {
+        match self {
+            Self::Sqlite(c) => sqlite_ops::check_history_table(c),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(c) => postgres_ops::check_history_table(c),
         }
     }
     fn has_users(&mut self) -> Result<bool, AuthError> {
@@ -261,42 +269,67 @@ impl From<diesel::result::Error> for BrowserStoreError {
 #[derive(Clone)]
 pub struct DbIdentityStore {
     database_url: String,
-    block_own_role_change: bool,
+    /// `AUTH_BLOCK_OWN_ROLE_CHANGE`, or the message about its invalid value.
+    block_own_role_change: Result<bool, String>,
 }
 impl DbIdentityStore {
-    /// Reads `AUTH_BLOCK_OWN_ROLE_CHANGE` once, here.
+    /// Reads `AUTH_BLOCK_OWN_ROLE_CHANGE` once, here. An invalid value makes [`Self::check`]
+    /// (and so [`DbIdentityPlugin`] at `serve`) refuse to start; a store used without that check
+    /// refuses changes to one's own roles, as a typing mistake must not switch a protection off.
     pub fn new(database_url: impl Into<String>) -> Self {
+        let value = std::env::var_os(BLOCK_OWN_ROLE_CHANGE);
+        let value = value.map(|value| value.to_string_lossy().into_owned());
+        Self::with_setting(database_url, value.as_deref())
+    }
+    /// The store with `value` for `AUTH_BLOCK_OWN_ROLE_CHANGE` (`None`: unset).
+    fn with_setting(database_url: impl Into<String>, value: Option<&str>) -> Self {
         Self {
             database_url: database_url.into(),
-            block_own_role_change: block_own_role_change(
-                std::env::var_os(BLOCK_OWN_ROLE_CHANGE).as_deref(),
-            ),
+            block_own_role_change: parse_on_off_setting(BLOCK_OWN_ROLE_CHANGE, value)
+                .map_err(|error| error.to_string()),
         }
     }
     /// Refuse (`true`) or allow a user's change to their own roles, whatever
     /// `AUTH_BLOCK_OWN_ROLE_CHANGE` says. [`RoleActor::System`] is never refused.
     pub fn with_block_own_role_change(mut self, block: bool) -> Self {
-        self.block_own_role_change = block;
+        self.block_own_role_change = Ok(block);
         self
+    }
+    /// What a start needs: a valid `AUTH_BLOCK_OWN_ROLE_CHANGE`, and the tables that `make setup`
+    /// creates, including `role_changes` (added in 0.14), so an app upgraded without running
+    /// setup fails here and not at its first role change. [`DbIdentityPlugin`] calls it before
+    /// `serve` starts.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` with `invalid AUTH_BLOCK_OWN_ROLE_CHANGE `value`; expected true or false`,
+    /// or `the role_changes table is missing; run `make setup` to create it`, or a connection
+    /// error.
+    pub async fn check(&self) -> io::Result<()> {
+        if let Err(message) = &self.block_own_role_change {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message.clone()));
+        }
+        let mut connection = self.connect().map_err(io::Error::other)?;
+        connection
+            .check_history_table()
+            .map_err(|error| match error {
+                AuthError::Store(message) if message == MISSING_HISTORY => {
+                    io::Error::new(io::ErrorKind::NotFound, message)
+                }
+                other => io::Error::other(other.to_string()),
+            })
     }
     fn connect(&self) -> Result<AnyConnection, AuthError> {
         AnyConnection::establish(&self.database_url).map_err(AuthError::Store)
     }
-}
-
-/// A value that is neither `true` nor `false` counts as `true`: a typing mistake must not
-/// switch a protection off.
-fn block_own_role_change(value: Option<&std::ffi::OsStr>) -> bool {
-    let value = value.unwrap_or_default().to_string_lossy();
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "false" | "0" => false,
-        "true" | "1" => true,
-        _ => {
-            tracing::error!(
-                setting = BLOCK_OWN_ROLE_CHANGE,
-                "invalid value; use true or false. Changes to one's own roles are refused"
-            );
-            true
+    /// The setting, or `true` (refuse) when it was invalid.
+    fn block_own(&self) -> bool {
+        match &self.block_own_role_change {
+            Ok(block) => *block,
+            Err(message) => {
+                tracing::error!("{message}. Changes to one's own roles are refused");
+                true
+            }
         }
     }
 }
@@ -458,7 +491,7 @@ macro_rules! identity_ops {
                 }
             }
             /// A database set up by an older Arc has no history table yet.
-            fn check_history_table(c: &mut C) -> Result<(), AuthError> {
+            pub(super) fn check_history_table(c: &mut C) -> Result<(), AuthError> {
                 let tables = sql_query(sql::<C>(
                     "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'role_changes'",
                     "SELECT COUNT(to_regclass('role_changes')) AS count",
@@ -952,7 +985,7 @@ impl IdentityStore for DbIdentityStore {
         assigned: &[String],
         changed_by: &RoleActor,
     ) -> Result<Identity, AuthError> {
-        let block_own = self.block_own_role_change;
+        let block_own = self.block_own();
         dispatch!(self, set_roles(id, assigned, changed_by, block_own))
     }
     async fn role_history(&self, id: &str, limit: u32) -> Result<Vec<RoleChange>, AuthError> {
@@ -964,7 +997,7 @@ impl IdentityStore for DbIdentityStore {
 }
 
 pub struct DbIdentityPlugin {
-    store: Arc<dyn IdentityStore>,
+    store: Arc<DbIdentityStore>,
 }
 impl DbIdentityPlugin {
     /// Identity plugin backed by `database_url`: a SQLite path, or (with the
@@ -981,7 +1014,12 @@ impl ArcPlugin for DbIdentityPlugin {
         "auth-db"
     }
     fn register(&self, builder: ArcAppBuilder) -> ArcAppBuilder {
-        builder.register_data(self.store.clone())
+        builder.register_data(self.store.clone() as Arc<dyn IdentityStore>)
+    }
+    /// A valid `AUTH_BLOCK_OWN_ROLE_CHANGE`, and the tables of `make setup`
+    /// ([`DbIdentityStore::check`]).
+    async fn check(&self) -> io::Result<()> {
+        self.store.check().await
     }
     async fn setup(&self, context: &PluginSetupContext<'_>) -> io::Result<()> {
         let backend = check_driver(
@@ -1061,15 +1099,56 @@ mod tests {
         assert!(hash("password").is_ok());
     }
 
-    #[test]
-    fn the_own_role_setting_is_off_unless_set_and_a_typing_mistake_turns_it_on() {
-        let on = |value: Option<&str>| block_own_role_change(value.map(std::ffi::OsStr::new));
+    /// Off unless set; a typing mistake refuses to start, and a store used without the check
+    /// refuses changes to one's own roles.
+    #[tokio::test]
+    async fn the_own_role_setting_is_off_unless_set_and_a_typing_mistake_refuses_to_start() {
+        let path = std::env::temp_dir().join(format!("arc-own-role-{}.db", Uuid::new_v4()));
+        let url = path.to_str().unwrap().to_string();
+        let _remove = RemoveFile(url.clone());
+        AnyConnection::establish(&url)
+            .unwrap()
+            .install_schema()
+            .unwrap();
+        let store = |value: Option<&str>| DbIdentityStore::with_setting(url.clone(), value);
         for value in [None, Some(""), Some("  "), Some("false"), Some("0")] {
-            assert!(!on(value), "{value:?}");
+            let store = store(value);
+            store.check().await.unwrap();
+            assert!(!store.block_own(), "{value:?}");
         }
-        for value in [Some("true"), Some(" TRUE "), Some("1"), Some("ture")] {
-            assert!(on(value), "{value:?}");
+        for value in [Some("true"), Some(" TRUE "), Some("1")] {
+            let store = store(value);
+            store.check().await.unwrap();
+            assert!(store.block_own(), "{value:?}");
         }
+        let mistake = store(Some("ture"));
+        let error = mistake.check().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "invalid AUTH_BLOCK_OWN_ROLE_CHANGE `ture`; expected true or false"
+        );
+        assert!(mistake.block_own());
+        assert!(!mistake.with_block_own_role_change(false).block_own());
+    }
+
+    /// An app upgraded without `make setup` fails at its start, not at its first role change.
+    #[tokio::test]
+    async fn a_missing_history_table_refuses_to_start() {
+        let path = std::env::temp_dir().join(format!("arc-no-history-{}.db", Uuid::new_v4()));
+        let url = path.to_str().unwrap().to_string();
+        let _remove = RemoveFile(url.clone());
+        let mut c = AnyConnection::establish(&url).unwrap();
+        c.install_schema().unwrap();
+        c.batch_execute("DROP TABLE role_changes").unwrap();
+        let plugin = DbIdentityPlugin {
+            store: Arc::new(DbIdentityStore::new(url.clone()).with_block_own_role_change(false)),
+        };
+        let error = plugin.check().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.to_string(), MISSING_HISTORY);
+        c.install_schema().unwrap();
+        plugin.check().await.unwrap();
     }
 
     #[test]

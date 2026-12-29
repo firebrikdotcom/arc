@@ -11,16 +11,19 @@ ARC_EVENTS_APPEND_ONLY=true    # not set by default
 
 ## What it does
 
-The setting has three states. An Arc process reads it when it starts:
+An Arc process reads the setting when it starts. The setting **only tightens**: it can install the
+trigger, never remove it.
 
 | `ARC_EVENTS_APPEND_ONLY` | At start |
 |---|---|
-| not set, or empty | Changes nothing: never installs the trigger, and **never removes one that is there** |
 | `true` (or `1`) | Installs the trigger, or repairs it when somebody disabled or changed it |
-| `false` (or `0`) | Removes the trigger |
+| not set, or empty | Changes nothing; logs an `INFO` line once when the trigger is on |
+| `false` (or `0`) | Changes nothing; logs a `WARN` line once when the trigger is on |
+| anything else | Stops startup: ``invalid ARC_EVENTS_APPEND_ONLY `yes`; expected true or false`` |
 
-**Deleting the line does not turn it off.** Once the trigger is in the database it stays there until a
-process starts with `ARC_EVENTS_APPEND_ONLY=false`. Any other value stops startup.
+**No setting turns it off.** Once the trigger is in the database it stays there until you run the app's
+one-shot command [`events append-only off`](#turn-it-off). So a laptop, a test run or a `migrate` job
+with `false` cannot remove it for every server.
 
 This is what the trigger does:
 
@@ -94,23 +97,63 @@ Installing, repairing or removing the trigger needs a short lock on `events`:
 
 ### Several servers
 
-A process without the setting leaves the trigger as it is, so one process with `true` is enough, in any
-order. The process without it says so once in its log:
+Only `true` changes the database, so one process with `true` is enough, in any order. A process without
+the setting, or with `false`, leaves the trigger on and says so once in its log (SQLite says "the
+triggers ... are", PostgreSQL "the trigger ... is"):
 
 ```
-INFO ARC_EVENTS_APPEND_ONLY is not set, and the trigger that refuses UPDATE, DELETE and TRUNCATE on events is still on. To turn it off, set ARC_EVENTS_APPEND_ONLY=false and start again
+INFO ARC_EVENTS_APPEND_ONLY is not set, and the trigger that refuses UPDATE, DELETE and TRUNCATE on events is still on. To remove it, run the app's `events append-only off` command once (docs/append-only-events.md)
+WARN ARC_EVENTS_APPEND_ONLY is false, and the trigger that refuses UPDATE, DELETE and TRUNCATE on events is still on: the setting never removes it. To remove it, run the app's `events append-only off` command once (docs/append-only-events.md)
 ```
 
-Between `true` and `false`, **the last process that starts decides**. The one with `false` logs a
-warning when it removes the trigger:
+When somebody disabled or changed the trigger and the setting is not set, the start logs:
 
 ```
-WARN ARC_EVENTS_APPEND_ONLY is false: removed the trigger that refused UPDATE, DELETE and TRUNCATE on events. If other servers have it on, give every server the same value
+WARN ARC_EVENTS_APPEND_ONLY is not set, and the append-only trigger on events is there but disabled or changed. Start with ARC_EVENTS_APPEND_ONLY=true to repair it, or run the app's `events append-only off` command to remove it
 ```
 
-During a rolling restart this is harmless, because events are saved with and without the trigger. Still,
-give all processes the same value, and check the trigger (step 4) after the last one started. An Arc
-version without this setting leaves the trigger as it is.
+Give all processes the same value anyway, and check the trigger (step 4) after the last one started. An
+Arc version without this setting leaves the trigger as it is.
+
+## Turn it off
+
+Removing the trigger is one command, run once, not a setting:
+
+1. Set `ARC_EVENTS_APPEND_ONLY=false`, or remove the line, for **every** process. A process that starts
+   with `true` installs the trigger again.
+2. Run the command once, from the application's folder, with the `DATABASE_URL` (and
+   `DATABASE_DRIVER`) of the database:
+
+   ```bash
+   cargo run -- events append-only off        # or the built binary: <app> events append-only off
+   ```
+
+   It logs one of these lines at `INFO` (target `arc_web`, shown with the default `RUST_LOG`):
+
+   ```
+   Removed the append-only trigger on events. A process that starts with ARC_EVENTS_APPEND_ONLY=true installs it again: set it to false or remove it everywhere first.
+   No append-only trigger on events: nothing to remove.
+   ```
+
+   and logs a `WARN` line `events append-only off: removed the trigger(s) ...`. Any other words fail
+   with ``unknown events command `...`; usage: events append-only off``.
+
+- **PostgreSQL:** only the owner of `events` can remove the trigger. Another role fails with
+  `events append-only off: could not remove the append-only trigger on events: ... Only the owner of events can remove the trigger: run the command with that role, or remove it by hand. See docs/append-only-events.md`.
+  The command waits for the same lock as a start, within
+  [`ARC_SCHEMA_LOCK_TIMEOUT_SECS`](configuration.md#schema-setup-lock-wait-postgresql).
+- **An application generated before 0.14** has no `events` command. Add it (see
+  [Migrating to 0.14](migrating-to-0.14.md#step-10-add-the-events-command-to-srcmainrs)), or remove the
+  trigger by hand:
+
+  ```sql
+  -- PostgreSQL, as the owner of events
+  DROP TRIGGER IF EXISTS arc_events_append_only ON events;
+  DROP FUNCTION IF EXISTS arc_events_append_only();
+  -- SQLite
+  DROP TRIGGER IF EXISTS arc_events_no_update;
+  DROP TRIGGER IF EXISTS arc_events_no_delete;
+  ```
 
 ## Change events on purpose
 
@@ -118,9 +161,9 @@ Use these steps to fill in a new column (backfill), to delete old events, or to 
 test database.
 
 1. **Make a backup.**
-2. **Turn it off**: set `ARC_EVENTS_APPEND_ONLY=false` for every process. Do not just delete the line:
-   that leaves the trigger on.
-3. **Restart them all.** The first start removes the trigger.
+2. **Turn it off**: set `ARC_EVENTS_APPEND_ONLY=false` (or remove the line) for every process.
+3. **Remove the trigger** once: [`events append-only off`](#turn-it-off). Restart the processes so that
+   they read the new value.
 4. **Make the change** in one transaction, for example:
 
    ```sql
@@ -238,8 +281,8 @@ The examples use the schema `public`.
    ```
 
 4. **Start the servers with `arc_app`** in `DATABASE_URL`. Keep `ARC_EVENTS_APPEND_ONLY=true`: a start
-   then fails if the trigger is gone. Without the setting they start too. With `false` they do not start
-   while the trigger is there.
+   then fails if the trigger is gone, because `arc_app` cannot install it. Without the setting, or with
+   `false`, they start too and leave the trigger in place.
 5. **Check it**, as `arc_app`. Both statements must fail:
 
    ```sql
@@ -281,9 +324,15 @@ Use both when you must be able to show that events were not changed.
 - Every start through `arc-stack` reads the setting: `arc-web` apps, `arc-ffi` and code that calls
   `build_stores` or `build`.
 - Code that creates a store itself decides for itself: `PostgresEventStore::with_append_only(true)`
-  before `initialize_schema()`, or `SqliteEventStore::apply_append_only(true)`. `false` removes the
-  trigger; `None`, or no call, leaves the database as it is. To follow the environment, pass
+  before `initialize_schema()`, or `SqliteEventStore::apply_append_only(true)`. `false`, `None`, or no
+  call leave the trigger as it is: no value removes it. To follow the environment, pass
   `arc_stack::config::events_append_only()?`, an `Option<bool>`.
+- To remove the trigger in code (a test that edits `events` by hand, for example), call
+  `SqliteEventStore::remove_append_only()` or `PostgresEventStore::remove_append_only()`. Both return
+  `Ok(true)` when they removed it and `Ok(false)` when there was none.
+  `arc_stack::es_stack::remove_events_append_only(driver, url)` (also
+  `arc_web::helpers::es_stack::remove_events_append_only`) does it from a database URL, and
+  `arc_web::commands::events::run` is the command itself.
 - [`arc-laravel`](laravel.md) does not read the setting, and works with the trigger in place. If no
   other Arc process uses the database, create the trigger in a migration of your app:
 

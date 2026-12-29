@@ -72,6 +72,16 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 - `progress.md`: canonical project status, remaining work, and roadmap.
 - `todo-audit.md`: audit follow-up checklist when present.
 
+## Upgrading Applications Across Arc Releases
+
+- To move an application (generated with `arc new`, or this repository's `arc-app`) to a new Arc
+  release, follow `docs/upgrading.md` in order, then each release section it lists. For 0.13 to 0.14,
+  `docs/migrating-to-0.14.md` is a step-by-step procedure: search commands, exact replacements, and a
+  table from each compiler error code to its fix. Follow it without skipping steps, then run its
+  verification step.
+- A change that breaks the public API must update `docs/upgrading.md` (and a dedicated migration page
+  when the steps are many) and `CHANGELOG.md` in the same change.
+
 ## Preferred Commands
 
 - Setup: `make setup`
@@ -133,7 +143,7 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 
 - SQLite implementations live in `arc-es-sqlite`; Postgres implementations live in `arc-es-postgres`.
 - Schema changes require a Diesel migration and affected seeder/test updates (Postgres self-initializes its schema in `build_stores`).
-- `ARC_EVENTS_APPEND_ONLY` (off by default): when the stores are built, `true` installs triggers that refuse `UPDATE`/`DELETE` on `events`, `false` removes them, unset leaves them as they are; a migration that changes stored events follows CONVENTIONS.md. Guide: `docs/append-only-events.md`.
+- `ARC_EVENTS_APPEND_ONLY` (off by default): when the stores are built, `true` installs triggers that refuse `UPDATE`/`DELETE` on `events`; `false` and unset leave them as they are (the setting only tightens); the app's one-shot `events append-only off` command (`remove_append_only()` in code) removes them; a migration that changes stored events follows CONVENTIONS.md. Guide: `docs/append-only-events.md`.
 - Personal data that must be erasable goes into forgettable fields (`Aggregate::forgettable`, `ARC_FORGETTABLE_PAYLOADS`, off by default). Never put the values of `personal::load` into events, snapshots, messages, errors or logs. Guide: `docs/forgettable-payloads.md`.
 - Auth capability schema is plugin-owned; each supported database driver must have an explicit
   migration path, and unsupported drivers must fail clearly during setup.

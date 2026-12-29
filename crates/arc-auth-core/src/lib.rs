@@ -46,7 +46,12 @@ pub struct RoleChange {
     pub changed_at_us: i64,
 }
 
+/// Why an [`IdentityStore`] operation failed.
+///
+/// Non-exhaustive: a `match` outside this crate needs a wildcard arm (`_ => ..`), so that a new
+/// variant in a later release does not break it.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum AuthError {
     #[error("invalid credentials")]
     InvalidCredentials,
@@ -107,22 +112,20 @@ pub trait IdentityStore: Send + Sync {
         password: &str,
         roles: &[String],
     ) -> Result<Identity, AuthError>;
-    /// [`create_user`](Self::create_user), recording who assigned the roles.
+    /// [`create_user`](Self::create_user), recording who assigned the roles. `arc-auth-admin`
+    /// creates users through it.
     ///
-    /// The default refuses, so a store that does not record role changes fails instead of losing
-    /// them silently.
+    /// Required, so that a store cannot compile and then fail at the first user an
+    /// administrator creates. A store that does not record role changes can call
+    /// `self.create_user(name, email, password, roles)` and ignore `created_by`.
     async fn create_user_as(
         &self,
-        _name: &str,
-        _email: &str,
-        _password: &str,
-        _roles: &[String],
-        _created_by: &RoleActor,
-    ) -> Result<Identity, AuthError> {
-        Err(AuthError::Store(
-            "recording who creates a user is not supported by this identity store".into(),
-        ))
-    }
+        name: &str,
+        email: &str,
+        password: &str,
+        roles: &[String],
+        created_by: &RoleActor,
+    ) -> Result<Identity, AuthError>;
     async fn update_profile(
         &self,
         id: &str,
@@ -139,11 +142,10 @@ pub trait IdentityStore: Send + Sync {
         changed_by: &RoleActor,
     ) -> Result<Identity, AuthError>;
     /// The last `limit` role changes of a user, newest first. A deleted user keeps their history.
-    async fn role_history(&self, _id: &str, _limit: u32) -> Result<Vec<RoleChange>, AuthError> {
-        Err(AuthError::Store(
-            "role history is not supported by this identity store".into(),
-        ))
-    }
+    /// `arc-auth-admin` shows it on the user's page.
+    ///
+    /// Required. A store that does not record role changes returns `Ok(Vec::new())`.
+    async fn role_history(&self, id: &str, limit: u32) -> Result<Vec<RoleChange>, AuthError>;
     async fn set_active(&self, id: &str, active: bool) -> Result<Identity, AuthError>;
 }
 

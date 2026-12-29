@@ -662,9 +662,8 @@ async fn duplicate_or(
             let stored: HashSet<String> = stored.into_iter().collect();
             events()
                 .find(|(_, id)| stored.contains(&id.to_string()))
-                .map_or(error.into(), |(index, event_id)| BatchAppendError {
-                    index,
-                    source: EventStoreError::DuplicateEvent { event_id },
+                .map_or(BatchAppendError::at(0, error), |(index, event_id)| {
+                    BatchAppendError::at(index, EventStoreError::DuplicateEvent { event_id })
                 })
         }
         Err(lookup) => sqlx_error(lookup).into(),
@@ -1067,10 +1066,9 @@ impl PostgresEventStore {
                 Ok(ids) => ids,
                 Err(refusal) => {
                     let error = self.refused(tx, &requests[index..], refusal).await;
-                    return Err(BatchAppendError {
-                        index: index + error.index,
-                        source: error.source,
-                    });
+                    // Every error here comes from `requests[index]` or a later one.
+                    let at = index + error.index.unwrap_or(0);
+                    return Err(BatchAppendError::at(at, error.source));
                 }
             };
             if let (true, Some((_, first))) = (request.queue_publication, ids.first()) {
@@ -1344,17 +1342,19 @@ impl PostgresEventStore {
         self
     }
 
-    /// Whether [`Self::initialize_schema`] installs or repairs (`true`) or removes (`false`) the
-    /// trigger that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`. With `None`, or without
-    /// this call, it leaves the database as it is, and logs a trigger that is there. `arc-stack`
-    /// calls it with `ARC_EVENTS_APPEND_ONLY`, `None` when that is not set. Appends,
-    /// acknowledgements and snapshots work either way. Guide: `docs/append-only-events.md`.
+    /// Whether [`Self::initialize_schema`] installs or repairs (`true`) the trigger that refuses
+    /// `UPDATE`, `DELETE` and `TRUNCATE` on `events`. With `false`, `None`, or without this call,
+    /// it leaves the database as it is and logs a trigger that is there: the setting only
+    /// tightens, so a process started with another value cannot turn it off for every server.
+    /// [`Self::remove_append_only`] removes it. `arc-stack` calls it with
+    /// `ARC_EVENTS_APPEND_ONLY`, `None` when that is not set. Appends, acknowledgements and
+    /// snapshots work either way. Guide: `docs/append-only-events.md`.
     ///
     /// Only a change needs a lock on `events`. It waits for open transactions on the table in short
     /// attempts (a little longer than the server's `deadlock_timeout`, at most 10 s), so appends go
     /// on in between, up to the limit of the
     /// [schema lock policy](Self::with_schema_lock_policy). The role needs the `TRIGGER` right on
-    /// `events` to install it and must own the table to remove it; otherwise setup fails.
+    /// `events` to install it; otherwise setup fails.
     pub fn with_append_only(mut self, on: impl Into<Option<bool>>) -> Self {
         self.append_only = on.into();
         self
@@ -1667,6 +1667,31 @@ impl PostgresEventStore {
         initialized
     }
 
+    /// Remove Arc's append-only trigger from `events` (and its function, unless another trigger
+    /// uses it), once, as an operator decision: the app's `events append-only off` command calls
+    /// it. Returns whether there was a trigger. A server that starts with
+    /// `ARC_EVENTS_APPEND_ONLY=true` installs it again. It waits for the schema lock and for a lock
+    /// on `events` like [`Self::initialize_schema`]. Guide: `docs/append-only-events.md`.
+    ///
+    /// # Errors
+    ///
+    /// A database error (only the owner of `events` may remove the trigger), an invalid
+    /// `ARC_SCHEMA_LOCK_TIMEOUT_SECS` (when no policy was set), or a wait past the limit.
+    pub async fn remove_append_only(&self) -> EventStoreResult<bool> {
+        let policy = match self.schema_lock {
+            Some(policy) => policy,
+            None => SchemaLockPolicy::from_env()?,
+        };
+        let mut conn = self.pool.acquire().await.map_err(db_error)?.detach();
+        let removed = async {
+            schema_lock::acquire(&mut conn, EVENTS_SCHEMA_LOCK, policy).await?;
+            append_only::remove(&mut conn, policy).await
+        }
+        .await;
+        release_schema_lock(conn).await;
+        removed
+    }
+
     async fn required_signature(
         &self,
         row: &EventRow,
@@ -1963,15 +1988,10 @@ impl EventStore for PostgresEventStore {
         version_check: VersionCheck,
         new_events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(&AppendRequest {
-            aggregate_type,
-            aggregate_id,
-            version_check,
-            events: new_events,
-            snapshot: None,
-            queue_publication: false,
-            personal: Vec::new(),
-        })
+        self.append_internal(
+            &AppendRequest::new(aggregate_type, aggregate_id, version_check, new_events)
+                .with_queue_publication(false),
+        )
         .await
     }
 
@@ -1982,15 +2002,10 @@ impl EventStore for PostgresEventStore {
         version_check: VersionCheck,
         new_events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(&AppendRequest {
-            aggregate_type,
-            aggregate_id,
-            version_check,
-            events: new_events,
-            snapshot: None,
-            queue_publication: true,
-            personal: Vec::new(),
-        })
+        self.append_internal(
+            &AppendRequest::new(aggregate_type, aggregate_id, version_check, new_events)
+                .with_queue_publication(true),
+        )
         .await
     }
 
@@ -2878,20 +2893,20 @@ mod tests {
         };
         let event = stamped_event("User", "sealed", 1, "Created", json!({}));
         store
-            .append_request(arc_core::event_store::AppendRequest {
-                aggregate_type: "User",
-                aggregate_id: "sealed",
-                version_check: VersionCheck::New,
-                events: vec![event],
-                snapshot: Some(Snapshot::new(
+            .append_request(
+                arc_core::event_store::AppendRequest::new(
+                    "User",
+                    "sealed",
+                    VersionCheck::New,
+                    vec![event],
+                )
+                .with_snapshot(Some(Snapshot::new(
                     "sealed",
                     "User",
                     1,
                     json!({ "revision": 1, "state": { "b": 1.5, "a": [1, 2] } }),
-                )),
-                queue_publication: false,
-                personal: Vec::new(),
-            })
+                ))),
+            )
             .await
             .unwrap();
         let loaded = store
@@ -5809,19 +5824,11 @@ mod tests {
         let Some(store) = setup_test_store().await else {
             return;
         };
-        let request = |sequence: i64, events: Vec<Event>| AppendRequest {
-            aggregate_type: "User",
-            aggregate_id: "batch",
-            version_check: VersionCheck::Expected(sequence),
-            snapshot: Some(Snapshot::new(
-                "batch",
-                "User",
-                sequence + events.len() as i64,
-                json!({}),
-            )),
-            events,
-            queue_publication: true,
-            personal: Vec::new(),
+        let request = |sequence: i64, events: Vec<Event>| {
+            let version = sequence + events.len() as i64;
+            AppendRequest::new("User", "batch", VersionCheck::Expected(sequence), events)
+                .with_snapshot(Some(Snapshot::new("batch", "User", version, json!({}))))
+                .with_queue_publication(true)
         };
         let first = user_event("batch", 1);
         let taken = first.event_id;

@@ -48,6 +48,7 @@
   * [Browser E2E Tests](e2e.md)
   * [Firebrik Environment](firebrik-environment.md)
   * [Upgrading](upgrading.md)
+  * [Migrating to 0.14](migrating-to-0.14.md)
   * [Publishing Crates](publishing-crates.md)
 
 * Architecture Decisions
@@ -59,6 +60,7 @@
   * [ADR 0006: Projection Checkpoints](architecture-decisions/0006-projection-checkpoints.md)
   * [ADR 0007: Multi-aggregate Transactions](architecture-decisions/0007-multi-aggregate-transactions.md)
   * [ADR 0008: Forgettable Payloads](architecture-decisions/0008-forgettable-payloads.md)
+  * [ADR 0009: Actor Signing and EventStore Errors](architecture-decisions/0009-actor-signing-and-event-store-errors.md)
 
 * Help
   * [Troubleshooting](troubleshooting.md)

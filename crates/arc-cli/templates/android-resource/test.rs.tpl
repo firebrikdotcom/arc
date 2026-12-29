@@ -11,6 +11,16 @@ fn schema_initializer_and_native_open_are_send() {
     assert_send(NativeCore::open("not-opened.sqlite".into()));
 }
 
+#[test]
+fn store_outcomes_map_to_their_own_errors() {
+    use arc_core::{command_bus::CommandBusError, event_store::EventStoreError};
+    let append = |source| {{Type}}ResourceError::from(CommandBusError::AppendFailed { aggregate_id: "a".into(), source });
+    let event_id = uuid::Uuid::new_v4();
+    assert!(matches!(append(EventStoreError::DuplicateEvent { event_id }), {{Type}}ResourceError::Duplicate));
+    assert!(matches!(append(EventStoreError::commit_unknown("connection lost")), {{Type}}ResourceError::CommitUnknown));
+    assert!(matches!(append(EventStoreError::database("disk full")), {{Type}}ResourceError::Storage));
+}
+
 #[tokio::test]
 async fn typed_crud_reopen_validation_and_persistence() {
     let dir = tempfile::tempdir().unwrap();

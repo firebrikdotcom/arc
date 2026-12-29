@@ -54,10 +54,13 @@ make migrate
 | `--ui` | `arc-auth-session` is installed | generates, and warns that the browser pages are open | refused |
 
 Open means that anyone can read, create, change and delete there. Role names are separated by
-commas, without spaces or quotes.
+commas. A name with a space (also inside it, as in `my role`), a quote or a backslash is refused,
+and so is an empty one; the error shows the list corrected: `--roles "admin, viewer"` suggests
+`--roles admin,viewer`.
 
 A role must exist in the `roles` table and be assigned to a user. A new database has only
-`admin` and `user`; see [Create a role](#create-a-role).
+`admin` and `user`; see [Create a role](#create-a-role). When `--roles` or `--write-roles` names
+another role, the command reminds you to create it first.
 
 When `arc-auth-session` is installed, generated browser resources are session-protected
 automatically. API authentication remains explicit: installing `arc-auth-jwt` does not wrap every
@@ -178,9 +181,17 @@ let changes = store.role_history(&user_id, 50).await?;
 
 Set `AUTH_BLOCK_OWN_ROLE_CHANGE=true`. A change where the actor is the user themself, adding or
 removing a role, then fails with `AuthError::OwnRoleChange` ("you cannot change your own roles; ask
-another administrator"). It is off by default, is read once at start, and any value other than
-`true`, `1`, `false` or `0` counts as `true` and logs an error
-(with `arc_auth=info` in `RUST_LOG`: see [Logs](upgrading.md#logs)). `RoleActor::System` is never refused.
+another administrator"). It is off by default and is read once at start. Case and spaces are ignored; an empty value is off.
+Any value other than `true`, `1`, `false` or `0` stops the start:
+
+```
+plugin auth-db cannot start: invalid AUTH_BLOCK_OWN_ROLE_CHANGE `ture`; expected true or false
+```
+
+A `DbIdentityStore` used without `DbIdentityPlugin` cannot stop a start: with such a value it refuses
+every change to one's own roles, and logs `invalid AUTH_BLOCK_OWN_ROLE_CHANGE `ture`; expected true or false. Changes to one's own roles are refused`
+at each one (with `arc_auth=info` in `RUST_LOG`: see [Logs](upgrading.md#logs)). `RoleActor::System`
+is never refused.
 
 With one administrator, nobody can change that administrator's roles in the admin pages while it is
 on. An administrator can still create a second account and use it to change the first; the history
@@ -312,12 +323,28 @@ built-in user-management pages currently require the literal `admin` role.
 Authentication plugins therefore provide identity, transport authentication, and the current role
 guard; they do not yet make every application action dynamically configurable.
 
+## Checks before a start (for plugin authors)
+
+`ArcPlugin` has a hook `async fn check(&self) -> std::io::Result<()>`. `ArcAppBuilder::serve` calls it
+for every registered plugin, in order, after it resolved the database and before it opens a store or a
+listener. An error stops the start with `plugin <name> cannot start: <message>`. Use it for a setting
+that does not parse, or for schema that the plugin's setup has not created yet, and say in the message
+what to do. The default returns `Ok(())`, so existing plugins compile unchanged. `DbIdentityPlugin`
+uses it for `AUTH_BLOCK_OWN_ROLE_CHANGE` and the `role_changes` table (`DbIdentityStore::check()`).
+
 ## Browser session invalidation
 
 `arc-auth-session` requires durable browser-session support from its `IdentityStore`.
 `arc-auth-db` installs the identity tables first, then the idempotent
 `90000000000001_browser_sessions` and `90000000000002_role_changes` migrations during setup. Existing databases must
-run setup before serving the updated plugins. Pre-migration cookies require a new sign-in.
+run setup before serving the updated plugins. A server whose database has no `role_changes` table does
+not start:
+
+```
+plugin auth-db cannot start: the role_changes table is missing; run `make setup` to create it
+```
+
+Pre-migration cookies require a new sign-in.
 Custom stores must implement `authenticate_browser`, `browser_identity`, and
 `revoke_browser_session`; the default implementations deny access.
 

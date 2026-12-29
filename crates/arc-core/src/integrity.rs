@@ -87,7 +87,12 @@ impl fmt::Debug for EventSignature {
     }
 }
 
+/// Why signing or verifying the integrity chain failed.
+///
+/// Non-exhaustive: a `match` outside this crate needs a wildcard arm (`_ => ..`), so that a new
+/// variant in a later release does not break it.
 #[derive(Debug, Clone, Error, PartialEq)]
+#[non_exhaustive]
 pub enum IntegrityError {
     #[error("hmac key must be at least 32 bytes (got {0})")]
     KeyTooShort(usize),

@@ -36,5 +36,18 @@ edit pages when the session plugin is installed. Browser writes retain CSRF prot
 commands; reads use the resource projection. Generation refuses to overwrite an existing resource.
 `aggregate` is an alias for `resource`.
 
+## Upgrading Arc
+
+To move this application to a newer Arc release, follow
+[Upgrading an Arc application](https://github.com/firebrikdotcom/arc/blob/master/docs/upgrading.md)
+(also on the [documentation site](https://firebrikdotcom.github.io/arc/#/upgrading)): the path for an
+application created with `arc new`, then the section of each release you pass. A release that breaks
+the Rust API has its own step-by-step page, such as
+[Migrating to 0.14](https://github.com/firebrikdotcom/arc/blob/master/docs/migrating-to-0.14.md),
+with search commands, exact replacements and a table from each compiler error to its fix. Coding
+agents should follow these pages step by step.
+
+## Authentication plugins
+
 See the [Arc authentication plugin reference](https://github.com/lotharthesavior/arc/blob/master/docs/auth-plugins.md)
 for capability ownership, configuration, routes, and authorization boundaries.

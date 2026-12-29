@@ -1,8 +1,8 @@
 # ADR 0008: Forgettable payloads
 
-- Status: **Proposed** (2026-12-23)
+- Status: **Accepted** (2026-12-28; accepted by the owner)
 - Date: 2026-12-23
-- Deciders: Arc framework architecture, owner
+- Deciders: Arc framework architecture, owner (accepted 2026-12-28)
 - Related: [Forgettable payloads](../forgettable-payloads.md), [Integrity Chain](../integrity-chain.md), [Append-only events table](../append-only-events.md), [ADR 0006: Projection Checkpoints](0006-projection-checkpoints.md), [ADR 0007: Multi-aggregate Transactions](0007-multi-aggregate-transactions.md)
 
 ## Context
@@ -108,8 +108,11 @@ the event's id is taken and the rows are inserted after the events.
 
 ## Consequences
 
-- No migration: the stores create the two tables when the setting is on. Off, the database and the
-  payloads are byte for byte the same as before.
+- SQLite applications get the two tables from Diesel migrations, like every other table of
+  `arc-es-sqlite` (owner decision, 2026-12-28; [ADR 0002](0002-framework-upgrade-contract.md)):
+  `make migrate` creates them, also while the setting is off, and they stay empty. PostgreSQL creates
+  them at the first start with the setting on, as before. Off, the payloads are byte for byte the same as
+  before.
 - `AppendRequest` has a new field and `EventStoreError` a new variant; both break some code at compile
   time. Custom stores keep compiling and refuse the feature.
 - `bus.transaction` saves the fields with the events. Two buses with different settings cannot share a

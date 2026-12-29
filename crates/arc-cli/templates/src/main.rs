@@ -42,7 +42,12 @@ async fn main() -> anyhow::Result<()> {
         }
         "migrate" => migrate(&database()?),
         "serve" => serve().await,
-        other => bail!("unknown command `{other}`; expected setup, migrate, or serve"),
+        // `events append-only off`: ARC_EVENTS_APPEND_ONLY only ever installs the trigger.
+        "events" => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            Ok(arc_web::commands::events::run(&args, &database()?).await?)
+        }
+        other => bail!("unknown command `{other}`; expected setup, migrate, serve, or events"),
     }
 }
 

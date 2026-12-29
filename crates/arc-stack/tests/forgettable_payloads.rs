@@ -132,7 +132,8 @@ async fn forget_person_end_to_end(
         (KEY, "arc-stack-forgettable-test-key-0123456789"),
         (APPEND_ONLY, "true"),
     ];
-    // Off: refused, not saved in plain text, and no table.
+    // Off: refused and not saved in plain text. PostgreSQL creates no table; SQLite's come from
+    // its migration and stay empty.
     let settings = Settings::new(&on[1..]);
     let stack = start(driver, url).await;
     let rename = |name| {
@@ -143,7 +144,10 @@ async fn forget_person_end_to_end(
     let error = rename("Zyxgard-one").await.unwrap_err().to_string();
     assert!(error.contains(NAME), "{error}");
     let before = dump().await;
-    assert!(!before.contains("Zyxgard") && !before.contains("event_personal"));
+    assert!(!before.contains("Zyxgard"), "{before}");
+    if driver == DatabaseDriver::Postgres {
+        assert!(!before.contains("event_personal"), "{before}");
+    }
     drop(settings);
 
     let _settings = Settings::new(&on);

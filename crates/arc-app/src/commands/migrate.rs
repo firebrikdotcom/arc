@@ -122,6 +122,10 @@ mod tests {
     /// and not `target/debug/arc`: `arc-web-cli` has a program of that name too, and a build of the
     /// workspace leaves whichever was linked last.
     fn migrate(url: &str, forgettable: Option<&str>) -> Output {
+        migrate_with(url, forgettable, None)
+    }
+
+    fn migrate_with(url: &str, forgettable: Option<&str>, append_only: Option<&str>) -> Output {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "--nocapture"])
@@ -133,6 +137,9 @@ mod tests {
             .env_remove("ARC_FORGETTABLE_PAYLOADS");
         if let Some(value) = forgettable {
             command.env("ARC_FORGETTABLE_PAYLOADS", value);
+        }
+        if let Some(value) = append_only {
+            command.env("ARC_EVENTS_APPEND_ONLY", value);
         }
         command.output().unwrap()
     }
@@ -189,6 +196,51 @@ mod tests {
             tables("event_personal%").await,
             ["event_personal_data", "event_personal_erasures"]
         );
+        run(format!("DROP SCHEMA {schema} CASCADE")).await;
+    }
+
+    /// A `migrate` from a laptop with `ARC_EVENTS_APPEND_ONLY=false` leaves the trigger of the
+    /// servers in place; only `events append-only off` removes it.
+    #[tokio::test]
+    async fn migrate_with_append_only_false_keeps_the_trigger() {
+        let Ok(base) = std::env::var("ARC_POSTGRES_TEST_DATABASE_URL") else {
+            return;
+        };
+        let schema = format!("arc_migrate_{}", uuid::Uuid::new_v4().simple());
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{separator}options=-csearch_path%3D{schema}");
+        let admin = sqlx_postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let run = async |sql: String| {
+            raw_sql(AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+        };
+        let triggers = async || -> i64 {
+            query_scalar(AssertSqlSafe(format!(
+                "SELECT count(*) FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = '{schema}' AND g.tgname = 'arc_events_append_only'"
+            )))
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+        };
+        run(format!("CREATE SCHEMA {schema}")).await;
+        for (value, expected) in [(Some("true"), 1), (Some("false"), 1), (None, 1)] {
+            let done = migrate_with(&url, None, value);
+            assert!(done.status.success(), "{done:?}");
+            assert_eq!(triggers().await, expected, "{value:?}");
+        }
+        let removed = arc_web::helpers::es_stack::remove_events_append_only(
+            arc_web::helpers::config::DatabaseDriver::Postgres,
+            &url,
+        )
+        .await
+        .unwrap();
+        assert!(removed);
+        assert_eq!(triggers().await, 0);
         run(format!("DROP SCHEMA {schema} CASCADE")).await;
     }
 }

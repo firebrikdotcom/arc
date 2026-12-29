@@ -495,7 +495,7 @@ pub async fn every_event_has_its_own_salt<B: Backend>(db: B) {
 }
 
 /// With the setting off, or on with an aggregate that chooses nothing, payloads are stored byte
-/// for byte as before, and off creates no table.
+/// for byte as before, and off creates no table. (SQLite's tables come from its migration.)
 pub async fn default_app_payload_is_byte_identical<B: Backend>(db: B) {
     let tables = db.tables().await;
     let payload = json!({ "z": 1.5, "a": "\u{e9}", "name": { "first": "Ada" } });
@@ -507,7 +507,9 @@ pub async fn default_app_payload_is_byte_identical<B: Backend>(db: B) {
         .unwrap();
     if B::SQL {
         assert_eq!(db.tables().await, tables, "off creates nothing");
-        assert!(!tables.iter().any(|table| table.contains("personal")));
+        if db_is_postgres::<B>() {
+            assert!(!tables.iter().any(|table| table.contains("personal")));
+        }
         assert!(db.dump("events").await.contains(&payload.to_string()));
     }
     // An app that used the key itself goes on.
@@ -575,15 +577,8 @@ fn append<'a>(
     events: Vec<Event>,
     personal: Vec<personal::PersonalRecord>,
 ) -> AppendRequest<'a> {
-    AppendRequest {
-        aggregate_type: "Customer",
-        aggregate_id: id,
-        version_check: VersionCheck::Expected(version),
-        events,
-        snapshot: None,
-        queue_publication: false,
-        personal,
-    }
+    AppendRequest::new("Customer", id, VersionCheck::Expected(version), events)
+        .with_personal(personal)
 }
 
 fn split_one(id: &str, name: &str) -> (Vec<Event>, Vec<personal::PersonalRecord>) {

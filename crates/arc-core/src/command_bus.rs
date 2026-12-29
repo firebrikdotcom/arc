@@ -131,7 +131,11 @@ impl Default for CommandContext {
 }
 
 /// Errors that can occur during command bus operations.
+///
+/// Non-exhaustive: a `match` outside this crate needs a wildcard arm (`_ => ..`), so that a new
+/// variant in a later release does not break it.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum CommandBusError {
     #[error("Failed to load aggregate '{aggregate_id}': {source}")]
     LoadFailed {
@@ -155,6 +159,17 @@ pub enum CommandBusError {
 
     #[error("Failed to publish events for aggregate '{aggregate_id}': {source}")]
     PublishFailed {
+        aggregate_id: String,
+        #[source]
+        source: EventBusError,
+    },
+
+    /// Only from [`CommandBus::transaction`]: the transaction **is saved**, every command of
+    /// it, and delivering the events of `aggregate_id` failed (the first such failure; later
+    /// deliveries still ran). Unlike a [`PublishFailed`](Self::PublishFailed) that the
+    /// transaction's closure passed on, it says that the transaction committed.
+    #[error("the transaction is saved, but delivering the events of aggregate '{aggregate_id}' failed: {source}")]
+    CommittedDeliveryFailed {
         aggregate_id: String,
         #[source]
         source: EventBusError,
@@ -211,6 +226,13 @@ impl CommandBusError {
                 aggregate_id,
                 source,
             } => Self::PublishFailed {
+                aggregate_id: aggregate_id.clone(),
+                source: source.clone(),
+            },
+            Self::CommittedDeliveryFailed {
+                aggregate_id,
+                source,
+            } => Self::CommittedDeliveryFailed {
                 aggregate_id: aggregate_id.clone(),
                 source: source.clone(),
             },
@@ -535,15 +557,17 @@ impl<A: Aggregate> CommandBus<A> {
         // Step 6: Append events (+ snapshot) once; the store re-validates audit.
         self.outlet
             .event_store
-            .append_request(AppendRequest {
-                aggregate_type: A::aggregate_type(),
-                aggregate_id: &aggregate_id,
-                version_check,
-                events: new_events.clone(),
-                snapshot,
-                queue_publication: self.outlet.durable_publication,
-                personal,
-            })
+            .append_request(
+                AppendRequest::new(
+                    A::aggregate_type(),
+                    &aggregate_id,
+                    version_check,
+                    new_events.clone(),
+                )
+                .with_snapshot(snapshot)
+                .with_queue_publication(self.outlet.durable_publication)
+                .with_personal(personal),
+            )
             .await
             .map_err(|source| CommandBusError::AppendFailed {
                 aggregate_id: aggregate_id.clone(),

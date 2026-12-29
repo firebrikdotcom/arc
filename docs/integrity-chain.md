@@ -23,7 +23,7 @@ sig(n)   = hex( HMAC-SHA256(key, sig(n-1) || canonical(event_n)) )
 
 `canonical(event)` is JSON of the tuple
 `(event_id, aggregate_type, aggregate_id, sequence, event_type, payload, timestamp)`
-— the immutable parts of the event. The `audit` fields are **not** covered: a
+that is, the immutable parts of the event. The `audit` fields are **not** covered: a
 change of `actor_id`, `actor_session_id`, `source_ip`, `user_agent`,
 `timestamp_utc_us`, `causation_id` or `correlation_id` in the database goes
 unnoticed. `actor_id` can be covered with a setting, see
@@ -224,6 +224,6 @@ The same event with `actor_id: "user-1"`, signed with its actor:
 sig:    v2:124f3c6439af36a2ae1bf825b8779b2da5b7db03054207d701fc42d22c1e5963
 ```
 
-`canonical_bytes` changes will break these test vectors — that is intentional.
+`canonical_bytes` changes will break these test vectors, and that is intentional.
 Updating a canonical layout is a deliberate breaking change to the chain
 format.

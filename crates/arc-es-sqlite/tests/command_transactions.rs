@@ -92,7 +92,11 @@ mod append_only {
 
     impl AppendOnly {
         async fn set(&self, on: bool) {
-            self.0.store().await.apply_append_only(on).await.unwrap();
+            let store = self.0.store().await;
+            match on {
+                true => store.apply_append_only(true).await.unwrap(),
+                false => drop(store.remove_append_only().await.unwrap()),
+            }
         }
     }
 

@@ -184,6 +184,13 @@ pub trait ArcPlugin: Send + Sync + 'static {
     async fn setup(&self, _context: &PluginSetupContext<'_>) -> std::io::Result<()> {
         Ok(())
     }
+
+    /// Refuse to start: [`ArcAppBuilder::serve`] calls it for every plugin, in order, before it
+    /// opens a store or a listener. For settings that do not parse and for schema that the
+    /// plugin's setup did not create yet; the message says what to do.
+    async fn check(&self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl ArcAppBuilder {
@@ -408,6 +415,14 @@ impl ArcAppBuilder {
     /// with [`Self::database`], fails before any connection or listener.
     pub async fn serve(self, app_url: String, app_port: u16) -> std::io::Result<()> {
         let database = self.resolve_database(None)?;
+        for plugin in &self.plugins {
+            plugin.check().await.map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("plugin {} cannot start: {error}", plugin.name()),
+                )
+            })?;
+        }
         if self.aggregates.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -575,6 +590,41 @@ mod database_pin_tests {
             .setup_plugins(&context("app.sqlite"))
             .await
             .unwrap();
+    }
+
+    struct Refuses;
+
+    #[async_trait::async_trait]
+    impl ArcPlugin for Refuses {
+        fn name(&self) -> &'static str {
+            "refuses"
+        }
+        fn register(&self, builder: ArcAppBuilder) -> ArcAppBuilder {
+            builder
+        }
+        async fn check(&self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the table is missing; run `make setup`",
+            ))
+        }
+    }
+
+    #[actix_web::test]
+    #[serial]
+    async fn serve_runs_the_checks_of_plugins_first() {
+        let _env = EnvGuard::set(None, Some("app-never-created.sqlite"));
+        let error = ArcApp::builder()
+            .register_plugin(Refuses)
+            .serve("127.0.0.1".into(), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "plugin refuses cannot start: the table is missing; run `make setup`"
+        );
+        assert!(!Path::new("app-never-created.sqlite").exists());
     }
 
     #[actix_web::test]

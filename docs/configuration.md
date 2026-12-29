@@ -213,11 +213,11 @@ Off by default. Makes the database refuse to change or delete a saved event. See
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ARC_EVENTS_APPEND_ONLY` | not set | `true` installs a trigger at start that refuses `UPDATE` and `DELETE` on `events` (and `TRUNCATE` on PostgreSQL); `false` removes it at start; not set or empty changes nothing |
+| `ARC_EVENTS_APPEND_ONLY` | not set | `true` installs a trigger at start that refuses `UPDATE` and `DELETE` on `events` (and `TRUNCATE` on PostgreSQL); `false` and not set or empty never remove it (they only log that it is on); remove it once with the app's `events append-only off` command |
 
-Deleting the line does **not** turn it off: the trigger stays until a process starts with `false`. Give
-every process of the application the same value: between `true` and `false`, the last one that starts
-decides. Another value than `true`, `false`, `1` or `0` stops startup.
+No value removes it: `false` and not set leave the trigger in place and log that it is on. Remove it
+once with the app's `events append-only off` command ([Turn it off](append-only-events.md#turn-it-off)).
+Another value than `true`, `false`, `1` or `0` stops startup.
 
 ## Forgettable payloads
 
@@ -227,7 +227,7 @@ fields, the steps to erase a person, and the limits.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ARC_FORGETTABLE_PAYLOADS` | `false` | `true` creates the tables `event_personal_data` and `event_personal_erasures` and accepts events with forgettable fields; `false` refuses such events, and still reads and erases stored fields |
+| `ARC_FORGETTABLE_PAYLOADS` | `false` | `true` accepts events with forgettable fields, saved in `event_personal_data` and `event_personal_erasures` (SQLite: from the migration `create_forgettable_payloads`, checked at start; PostgreSQL: created at start); `false` refuses such events, and still reads and erases stored fields |
 
 Give every process of the application the same value. Another value than `true`, `false`, `1` or `0`
 stops startup.
@@ -252,9 +252,10 @@ An invalid value, or a `sqlite` or `postgres` log that cannot be opened, stops s
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AUTH_BLOCK_OWN_ROLE_CHANGE` | `false` | `true` refuses an administrator's change to their own roles (with `arc-auth-db`) |
+| `AUTH_BLOCK_OWN_ROLE_CHANGE` | `false` | `true` refuses an administrator's change to their own roles (with `arc-auth-db`); a value other than `true`, `false`, `1`, `0` or empty stops the start |
 
-An invalid value counts as `true` and logs an error. See
+With `DbIdentityPlugin`, an invalid value stops the start. A `DbIdentityStore` used without the
+plugin refuses changes to one's own roles and logs an error. See
 [Stop administrators from changing their own roles](auth-plugins.md#stop-administrators-from-changing-their-own-roles).
 
 ## Projection names

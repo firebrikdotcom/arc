@@ -77,9 +77,10 @@ pub struct EsStores {
 /// `Arc<dyn ReadModelStore>`.
 ///
 /// Reads the `EVENT_INTEGRITY_*` settings and `ARC_EVENTS_APPEND_ONLY` from the process
-/// environment. The latter installs (`true`) or removes (`false`) the append-only trigger on
-/// `events`; unset, the trigger stays as it is.
-/// With `ARC_FORGETTABLE_PAYLOADS` on, it creates the tables for forgettable payload fields.
+/// environment. The latter installs or repairs (`true`) the append-only trigger on `events`;
+/// `false` or unset, the trigger stays as it is (only [`remove_events_append_only`] removes it).
+/// With `ARC_FORGETTABLE_PAYLOADS` on, PostgreSQL creates the tables for forgettable payload
+/// fields; SQLite checks that its migration created them.
 pub async fn build_stores(
     driver: DatabaseDriver,
     database_url: &str,
@@ -119,6 +120,45 @@ async fn build_sqlite_event_store(
     };
     event_store.apply_append_only(append_only).await?;
     Ok(event_store.with_forgettable_payloads(forgettable).await?)
+}
+
+/// Remove Arc's append-only trigger from `events`, once: what an app's `events append-only off`
+/// command does. Returns whether there was one. `ARC_EVENTS_APPEND_ONLY` only ever installs it, so
+/// a process started with `false` cannot remove it for every server by mistake; a process that
+/// starts with `true` later installs it again. Guide: `docs/append-only-events.md`.
+///
+/// # Errors
+///
+/// The driver is not built in, or the database refuses (for example a role that does not own
+/// `events`).
+pub async fn remove_events_append_only(
+    driver: DatabaseDriver,
+    database_url: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match driver {
+        #[cfg(feature = "sqlite")]
+        DatabaseDriver::Sqlite => {
+            let store = SqliteEventStore::new(database_url).await?;
+            Ok(store.remove_append_only().await?)
+        }
+        #[cfg(feature = "postgres")]
+        DatabaseDriver::Postgres => {
+            let store = arc_es_postgres::PostgresEventStore::new(database_url).await?;
+            let removed = store.remove_append_only().await;
+            store.pool().close().await;
+            Ok(removed?)
+        }
+        #[allow(unreachable_patterns)]
+        other => {
+            let _ = database_url;
+            Err(format!(
+                "DATABASE_DRIVER={} requires building with the `{}` cargo feature",
+                other.as_str(),
+                other.as_str()
+            )
+            .into())
+        }
+    }
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -187,7 +227,7 @@ pub async fn build<A: Aggregate>(
 /// Only the driver is explicit. The SQLite and Postgres event stores still read
 /// `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` and `EVENT_INTEGRITY_SIGN_ACTOR`
 /// from the process environment; when they are unset, events are stored unsigned. They
-/// read `ARC_EVENTS_APPEND_ONLY` the same way; when it is unset, the append-only
+/// read `ARC_EVENTS_APPEND_ONLY` the same way; when it is unset or `false`, the append-only
 /// trigger stays as it is.
 /// They read `ARC_FORGETTABLE_PAYLOADS` too; when it is unset, a command with forgettable fields is
 /// refused.

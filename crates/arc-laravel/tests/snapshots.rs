@@ -188,15 +188,7 @@ backend_tests! {
                 .unwrap();
             let stale = stamped_event("Account", "c", 1, "AccountOpened", json!({}));
             let result = store
-                .append_request(AppendRequest {
-                    aggregate_type: "Account",
-                    aggregate_id: "c",
-                    version_check: VersionCheck::New,
-                    events: vec![stale],
-                    snapshot: Some(Snapshot::new("c", "Account", 1, json!({ "state": 1 }))),
-                    queue_publication: true,
-                    personal: Vec::new(),
-                })
+                .append_request(AppendRequest::new("Account", "c", VersionCheck::New, vec![stale]).with_snapshot(Some(Snapshot::new("c", "Account", 1, json!({ "state": 1 })))).with_queue_publication(true))
                 .await;
             assert!(matches!(
                 result,
@@ -221,15 +213,7 @@ backend_tests! {
             )
             .await;
             let result = store
-                .append_request(AppendRequest {
-                    aggregate_type: "Account",
-                    aggregate_id: "c",
-                    version_check: VersionCheck::Expected(1),
-                    events: batch,
-                    snapshot: Some(Snapshot::new("c", "Account", 3, json!({ "state": 3 }))),
-                    queue_publication: false,
-                    personal: Vec::new(),
-                })
+                .append_request(AppendRequest::new("Account", "c", VersionCheck::Expected(1), batch).with_snapshot(Some(Snapshot::new("c", "Account", 3, json!({ "state": 3 })))))
                 .await;
             assert!(matches!(
                 result,
@@ -465,15 +449,7 @@ backend_tests! {
             let (events, personal) =
                 arc_core::personal::split::<Person>(vec![event]).unwrap();
             let error = store
-                .append_request(AppendRequest {
-                    aggregate_type: "Person",
-                    aggregate_id: "p",
-                    version_check: VersionCheck::New,
-                    events,
-                    snapshot: None,
-                    queue_publication: false,
-                    personal,
-                })
+                .append_request(AppendRequest::new("Person", "p", VersionCheck::New, events).with_personal(personal))
                 .await
                 .unwrap_err()
                 .to_string();

@@ -27,8 +27,6 @@
 //!
 //! Callers take every other error of an append to mean that nothing was stored. When a store sent
 //! the commit and cannot tell its outcome, it MUST return [`EventStoreError::CommitUnknown`].
-//! Known exception: the PostgreSQL store of `arc-laravel` still returns a
-//! [`DatabaseError`](EventStoreError::DatabaseError) then (see `docs/laravel.md`).
 
 use crate::audit::AuditError;
 use crate::event::Event;
@@ -66,7 +64,11 @@ impl VersionCheck {
 }
 
 /// Errors that can occur during event store operations.
+///
+/// Non-exhaustive: a `match` outside this crate needs a wildcard arm (`_ => ..`), so that a new
+/// variant in a later release does not break it.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum EventStoreError {
     /// Optimistic concurrency conflict.
     #[error("Concurrency conflict: expected version {expected}, but aggregate is at version {actual} (aggregate_id: {aggregate_id})")]
@@ -354,7 +356,18 @@ pub enum ProjectionRead<'a> {
 /// Built by `CommandBus::dispatch` and handed to
 /// [`EventStore::append_request`]. `snapshot.version` equals the last event's
 /// sequence when present.
+///
+/// Non-exhaustive: outside this crate, build one with [`AppendRequest::new`] and the `with_*`
+/// setters, and destructure it with `..`.
+///
+/// ```
+/// # use arc_core::event_store::{AppendRequest, VersionCheck};
+/// let request = AppendRequest::new("account", "a-1", VersionCheck::New, Vec::new())
+///     .with_queue_publication(true);
+/// assert!(request.snapshot.is_none() && request.personal.is_empty());
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AppendRequest<'a> {
     pub aggregate_type: &'a str,
     pub aggregate_id: &'a str,
@@ -369,20 +382,95 @@ pub struct AppendRequest<'a> {
     pub personal: Vec<PersonalRecord>,
 }
 
+impl<'a> AppendRequest<'a> {
+    /// A request for `events`, with no snapshot, no durable publication and no personal fields.
+    #[must_use]
+    pub fn new(
+        aggregate_type: &'a str,
+        aggregate_id: &'a str,
+        version_check: VersionCheck,
+        events: Vec<Event>,
+    ) -> Self {
+        Self {
+            aggregate_type,
+            aggregate_id,
+            version_check,
+            events,
+            snapshot: None,
+            queue_publication: false,
+            personal: Vec::new(),
+        }
+    }
+
+    /// The aggregate snapshot taken after folding the events, if any.
+    #[must_use]
+    pub fn with_snapshot(mut self, snapshot: Option<Snapshot>) -> Self {
+        self.snapshot = snapshot;
+        self
+    }
+
+    /// Whether the events are published durably (see
+    /// [`EventStore::append_to_with_publication`]).
+    #[must_use]
+    pub fn with_queue_publication(mut self, queue_publication: bool) -> Self {
+        self.queue_publication = queue_publication;
+        self
+    }
+
+    /// The personal fields taken out of the events (see [`personal`](crate::personal)).
+    #[must_use]
+    pub fn with_personal(mut self, personal: Vec<PersonalRecord>) -> Self {
+        self.personal = personal;
+        self
+    }
+}
+
 /// Why several appends in one database transaction stored nothing.
+///
+/// Non-exhaustive: outside this crate, build one with [`BatchAppendError::at`] or
+/// [`BatchAppendError::whole`] (or `From<EventStoreError>`).
 #[derive(Debug, Error)]
-#[error("append {index} of the transaction failed: {source}")]
+#[error("{}", describe_batch_failure(.index, .source))]
+#[non_exhaustive]
 pub struct BatchAppendError {
-    /// The position of the request that failed; 0 when the transaction failed as a whole (it
-    /// could not begin or commit, for example).
-    pub index: usize,
+    /// The position of the request that failed, or `None` when the transaction failed as a
+    /// whole (it could not begin or commit, for example).
+    pub index: Option<usize>,
     #[source]
     pub source: EventStoreError,
 }
 
+fn describe_batch_failure(index: &Option<usize>, source: &EventStoreError) -> String {
+    match index {
+        Some(index) => format!("append {index} of the transaction failed: {source}"),
+        None => format!("the transaction failed: {source}"),
+    }
+}
+
+impl BatchAppendError {
+    /// Request `index` of the batch failed.
+    #[must_use]
+    pub fn at(index: usize, source: EventStoreError) -> Self {
+        Self {
+            index: Some(index),
+            source,
+        }
+    }
+
+    /// The transaction failed as a whole, not because of one request.
+    #[must_use]
+    pub fn whole(source: EventStoreError) -> Self {
+        Self {
+            index: None,
+            source,
+        }
+    }
+}
+
+/// [`BatchAppendError::whole`].
 impl From<EventStoreError> for BatchAppendError {
     fn from(source: EventStoreError) -> Self {
-        Self { index: 0, source }
+        Self::whole(source)
     }
 }
 
@@ -412,7 +500,7 @@ impl std::fmt::Debug for TransactionScope {
 pub fn validate_batch(requests: &[AppendRequest<'_>]) -> Result<(), BatchAppendError> {
     let mut seen = HashSet::new();
     for (index, request) in requests.iter().enumerate() {
-        let failed = |source| BatchAppendError { index, source };
+        let failed = |source| BatchAppendError::at(index, source);
         validate_audit_batch(request.aggregate_id, &request.events).map_err(failed)?;
         validate_records(&request.events, &request.personal).map_err(failed)?;
         for event in &request.events {
@@ -923,7 +1011,7 @@ mod in_memory {
                 // A stored id anywhere in the batch wins over a version conflict.
                 for (index, request) in requests.iter().enumerate() {
                     reject_duplicates(&store, &request.events)
-                        .map_err(|source| BatchAppendError { index, source })?;
+                        .map_err(|source| BatchAppendError::at(index, source))?;
                 }
                 let before = store.len();
                 for (index, request) in requests.into_iter().enumerate() {
@@ -939,7 +1027,7 @@ mod in_memory {
                     );
                     if let Err(source) = appended {
                         store.truncate(before);
-                        return Err(BatchAppendError { index, source });
+                        return Err(BatchAppendError::at(index, source));
                     }
                     snapshots.extend(request.snapshot);
                     records.extend(request.personal);

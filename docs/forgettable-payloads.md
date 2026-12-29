@@ -48,10 +48,25 @@ nobody can use the hash to try out names until one fits.
    ARC_FORGETTABLE_PAYLOADS=true    # default: false
    ```
 
-   The first start creates the tables `event_personal_data` and `event_personal_erasures`. On
-   PostgreSQL, that start needs a role that may create tables. In this repository's sample application
-   (`arc-app`), `migrate` on PostgreSQL with the setting on creates them too; on SQLite only the start
-   does. The `migrate` of an application made with `arc new` does not. A value other than `true`, `false`, `1` or `0` stops startup.
+   The fields are saved in two tables, `event_personal_data` and `event_personal_erasures`:
+
+   - **SQLite:** they come from the Arc migration `create_forgettable_payloads`, and a start only checks
+     that they exist. An application created with `arc new` 0.14 or later has them in its base
+     migration (`00000000000000_arc_base`), and `make setup` or `make migrate` creates them, also with
+     the setting off. An application created earlier must add the migration
+     `migrations/2026-12-28-000001_create_forgettable_payloads/` itself, then run `make migrate`: see
+     [step 8 of Migrating to 0.14](migrating-to-0.14.md#step-8-add-the-forgettable-payloads-migration-sqlite). This repository's sample application (`arc-app`)
+     includes it. Without the tables, a start with the setting on stops with:
+
+     ```
+     Database error: ARC_FORGETTABLE_PAYLOADS=true, but the tables event_personal_data and event_personal_erasures are missing. The tables of personal fields come from the Arc migration create_forgettable_payloads: run the migrations (`make migrate`), see docs/forgettable-payloads.md
+     ```
+
+   - **PostgreSQL:** the first start with the setting on creates them, so that start needs a role that
+     may create tables. In this repository's sample application (`arc-app`), `migrate` on PostgreSQL
+     with the setting on creates them too; the `migrate` of an application made with `arc new` does not.
+
+   A value other than `true`, `false`, `1` or `0` stops startup.
 3. Choose the fields, in the aggregate. The person's id must be in the event:
 
    ```rust
@@ -403,7 +418,8 @@ Saving, reading and erasing never need `UPDATE` or `DELETE` on `events`, so all 
 If your servers use
 [a role that does not own `events`](append-only-events.md#a-role-that-does-not-own-events-postgresql),
 its steps make `arc_app` the owner of both tables, and it can save, read and erase. There is nothing
-more to do. If you turn the setting on later, `arc_app` creates the tables itself.
+more to do. If you turn the setting on later, `arc_app` creates the tables itself (PostgreSQL creates
+them at start).
 
 You can also let only a third role erase, so that the password of the app is not enough for it. Run
 this as a database admin after the other steps, and again each time you repeat them:

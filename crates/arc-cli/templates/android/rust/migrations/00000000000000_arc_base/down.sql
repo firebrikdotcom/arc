@@ -1,3 +1,6 @@
+DROP TABLE IF EXISTS event_personal_erasures;
+DROP INDEX IF EXISTS idx_event_personal_data_subject;
+DROP TABLE IF EXISTS event_personal_data;
 DROP TABLE IF EXISTS event_publication_acks;
 DROP INDEX IF EXISTS idx_events_type_id;
 DROP TABLE IF EXISTS event_publication_cursors;

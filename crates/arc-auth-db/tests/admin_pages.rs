@@ -9,7 +9,9 @@ use actix_web::{
     test, web, App,
 };
 use arc_auth_admin::AuthAdminPlugin;
-use arc_auth_core::{Identity, IdentityStore, RoleActor};
+use arc_auth_core::{
+    AuthError, CollectionPage, CollectionQuery, Identity, IdentityStore, RoleActor, RoleChange,
+};
 use arc_auth_db::{DbIdentityPlugin, DbIdentityStore};
 use arc_web::{
     ui::{TemplateBundle, TemplateDef, TemplateName, UiHost},
@@ -47,15 +49,18 @@ struct Page {
 }
 /// One browser: it keeps its cookies and sends the CSRF token of the last page it opened.
 struct Browser {
-    store: DbIdentityStore,
+    store: Arc<dyn IdentityStore>,
     key: Key,
     cookies: Vec<Cookie<'static>>,
     token: String,
 }
 impl Browser {
     async fn sign_in(store: &DbIdentityStore, user: &Identity) -> Self {
+        Self::sign_in_to(Arc::new(store.clone()), user).await
+    }
+    async fn sign_in_to(store: Arc<dyn IdentityStore>, user: &Identity) -> Self {
         let mut browser = Self {
-            store: store.clone(),
+            store,
             key: Key::generate(),
             cookies: Vec::new(),
             token: String::new(),
@@ -77,7 +82,7 @@ impl Browser {
         self.send(request).await
     }
     async fn send(&mut self, mut request: test::TestRequest) -> Page {
-        let store: Arc<dyn IdentityStore> = Arc::new(self.store.clone());
+        let store = Arc::clone(&self.store);
         let registry = ArcApp::builder()
             .register_ui_host(HOST)
             .register_plugin(AuthAdminPlugin)
@@ -243,7 +248,7 @@ async fn a_refused_own_change_shows_the_message(url: &str) {
     // The administrator is still signed in.
     assert_eq!(browser.get(&path).await.status, StatusCode::OK);
     // The last administrator is protected with the setting off too.
-    browser.store = store.clone().with_block_own_role_change(false);
+    browser.store = Arc::new(store.clone().with_block_own_role_change(false));
     let page = browser
         .post(&format!("{path}/roles"), &[("roles", "user")])
         .await;
@@ -335,7 +340,7 @@ async fn opening_the_roles_address_goes_to_the_user(url: &str) {
     // Someone who may not open the user's page gets the same answer here.
     let mut user = Browser::sign_in(&store, &bob).await;
     let mut visitor = Browser {
-        store: store.clone(),
+        store: Arc::new(store.clone()),
         key: Key::generate(),
         cookies: Vec::new(),
         token: String::new(),
@@ -379,7 +384,125 @@ async fn role_names_keep_their_letter_case_and_long_names_wrap(url: &str) {
     }
 }
 
+/// A custom store that does not record role changes: `create_user_as` calls `create_user`, and
+/// `role_history` is empty. The rest goes to a real store, browser sessions included, which
+/// signing in needs.
+struct WithoutRoleHistory(DbIdentityStore);
+
+#[async_trait::async_trait]
+impl IdentityStore for WithoutRoleHistory {
+    async fn authenticate_browser(
+        &self,
+        email: &str,
+        password: &str,
+        ttl_seconds: u32,
+    ) -> Result<(Identity, String), AuthError> {
+        self.0
+            .authenticate_browser(email, password, ttl_seconds)
+            .await
+    }
+    async fn browser_identity(&self, session_id: &str) -> Result<Option<Identity>, AuthError> {
+        self.0.browser_identity(session_id).await
+    }
+    async fn revoke_browser_session(&self, session_id: &str) -> Result<(), AuthError> {
+        self.0.revoke_browser_session(session_id).await
+    }
+    async fn authenticate(&self, email: &str, password: &str) -> Result<Identity, AuthError> {
+        self.0.authenticate(email, password).await
+    }
+    async fn get(&self, id: &str) -> Result<Option<Identity>, AuthError> {
+        self.0.get(id).await
+    }
+    async fn list(&self) -> Result<Vec<Identity>, AuthError> {
+        self.0.list().await
+    }
+    async fn collection(
+        &self,
+        query: &CollectionQuery,
+    ) -> Result<CollectionPage<Identity>, AuthError> {
+        self.0.collection(query).await
+    }
+    async fn has_users(&self) -> Result<bool, AuthError> {
+        self.0.has_users().await
+    }
+    async fn create_user(
+        &self,
+        name: &str,
+        email: &str,
+        password: &str,
+        roles: &[String],
+    ) -> Result<Identity, AuthError> {
+        self.0.create_user(name, email, password, roles).await
+    }
+    async fn create_user_as(
+        &self,
+        name: &str,
+        email: &str,
+        password: &str,
+        roles: &[String],
+        _created_by: &RoleActor,
+    ) -> Result<Identity, AuthError> {
+        self.create_user(name, email, password, roles).await
+    }
+    async fn update_profile(
+        &self,
+        id: &str,
+        name: &str,
+        email: &str,
+    ) -> Result<Identity, AuthError> {
+        self.0.update_profile(id, name, email).await
+    }
+    async fn change_password(&self, id: &str, password: &str) -> Result<(), AuthError> {
+        self.0.change_password(id, password).await
+    }
+    async fn set_roles(
+        &self,
+        id: &str,
+        roles: &[String],
+        changed_by: &RoleActor,
+    ) -> Result<Identity, AuthError> {
+        self.0.set_roles(id, roles, changed_by).await
+    }
+    async fn role_history(&self, _id: &str, _limit: u32) -> Result<Vec<RoleChange>, AuthError> {
+        Ok(Vec::new())
+    }
+    async fn set_active(&self, id: &str, active: bool) -> Result<Identity, AuthError> {
+        self.0.set_active(id, active).await
+    }
+}
+
+/// The admin creates a user and shows their page over a store that only delegates the two
+/// role-recording methods.
+async fn a_store_without_role_history_creates_and_shows_users(url: &str) {
+    let (store, ada, _) = start(url).await;
+    let mut browser = Browser::sign_in_to(Arc::new(WithoutRoleHistory(store.clone())), &ada).await;
+    browser.get("/admin/users/new").await;
+    let form = [
+        ("name", "Cleo"),
+        ("email", "cleo@example.test"),
+        ("password", "password"),
+        ("roles", "user"),
+    ];
+    let created = browser.post("/admin/users/new", &form).await;
+    assert_eq!(created.status, StatusCode::SEE_OTHER, "{}", created.body);
+    let cleo = store
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|user| user.email == "cleo@example.test")
+        .unwrap();
+    assert_eq!(cleo.roles, list(&["user"]));
+    assert_eq!(created.location, format!("/admin/users/{}", cleo.id));
+    let page = browser.get(&created.location).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("User created."));
+    assert!(history(&page).contains("No role changes recorded."));
+    assert!(!history(&page).contains("could not be read"));
+}
+
 on_both_databases!(
+    a_store_without_role_history_creates_and_shows_users,
     a_role_change_shows_in_the_history,
     an_unknown_role_is_shown_beside_the_field,
     a_refused_own_change_shows_the_message,

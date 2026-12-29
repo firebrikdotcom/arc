@@ -121,8 +121,15 @@ mod append_only {
 
     impl AppendOnly {
         async fn set(&self, on: bool) {
-            let store = self.0.store().await.with_append_only(on);
-            store.initialize_schema().await.unwrap();
+            let store = self.0.store().await;
+            match on {
+                true => store
+                    .with_append_only(true)
+                    .initialize_schema()
+                    .await
+                    .unwrap(),
+                false => drop(store.remove_append_only().await.unwrap()),
+            }
         }
     }
 
@@ -170,15 +177,13 @@ mod append_only {
 }
 
 fn request<'a>(kind: &'a str, id: &'a str, sequence: i64, event_id: Uuid) -> AppendRequest<'a> {
-    AppendRequest {
-        aggregate_type: kind,
-        aggregate_id: id,
-        version_check: VersionCheck::Expected(sequence - 1),
-        events: vec![moved(kind, id, sequence, event_id)],
-        snapshot: None,
-        queue_publication: true,
-        personal: Vec::new(),
-    }
+    AppendRequest::new(
+        kind,
+        id,
+        VersionCheck::Expected(sequence - 1),
+        vec![moved(kind, id, sequence, event_id)],
+    )
+    .with_queue_publication(true)
 }
 
 async fn finishes<T>(work: impl std::future::Future<Output = T>) -> T {

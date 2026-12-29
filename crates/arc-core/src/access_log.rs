@@ -38,7 +38,11 @@ use thiserror::Error;
 use uuid::Uuid;
 
 /// Errors emitted by [`AccessLogger`] implementations.
+///
+/// Non-exhaustive: a `match` outside this crate needs a wildcard arm (`_ => ..`), so that a new
+/// variant in a later release does not break it.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum AccessLogError {
     #[error("access log validation failed: {0}")]
     Validation(String),
@@ -453,7 +457,7 @@ impl FromStr for AccessLogCursor {
 /// - `RecordingAccessLogger` — keeps entries in memory for assertions (test-utils)
 ///
 /// - `arc-es-sqlite::SqliteAccessLogger` — dedicated durable SQLite journal
-/// - `arc-es-postgres::PostgresAccessLogger` — one Postgres table shared by every server
+/// - `arc-es-postgres::PostgresAccessLogger`: one Postgres table shared by every server
 #[async_trait]
 pub trait AccessLogger: Send + Sync {
     /// Log a read. Implementations validate the input, record it (or not),

@@ -73,7 +73,9 @@ When `RequireRoles` refuses a browser request, Arc answers with a 403 page in yo
 (`layouts/public.html`). The layout needs a `content` block.
 
 New applications can edit `resources/views/errors/403.html`. An application created earlier gets
-Arc's built-in page; to use your own, add the file to `HOST_TEMPLATES` in `src/ui.rs`:
+Arc's built-in page. It already has this file, from `arc new`: first change its `href="/home"` to
+`href="/"`, because generated applications serve their home page at `/`. Then, to use it, add the
+file to `HOST_TEMPLATES` in `src/ui.rs`:
 
 ```rust
 TemplateDef{name:TemplateName("errors/403.html"),source:include_str!("../resources/views/errors/403.html")},

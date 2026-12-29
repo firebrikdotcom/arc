@@ -63,6 +63,11 @@ impl Pg {
         store
     }
 
+    /// What `events append-only off` does.
+    async fn remove(&self) -> bool {
+        self.store().await.remove_append_only().await.unwrap()
+    }
+
     async fn exec(&self, sql: &str) {
         run(&self.admin, sql).await;
     }
@@ -138,24 +143,19 @@ fn event(id: &str, sequence: i64) -> Event {
 }
 
 fn request(id: &str, sequence: i64, snapshot: bool) -> AppendRequest<'_> {
-    AppendRequest {
-        aggregate_type: "Account",
-        aggregate_id: id,
-        version_check: match sequence {
-            1 => VersionCheck::New,
-            n => VersionCheck::Expected(n - 1),
-        },
-        events: vec![event(id, sequence)],
-        snapshot: snapshot.then(|| Snapshot {
+    let version_check = match sequence {
+        1 => VersionCheck::New,
+        n => VersionCheck::Expected(n - 1),
+    };
+    AppendRequest::new("Account", id, version_check, vec![event(id, sequence)])
+        .with_snapshot(snapshot.then(|| Snapshot {
             aggregate_type: "Account".into(),
             aggregate_id: id.into(),
             version: sequence,
             state: serde_json::json!({ "n": sequence }),
             created_at: 0,
-        }),
-        queue_publication: true,
-        personal: Vec::new(),
-    }
+        }))
+        .with_queue_publication(true)
 }
 
 async fn append(store: &PostgresEventStore, id: &str, sequence: i64) {
@@ -182,23 +182,30 @@ async fn append_only_is_off_by_default() {
     assert_eq!(db.triggers().await, 1);
 }
 
-/// Not set means: never install, never remove. So one process that has it on is enough, whatever
-/// the order of the starts.
+/// Not set and `false` mean: never install, never remove. So one process that has it on is
+/// enough, whatever the order of the starts, and only the command removes the trigger.
 #[tokio::test]
 #[serial]
-async fn an_unset_setting_leaves_the_trigger_as_it_is() {
+async fn only_true_changes_the_trigger() {
     let Some(db) = Pg::new().await else { return };
     for (setting, triggers) in [
         (None, 0),
+        (Some(false), 0),
         (Some(true), 1),
         (None, 1),
+        (Some(false), 1),
         (Some(true), 1),
-        (Some(false), 0),
-        (None, 0),
     ] {
         db.start(setting).await;
         let state = (db.triggers().await, db.functions().await);
         assert_eq!(state, (triggers, triggers), "{setting:?}");
+    }
+    assert!(db.remove().await);
+    assert_eq!((db.triggers().await, db.functions().await), (0, 0));
+    assert!(!db.remove().await);
+    for setting in [None, Some(false)] {
+        db.start(setting).await;
+        assert_eq!(db.triggers().await, 0, "{setting:?}");
     }
     // It repairs nothing either.
     db.start(true).await;
@@ -292,7 +299,7 @@ async fn append_only_allows_appends_acks_snapshots() {
 
 #[tokio::test]
 #[serial]
-async fn turning_off_removes_only_arcs_trigger_at_next_start() {
+async fn the_command_removes_only_arcs_trigger() {
     let Some(db) = Pg::new().await else { return };
     let store = db.start(true).await;
     append(&store, "a", 1).await;
@@ -308,8 +315,10 @@ async fn turning_off_removes_only_arcs_trigger_at_next_start() {
     )
     .await;
 
-    // The application used Arc's function for its own table: that keeps working.
     db.start(false).await;
+    db.refused("UPDATE events SET actor_id = 'x'").await;
+    // The application used Arc's function for its own table: that keeps working.
+    assert!(db.remove().await);
     assert_eq!((db.triggers().await, db.functions().await), (0, 1));
     db.exec("UPDATE events SET actor_id = 'x'").await;
     assert_eq!(db.count("audit").await, 1);
@@ -318,7 +327,7 @@ async fn turning_off_removes_only_arcs_trigger_at_next_start() {
     db.start(true).await;
     db.refused("UPDATE events SET actor_id = 'x'").await;
     db.exec("DROP TABLE ledger").await;
-    db.start(false).await;
+    assert!(db.remove().await);
     assert_eq!((db.triggers().await, db.functions().await), (0, 0));
     db.exec("DELETE FROM events").await;
 }
@@ -389,10 +398,16 @@ async fn concurrent_starts_install_one_trigger() {
         [true, false, true, false, true, false, true, false],
         [true; 8],
     ] {
+        // `false` is the removal command here: a start with `false` changes nothing.
         let mut starts = tokio::task::JoinSet::new();
         for on in settings {
-            let store = db.store().await.with_append_only(on);
-            starts.spawn(async move { store.initialize_schema().await });
+            let store = db.store().await.with_append_only(true);
+            starts.spawn(async move {
+                match on {
+                    true => store.initialize_schema().await,
+                    false => store.remove_append_only().await.map(drop),
+                }
+            });
         }
         while let Some(start) = starts.join_next().await {
             start.unwrap().unwrap();
@@ -405,6 +420,7 @@ async fn concurrent_starts_install_one_trigger() {
         }
     }
     db.start(false).await;
+    db.remove().await;
     assert_eq!(db.triggers().await, 0);
 }
 
@@ -412,8 +428,11 @@ async fn concurrent_starts_install_one_trigger() {
 #[serial]
 async fn matching_state_takes_no_table_lock() {
     let Some(db) = Pg::new().await else { return };
-    // Off, on, and not set while the trigger is there.
-    for (n, on) in [Some(false), Some(true), None].into_iter().enumerate() {
+    // Off, on, and not set or off while the trigger is there.
+    for (n, on) in [Some(false), Some(true), None, Some(false)]
+        .into_iter()
+        .enumerate()
+    {
         append(&db.start(on).await, &format!("a{n}"), 1).await;
         // The strongest lock that an append takes, and one stronger than any reader's.
         for lock in ["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] {
@@ -459,14 +478,21 @@ async fn a_change_waits_for_open_writers_and_lets_appends_through() {
 
     let store = db.store().await.with_append_only(true);
     let start = tokio::spawn(async move { store.initialize_schema().await });
-    let started = Instant::now();
     for sequence in 1..=6 {
-        append(&app, "a", sequence).await;
+        // An append queues behind one attempt at most, never behind the open writer. The limit
+        // only turns a hang into a failure, so it is far above one attempt, also under load.
+        tokio::time::timeout(Duration::from_secs(60), append(&app, "a", sequence))
+            .await
+            .unwrap_or_else(|_| panic!("append {sequence} waited for the open writer"));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    // Each append waited for at most one attempt.
-    assert!(started.elapsed() < Duration::from_secs(12));
+    // Every append committed while the change still waited for the writer.
     assert!(!start.is_finished());
+    assert_eq!(
+        db.count("events WHERE aggregate_id = 'a'").await,
+        6,
+        "the appends did not get through"
+    );
     writer.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), start)
         .await
@@ -500,8 +526,10 @@ async fn an_attempt_outlasts_the_servers_deadlock_timeout() {
     store.initialize_schema().await.unwrap_err();
     let waited = started.elapsed();
     writer.rollback().await.unwrap();
+    // One attempt waited longer than deadlock_timeout (2500 ms). How much longer is covered by the
+    // unit test of `attempt_time`; the upper limit here only catches retrying until a far deadline.
     assert!(waited > Duration::from_millis(2900), "{waited:?}");
-    assert!(waited < Duration::from_secs(8), "{waited:?}");
+    assert!(waited < Duration::from_secs(60), "{waited:?}");
 }
 
 /// The same with a real autovacuum, made slow enough to run for minutes.
@@ -547,7 +575,13 @@ async fn a_start_does_not_wait_for_an_autovacuum() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let start = tokio::time::timeout(Duration::from_secs(15), db.start(on)).await;
+        let change = async {
+            match on {
+                true => drop(db.start(true).await),
+                false => drop(db.remove().await),
+            }
+        };
+        let start = tokio::time::timeout(Duration::from_secs(15), change).await;
         assert!(
             start.is_ok(),
             "on={on}: the start waited for the autovacuum"
@@ -600,11 +634,21 @@ async fn a_role_without_rights_gets_a_clear_error() {
         store.pool().close().await;
         result.map_err(|error| error.to_string())
     };
+    let remove = async || {
+        let store = PostgresEventStore::new(&db.url(&format!("%20-crole%3D{role}")))
+            .await
+            .unwrap();
+        let result = store.remove_append_only().await;
+        store.pool().close().await;
+        result.map_err(|error| error.to_string())
+    };
     let install = start(Some(true)).await;
-    let nothing_to_remove = start(Some(false)).await;
+    let nothing_to_remove = remove().await;
+    let off = start(Some(false)).await;
     db.start(true).await;
     let already_there = start(Some(true)).await;
-    let remove = start(Some(false)).await;
+    let keep = start(Some(false)).await;
+    let remove = remove().await;
     let unset = start(None).await;
     let left = db.triggers().await;
     db.exec(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
@@ -615,9 +659,11 @@ async fn a_role_without_rights_gets_a_clear_error() {
     assert!(install.contains("permission denied"), "{install}");
     assert!(install.contains("needs the TRIGGER right"), "{install}");
     let remove = remove.unwrap_err();
-    assert!(remove.contains("ARC_EVENTS_APPEND_ONLY=false"), "{remove}");
+    assert!(remove.contains("events append-only off"), "{remove}");
     assert!(remove.contains("Only the owner"), "{remove}");
-    nothing_to_remove.unwrap();
+    assert!(!nothing_to_remove.unwrap());
+    off.unwrap();
+    keep.unwrap();
     already_there.unwrap();
     unset.unwrap();
     assert_eq!(left, 1);
@@ -722,7 +768,10 @@ async fn the_documented_app_role_works_and_cannot_change_events() {
                 );
             }
         }
-        assert!(start(&app, Some(false)).await.is_err());
+        // A start with `false` changes nothing; only the owner may remove the trigger.
+        drop(start(&app, Some(false)).await.unwrap());
+        let not_owner = PostgresEventStore::new(&url(&app)).await.unwrap();
+        assert!(not_owner.remove_append_only().await.is_err());
 
         // An upgrade that changes `events` and adds a table: the owner's work.
         db.exec("DROP INDEX idx_events_type_id; DROP TABLE snapshots")
@@ -758,8 +807,14 @@ async fn trigger_goes_to_the_resolved_schema() {
     );
     for on in [true, false] {
         let store = PostgresEventStore::new(&url).await.unwrap();
-        let store = store.with_append_only(on);
-        store.initialize_schema().await.unwrap();
+        match on {
+            true => store
+                .with_append_only(true)
+                .initialize_schema()
+                .await
+                .unwrap(),
+            false => assert!(store.remove_append_only().await.unwrap()),
+        }
         let present = i64::from(on);
         let state = (events.triggers().await, events.functions().await);
         assert_eq!(state, (present, present));
@@ -823,12 +878,7 @@ async fn changes_and_a_trigger_that_stays_are_logged() {
         ),
         // Once in a process: a server sets its stores up for every aggregate type.
         (None, None),
-        (
-            Some(false),
-            Some("WARN ARC_EVENTS_APPEND_ONLY is false: removed"),
-        ),
         (Some(false), None),
-        (None, None),
     ] {
         db.start(on).await;
         let lines = LINES.take();
@@ -838,6 +888,25 @@ async fn changes_and_a_trigger_that_stays_are_logged() {
             "{lines:?}"
         );
     }
+    // `false` keeps it, and says how to remove it.
+    let Some(db) = Pg::new().await else { return };
+    db.start(true).await;
+    LINES.take();
+    db.start(false).await;
+    let lines = LINES.take();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("WARN ARC_EVENTS_APPEND_ONLY is false, and the trigger")
+            && lines[0].contains("`events append-only off`"),
+        "{lines:?}"
+    );
+    db.remove().await;
+    let lines = LINES.take();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("WARN events append-only off: removed"),
+        "{lines:?}"
+    );
 }
 
 /// The SQL that the guide gives to apps without another Arc process is what Arc installs.
