@@ -575,8 +575,9 @@ fn console_dependencies(dependencies: &Table, root: &Path) -> (Table, HelperCrat
     let dotenvy = ensure_dependency(&mut result, "dotenvy", "0.15".into(), &[]);
     let serde_json = ensure_dependency(&mut result, "serde_json", "1".into(), &[]);
     // The identity helpers name the `IdentityStore` trait, which lives in
-    // arc-auth-core: depend on it exactly as the application depends on
-    // arc-auth-db.
+    // arc-auth-core: take it from where the application takes arc-auth-db.
+    // From crates.io the two have versions of their own, so accept any and let
+    // the copied Cargo.lock select the one arc-auth-db already uses.
     let auth_core = result.get("arc-auth-db").cloned().map(|spec| {
         let core = match spec {
             Value::Table(mut table) => {
@@ -592,9 +593,12 @@ fn console_dependencies(dependencies: &Table, root: &Path) -> (Table, HelperCrat
                     let sibling = Path::new(path).with_file_name("arc-auth-core");
                     table.insert("path".into(), sibling.display().to_string().into());
                 }
+                if table.contains_key("version") {
+                    table.insert("version".into(), "*".into());
+                }
                 Value::Table(table)
             }
-            other => other,
+            _ => "*".into(),
         };
         ensure_dependency(&mut result, "arc-auth-core", core, &[])
     });
@@ -1073,6 +1077,26 @@ fn write(path: &Path, contents: &str) -> Result<(), String> {
         .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
+/// The lockfile the application builds with: its own, or its workspace's. An application that was
+/// never built gets one first, as `cargo build` would do, so that the console uses its versions.
+fn lockfile(root: &Path) -> Option<PathBuf> {
+    let own = root.join("Cargo.lock");
+    if own.is_file() {
+        return Some(own);
+    }
+    let cargo = |args: &[&str]| {
+        let output = Command::new("cargo").args(args).current_dir(root).output();
+        output.ok().filter(|output| output.status.success())
+    };
+    let located = cargo(&["locate-project", "--workspace", "--message-format", "plain"])?;
+    let manifest = PathBuf::from(String::from_utf8(located.stdout).ok()?.trim());
+    let lock = manifest.with_file_name("Cargo.lock");
+    if !lock.is_file() {
+        cargo(&["generate-lockfile"])?;
+    }
+    lock.is_file().then_some(lock)
+}
+
 /// Writes the console workspace manifest, lockfile and startup file.
 pub(crate) fn write_workspace(app: &App, console_dir: &Path) -> Result<(), String> {
     write(&console_dir.join("Cargo.toml"), &workspace_manifest(app))?;
@@ -1083,8 +1107,7 @@ pub(crate) fn write_workspace(app: &App, console_dir: &Path) -> Result<(), Strin
         "[package]\nname = \"arc_console_placeholder\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n",
     )?;
     write(&placeholder.join("src/lib.rs"), "")?;
-    let lock = app.root.join("Cargo.lock");
-    if lock.is_file() {
+    if let Some(lock) = lockfile(&app.root) {
         let contents = fs::read_to_string(&lock)
             .map_err(|error| format!("could not read {}: {error}", lock.display()))?;
         write(&console_dir.join("Cargo.lock"), &contents)?;
@@ -1632,7 +1655,7 @@ fn builder() -> ArcAppBuilder {
         );
         assert_eq!(deps["dotenvy"].as_str(), Some("0.15"));
         let core = deps["arc-auth-core"].as_table().unwrap();
-        assert_eq!(core["version"].as_str(), Some("=0.9.4"));
+        assert_eq!(core["version"].as_str(), Some("*"));
         assert!(!core.contains_key("features"));
         assert_eq!(
             app.crates,
@@ -1684,6 +1707,30 @@ fn builder() -> ArcAppBuilder {
             deps["rt"]["features"].as_array().unwrap(),
             &vec![Value::from("macros"), Value::from("rt-multi-thread")]
         );
+    }
+
+    #[test]
+    fn a_workspace_member_uses_the_lockfile_of_its_workspace() {
+        let dir = TempDir::new("member-lock");
+        fs::write(
+            dir.0.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.0.join("app/src")).unwrap();
+        fs::write(
+            dir.0.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.0.join("app/src/lib.rs"), "").unwrap();
+        let expected = fs::canonicalize(&dir.0).unwrap().join("Cargo.lock");
+        // The first call generates it; the second finds it.
+        for _ in 0..2 {
+            let lock = lockfile(&dir.0.join("app")).unwrap();
+            assert_eq!(fs::canonicalize(lock).unwrap(), expected);
+        }
+        assert!(!dir.0.join("app/Cargo.lock").exists());
     }
 
     #[test]

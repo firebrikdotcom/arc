@@ -1,6 +1,6 @@
 [package]
 name = "arc-ffi"
-version.workspace = true
+version = "0.13.1"
 edition.workspace = true
 authors.workspace = true
 description = "Async native adapter runtime and shared core registry for Arc"

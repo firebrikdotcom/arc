@@ -1,5 +1,7 @@
 name: Release
 
+# Releases the `arc` CLI: `vX.Y.Z` is the version of arc-web-cli. Crates are published to
+# crates.io one by one with scripts/crates.py (docs/publishing-crates.md).
 on:
   push:
     tags:
@@ -48,8 +50,8 @@ jobs:
       - name: Generate changelog
         id: changelog
         run: |
-          # Get previous tag
-          PREV_TAG=$(git describe --abbrev=0 --tags $(git rev-list --tags --skip=1 --max-count=1) 2>/dev/null || echo "")
+          # Previous CLI release; library crates have their own `<crate>-vX.Y.Z` tags
+          PREV_TAG=$(git describe --abbrev=0 --tags --match 'v[0-9]*' HEAD^ 2>/dev/null || echo "")
 
           if [ -z "$PREV_TAG" ]; then
             # First release - all commits
@@ -206,25 +208,6 @@ jobs:
           "./${{ matrix.name }}${{ matrix.os == 'windows-latest' && '.zip' || '.tar.gz' }}"
           --clobber
 
-  # Publish to crates.io (if applicable)
-  publish-crate:
-    name: Publish to crates.io
-    runs-on: ubuntu-latest
-    needs: create-release
-    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_CRATES == 'true'
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-
-      - name: Publish to crates.io
-        run: cargo publish --token ${{ secrets.CARGO_TOKEN }}
-        continue-on-error: true  # Don't fail if already published
-
   # Build and publish Docker image
   publish-docker:
     name: Publish Docker Image
@@ -310,7 +293,7 @@ jobs:
   notify:
     name: Notify Release Complete
     runs-on: ubuntu-latest
-    needs: [create-release, build-binaries, publish-crate, publish-docker, publish-docs]
+    needs: [create-release, build-binaries, publish-docker, publish-docs]
     if: always()
     steps:
       - name: Check status
@@ -320,10 +303,6 @@ jobs:
 
           if [[ "${{ needs.build-binaries.result }}" != "success" ]]; then
             echo "⚠️ Binary builds had issues"
-          fi
-
-          if [[ "${{ needs.publish-crate.result }}" != "success" ]] && [[ "${{ needs.publish-crate.result }}" != "skipped" ]]; then
-            echo "⚠️ Crates.io publish had issues"
           fi
 
           if [[ "${{ needs.publish-docker.result }}" != "success" ]] && [[ "${{ needs.publish-docker.result }}" != "skipped" ]]; then

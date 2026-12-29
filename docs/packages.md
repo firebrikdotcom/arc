@@ -1,6 +1,34 @@
 # Published Packages
 
-The latest published package version is **0.13.1**. Source version **0.13.1** adds `arc laravel install`, which sets up `arc-laravel` in a Laravel for Rust 0.4 app, and breaks nothing. 0.13.0 was a breaking release for `arc-laravel` apps (Laravel for Rust 0.4.0 required; see [Upgrading](upgrading.md) and [Laravel](laravel.md)); the other crates only take the lockstep version. 0.12.0 added `arc-laravel` (Arc's event store and bus on Laravel for Rust). 0.11.2 stops PostgreSQL schema setup from rebuilding the events stream index on every `migrate` and start, which blocked writes; 0.11.1 packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
+Each Arc crate has its own version and is released on its own. These versions work together:
+
+| Crate | Version | Purpose |
+| --- | --- | --- |
+| `arc-core` | 0.13.1 | Event sourcing primitives |
+| `arc-auth-core` | 0.13.1 | Identity and authorization contracts |
+| `arc-es-sqlite` | 0.13.1 | SQLite stores |
+| `arc-es-postgres` | 0.13.1 | PostgreSQL stores |
+| `arc-es-nats` | 0.13.1 | NATS JetStream event bus |
+| `arc-stack` | 0.13.1 | Headless stack assembly |
+| `arc-ffi` | 0.13.1 | Native (UniFFI) adapter |
+| `arc-web` | 0.13.1 | Actix/Tera web runtime |
+| `arc-auth-db` | 0.13.1 | Database identity and roles |
+| `arc-auth-session` | 0.13.1 | Browser session authentication |
+| `arc-auth-jwt` | 0.13.1 | JWT API authentication |
+| `arc-auth-admin` | 0.13.1 | Browser administration of accounts |
+| `arc-auth-rbac` | 0.13.1 | Role-based authorization |
+| `arc-laravel` | 0.13.1 | Arc on Laravel for Rust |
+| `arc-web-cli` | 0.13.1 | The `arc` command |
+
+A compatible release of one crate reaches applications with `cargo update`; no other crate has to
+move. Generated Android projects pin exact versions and are the exception: see
+[Your first Android app](android.md). This table comes from the source, so a version may be newer
+than crates.io while its release is in progress, and this site is updated with each CLI release.
+`cargo search arc-web` shows the newest published version of a crate.
+
+## Release history
+
+Up to 0.13.1 all crates were released together under one version. 0.13.1 added `arc laravel install`, which sets up `arc-laravel` in a Laravel for Rust 0.4 app, and broke nothing. 0.13.0 was a breaking release for `arc-laravel` apps (Laravel for Rust 0.4.0 required; see [Upgrading](upgrading.md) and [Laravel](laravel.md)). 0.12.0 added `arc-laravel` (Arc's event store and bus on Laravel for Rust). 0.11.2 stops PostgreSQL schema setup from rebuilding the events stream index on every `migrate` and start, which blocked writes; 0.11.1 packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
 application entirely SQLite or entirely PostgreSQL, PostgreSQL support in `arc-auth-db`
 (`postgres` feature) and a PostgreSQL JWT session store;
 0.9.6 adds the `arc console` write helpers `dispatch` and `dispatch_with`;
@@ -17,12 +45,11 @@ adds the headless `arc-stack` and native `arc-ffi` adapters, and adds native And
 scaffolding with `arc new <name> --android`. Install the latest published CLI from crates.io:
 
 ```bash
-cargo install arc-web-cli --version 0.13.1 --locked --force
+cargo install arc-web-cli --locked --force
 ```
 
-All fourteen matching 0.13.1 packages, and `arc-laravel` 0.13.1, are published to crates.io. `arc-stack` and
-`arc-ffi` first joined the lockstep package set in 0.9.0. Generated
-applications resolve the same framework and authentication-plugin versions.
+`arc-stack` and `arc-ffi` were first published in 0.9.0. Generated applications use the crate
+versions their CLI release was tested with.
 Version 0.8.11 gives the generated admin layout a collapsible navigation rail
 (`public/workbench.js`); all twelve 0.8.11 packages are published to crates.io.
 Version 0.8.10 adds
@@ -74,7 +101,10 @@ You may create the same application manually, but then you must also supply the 
 
 ## Versioning
 
-Keep Arc packages on the same version unless release notes explicitly say otherwise. Review dependency updates like any framework upgrade and run:
+Arc crates do not have to share a version number. Cargo picks versions that work together: a crate
+states the oldest sibling release it works with, and a breaking release of one crate (`0.13` to
+`0.14`) comes with a new release of every crate that exposes its types. Move those together, and
+check with `cargo tree -d` that no `arc-*` crate appears twice. Review dependency updates like any framework upgrade and run:
 
 ```bash
 make setup
@@ -82,11 +112,7 @@ make check
 make test
 ```
 
-Before publishing a workspace release, run `make publish-check`. It packages the
-selected crates together, then compiles their tests and an external consumer using
-only extracted archives for local Arc dependencies. This supports versions that
-are not yet on crates.io. Publication still requires a dry run and upload for each
-crate in dependency order.
+Maintainers release crates as described in [Publishing Crates](publishing-crates.md).
 
 Authentication packages and their installation bundles are documented in
 [Authentication Plugins](auth-plugins.md).

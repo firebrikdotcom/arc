@@ -71,7 +71,7 @@ steps to take.
    ```
 2. **Change the versions** of every `arc-*` dependency in `Cargo.toml`: `arc-core`, `arc-web`, and the
    ones that `arc plugin add` added (such as `arc-auth-db`, `arc-auth-session`, `arc-auth-jwt`,
-   `arc-auth-rbac`). They move together. A version such as `"0.13.1"` accepts only `0.13.x`, so
+   `arc-auth-rbac`). A breaking release of `arc-core` moves all of them, as in 0.14. A version such as `"0.13.1"` accepts only `0.13.x`, so
    `cargo update` alone never reaches a minor release such as 0.14, which may break the public
    API (ADR 0002).
    ```toml
@@ -102,8 +102,10 @@ target. Those steps below are only for this repository's sample application.
 ### This repository's sample application (`arc-app`)
 
 1. **Bump the framework crates** in `crates/arc-app/Cargo.toml` (and the
-   workspace) to the new version. Arc releases the `arc-*` crates in lockstep,
-   so move them together. For a minor release, change the versions first, as in step 2 above.
+   workspace) to the new versions. Each `arc-*` crate has
+   its own version ([Published Packages](packages.md)). On a breaking release, move every
+   `arc-*` crate your application names together. For a minor release, change the versions first, as in step 2 above.
+
    ```bash
    cargo update -p arc-web -p arc-stack -p arc-ffi -p arc-core -p arc-es-sqlite
    ```
@@ -729,8 +731,8 @@ projector version bumps and catches up events Benthos dead-lettered.
   `EventStore`, `ReadModelStore` and `Projection` implementations compile
   unchanged and keep clear-and-replay (no checkpoints).
 
-- **SemVer:** `0.x` releases move in lockstep. A patch bump is compatible; a
-  minor bump may break the public API surface defined in ADR 0002.
+- **SemVer:** each crate has its own version (up to 0.13.1 they moved in lockstep).
+  Before 1.0 a patch bump is compatible; a minor bump may break the public API surface defined in ADR 0002.
 - **Event envelopes** evolve additively within an `envelope_version`.
 - **Handler manifests** reject unknown keys at generation time, so a manifest
   that references a removed capability fails fast at `make benthos-config`.

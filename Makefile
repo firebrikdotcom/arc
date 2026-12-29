@@ -1,4 +1,4 @@
-.PHONY: help install build dev serve migrate seed test clean format check lint doctor arc-check publish-check scaffold-check benthos-config benthos-config-check benthos-lint docs-check docker-build docker-up docker-down e2e e2e-install e2e-build e2e-headed e2e-report docsify docs
+.PHONY: help install build dev serve migrate seed test clean format check lint doctor arc-check publish-check crates-status crates-check scaffold-check benthos-config benthos-config-check benthos-lint docs-check docker-build docker-up docker-down e2e e2e-install e2e-build e2e-headed e2e-report docsify docs
 
 # Default target
 .DEFAULT_GOAL := help
@@ -154,6 +154,14 @@ publish-check: ## Package reusable crates and compile them outside the workspace
 	@echo "$(GREEN)Checking publishable crate packages...$(NC)"
 	bash scripts/check-publish-packages.sh $(PUBLISH_CRATES)
 
+crates-status: ## Show which crates are released, changed or waiting to be published
+	@python3 scripts/crates.py status
+
+crates-check: ## Check that crate versions, requirements, the CLI and the docs agree
+	@echo "$(GREEN)Checking crate versions...$(NC)"
+	python3 scripts/crates.py check
+	python3 scripts/crates_test.py
+
 scaffold-check: ## Generate and compile clean-room minimal and UI Arc applications
 	@echo "$(GREEN)Checking arc new outside the workspace...$(NC)"
 	bash scripts/check-arc-scaffold.sh
@@ -180,7 +188,7 @@ benthos-lint: benthos-config-check ## Lint Benthos pipeline config
 		exit 1; \
 	fi
 
-docs-check: ## Verify canonical documentation matches the current release and routing implementation
+docs-check: crates-check ## Verify canonical documentation matches the current release and routing implementation
 
 	@echo "$(GREEN)Checking documentation freshness...$(NC)"
 	bash scripts/check-documentation-freshness.sh

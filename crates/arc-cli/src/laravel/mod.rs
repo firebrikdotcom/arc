@@ -85,9 +85,9 @@ fn dependencies(manifest: &DocumentMut) -> Option<&dyn TableLike> {
 mod tests {
     use super::*;
 
-    /// `arc laravel install` writes the version `arc-laravel` needs, and both ship together.
+    /// `arc laravel install` writes the Laravel version `arc-laravel` needs.
     #[test]
-    fn versions_match_the_arc_laravel_crate() {
+    fn laravel_version_matches_the_arc_laravel_crate() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../arc-laravel/Cargo.toml");
         let manifest: DocumentMut = fs::read_to_string(path).unwrap().parse().unwrap();
         for name in ["laravel-rust", "laravel-core"] {
@@ -97,9 +97,5 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(
-            manifest["package"]["version"].as_str(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
     }
 }

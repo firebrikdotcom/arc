@@ -1,6 +1,6 @@
 [package]
 name = "arc-es-sqlite"
-version.workspace = true
+version = "0.13.1"
 edition.workspace = true
 authors.workspace = true
 description = "SQLite EventStore implementation for arc event sourcing"

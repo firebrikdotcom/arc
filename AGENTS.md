@@ -2,6 +2,7 @@
 
 ## Feedback Log
 
+- **Arc crates must be publishable separately, not all at once.** (2026-12-23) Each crate has its own version; bump, check and publish with `scripts/crates.py` as described in `docs/publishing-crates.md`.
 - **Keep deployment audit policy open while technical Phase 2 proceeds.** (2026-10-23) Prepare a document that structures the owner conversation about deployment audit policy; do not invent defaults or mark approval. Continue the technical Phase 2 fixes while that decision remains pending.
 
 - **Documentation and roadmap must identify v0.8.6 as released, and describe Benthos routing/generation as implemented and tested; CI must prevent this documentation drift.** (2026-09-08)
@@ -65,6 +66,8 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 - `config/benthos/`: Benthos (Redpanda Connect) routing pipeline(s) that consume `events.>`.
 - `config/handlers/`: event-handler manifests (planned) compiled into Benthos pipelines.
 - `migrations/`: Diesel SQL migrations.
+- `scripts/crates.py`: versions and releases of the published crates.
+- `crates/arc-cli/arc-versions.toml`: the Arc crate versions the CLI writes into projects.
 - `docs/`: canonical user-facing documentation rendered by Docsify. Every user-visible
   framework, CLI, plugin, configuration, setup, or workflow change must update this docs set.
 - `AGENTS.md`: operational rules for agents; retain and update alongside architectural changes.
@@ -95,6 +98,8 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 - Lint: `make lint`
 - Format: `make format`
 - Upgradeability drift guard: `make doctor` (alias: `make arc-check`)
+- Crate release state: `make crates-status`
+- Crate version consistency: `make crates-check`
 - Frontend build: `make frontend-build`
 
 `make test` and `make lint` should match CI-level workspace/all-features coverage.

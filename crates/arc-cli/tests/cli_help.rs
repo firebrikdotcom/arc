@@ -471,9 +471,15 @@ fn laravel_install_changes_an_app_once_and_refuses_other_versions() {
     let installed = install();
     assert!(installed.status.success(), "{installed:?}");
     let manifest = fs::read_to_string(sandbox.work.join("Cargo.toml")).unwrap();
-    let version = env!("CARGO_PKG_VERSION");
-    assert!(manifest.contains(&format!("arc-core = \"{version}\"\n")));
-    assert!(manifest.contains(&format!("arc-laravel = \"{version}\"\n")));
+    // The written versions are the CLI's table, not the CLI's own version.
+    let versions = include_str!("../arc-versions.toml");
+    for name in ["arc-core", "arc-laravel"] {
+        let entry = versions
+            .lines()
+            .find(|line| line.starts_with(&format!("{name} = ")))
+            .unwrap();
+        assert!(manifest.contains(&format!("{entry}\n")), "{manifest}");
+    }
     assert!(manifest.contains("version = \"=0.4.0\""));
 
     let after = snapshot(&sandbox.work);
