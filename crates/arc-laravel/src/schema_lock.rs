@@ -57,7 +57,7 @@ mod postgres {
     use std::time::{Duration, Instant};
 
     use laravel::config::database::{ConnectionConfig, Database, Endpoint, Source};
-    use laravel::db::{Connection, DatabaseManager};
+    use laravel::db::{AssertSqlSafe, Connection, DatabaseManager};
 
     use super::{SCHEMA_LOCK, SCHEMA_LOCK_TIMEOUT_ENV};
     use crate::sql;
@@ -71,11 +71,19 @@ mod postgres {
     /// The longest query text a warning or error quotes, in characters.
     const QUERY_PREVIEW_CHARS: usize = 200;
 
+    /// The session the lock is taken on, and the [`sql::PG_IDENTITY`] it must be on.
+    struct LockSession {
+        connection: Connection,
+        expected: String,
+    }
+
     /// A session of the database `connection` writes to, beside `connection`'s pools: an
     /// unregistered connection of its own whose pool holds one physical connection, never
     /// closed for being idle or old, so every query of the lock holder runs in the same
-    /// PostgreSQL session. Whatever happens to its holder (an error, or a cancelled future that
-    /// drops it), dropping the last handle closes that session, which releases the lock.
+    /// PostgreSQL session until that connection breaks: Laravel then runs the query again on a
+    /// new one, possibly on another server, so [`try_lock`] checks the server again. Whatever
+    /// happens to its holder (an error, or a cancelled future that drops it), dropping the last
+    /// handle closes that session, which releases the lock.
     ///
     /// Since 0.3, Laravel for Rust has no detachable pooled connection, which this used before
     /// (it came with `sqlx`); an unregistered connection is its own way to get a dedicated
@@ -92,7 +100,7 @@ mod postgres {
     /// [`sql::PG_IDENTITY`] (database, schema, server address and port), and not in recovery.
     /// A name alone isn't enough: the source can be a hot standby of the write endpoint with the
     /// same database name, where `pg_try_advisory_lock` succeeds and excludes nothing.
-    async fn session(connection: &Connection) -> laravel::Result<Connection> {
+    async fn session(connection: &Connection) -> laravel::Result<LockSession> {
         let app = connection.clone().outside_transaction();
         let database = current_database(&app).await?;
         let expected = identity(&app).await?;
@@ -116,7 +124,12 @@ mod postgres {
                 Err(error) => Err(format!("an error ({error})")),
             };
             match verdict {
-                Ok(()) => return Ok(session),
+                Ok(()) => {
+                    return Ok(LockSession {
+                        connection: session,
+                        expected,
+                    });
+                }
                 Err(reason) => {
                     if index < last {
                         tracing::debug!(
@@ -271,14 +284,31 @@ mod postgres {
         encoded
     }
 
-    async fn try_lock(session: &Connection) -> laravel::Result<bool> {
-        Ok(session
-            .query("SELECT pg_try_advisory_lock($1)")
+    /// Try the lock, reading the server's identity in the same statement: the session may have
+    /// reconnected to another server since [`session`] checked it. The error drops the session,
+    /// and with it a lock taken there.
+    async fn try_lock(session: &LockSession) -> laravel::Result<bool> {
+        let row = session
+            .connection
+            .query(AssertSqlSafe(format!(
+                "SELECT ({}) AS identity, pg_is_in_recovery() AS in_recovery, \
+                 pg_try_advisory_lock($1) AS locked",
+                sql::PG_IDENTITY
+            )))
             .bind(SCHEMA_LOCK)
             .use_write_connection()
-            .scalar::<bool>()
+            .select_one()
             .await?
-            .unwrap_or(false))
+            .ok_or_else(|| laravel::Error::msg("PostgreSQL returned no lock attempt"))?;
+        let identity: String = row.try_get("identity")?;
+        accept(&session.expected, &identity, row.try_get("in_recovery")?).map_err(|reason| {
+            laravel::Error::msg(format!(
+                "the session for Arc's event store schema lock reconnected to {reason}, not to \
+                 {}, which the application writes to",
+                describe(&session.expected)
+            ))
+        })?;
+        row.try_get("locked")
     }
 
     /// Release the lock and close `session`, which ends its PostgreSQL session; when the
@@ -395,12 +425,12 @@ mod postgres {
         let session = session(connection).await?;
         acquire(&session, timeout, POLL_INTERVAL, WARN_INTERVAL).await?;
         let result = work().await;
-        release(session).await;
+        release(session.connection).await;
         result
     }
 
     async fn acquire(
-        session: &Connection,
+        session: &LockSession,
         timeout: Option<Duration>,
         poll_interval: Duration,
         warn_interval: Duration,
@@ -415,7 +445,7 @@ mod postgres {
             if let Some(limit) = timeout
                 && waited >= limit
             {
-                let holder = match lock_holder(session).await {
+                let holder = match lock_holder(&session.connection).await {
                     // The holder let go after the last attempt: one more try.
                     Ok(None) if try_lock(session).await? => return Ok(()),
                     Ok(None) => "an unknown session (it changed during the lookup)".to_owned(),
@@ -436,7 +466,7 @@ mod postgres {
                 while next_warning <= waited {
                     next_warning += warn_interval;
                 }
-                let holder = match lock_holder(session).await {
+                let holder = match lock_holder(&session.connection).await {
                     Ok(Some(holder)) => holder,
                     Ok(None) => "no session (the holder released the lock or ended since the \
                                  last attempt)"
@@ -462,11 +492,11 @@ mod postgres {
     ) -> laravel::Result<Option<T>> {
         let session = session(connection).await?;
         if !try_lock(&session).await? {
-            session.close().await;
+            session.connection.close().await;
             return Ok(None);
         }
         let result = work().await;
-        release(session).await;
+        release(session.connection).await;
         result.map(Some)
     }
 

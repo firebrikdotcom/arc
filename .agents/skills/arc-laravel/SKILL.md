@@ -1,6 +1,6 @@
 ---
 name: arc-laravel
-description: Use Arc event sourcing inside a Laravel for Rust (laravel-rust 0.4.0) application through the arc-laravel crate - wiring ArcServiceProvider, building a CommandBus, dispatching commands and writing Laravel models in one db::transaction, and reacting to ArcEventDispatched (after the response) or ArcEventCommitted (before it) in #[listener]s. Use when adding or changing event-sourced operations in a Laravel for Rust app, or when working on crates/arc-laravel itself.
+description: Use Arc event sourcing inside a Laravel for Rust (laravel-rust 0.7.0) application through the arc-laravel crate - wiring ArcServiceProvider, building a CommandBus, dispatching commands and writing Laravel models in one db::transaction, and reacting to ArcEventDispatched (after the response) or ArcEventCommitted (before it) in #[listener]s. Use when adding or changing event-sourced operations in a Laravel for Rust app, or when working on crates/arc-laravel itself.
 ---
 
 # arc-laravel
@@ -49,11 +49,14 @@ Laravel.
   models as projections. Migrate it with `migrate --database=<name>`.
 - Aggregates derive `Serialize` + `Deserialize`; the command bus snapshots every 5 events (Arc's
   default policy) in the append's transaction. Bump the aggregate's `SNAPSHOT_REVISION` whenever `apply` or its fields change.
-- Laravel for Rust 0.4 begins SQLite transactions with `BEGIN IMMEDIATE` (the write lock is
+- Laravel for Rust begins SQLite transactions with `BEGIN IMMEDIATE` (the write lock is
   taken first, so reading before writing is safe); under concurrent writers a transaction can
   still meet a busy database as it begins: retry the whole transaction when
   `arc_laravel::is_retryable(&error)`, or use `arc_laravel::transaction`, which does. A
   transaction that only reads takes the lock too: keep them short.
+- After a lost connection Laravel runs a query again when it is outside a transaction, writes
+  included. Arc's appends are never run again; put your own writes in a transaction or guard them
+  with a unique index.
 - SQLite files open in WAL mode with `synchronous = NORMAL`: a power loss can lose recently
   committed events. Put `synchronous=full` in the URL when they must survive one.
 - Delivery is at least once: make Arc handlers and Laravel listeners idempotent. Publication is

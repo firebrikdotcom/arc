@@ -419,7 +419,7 @@ Run from the root of an application created by `arc new`.
 fn laravel_install_changes_an_app_once_and_refuses_other_versions() {
     let sandbox = Sandbox::new();
     let manifest = "[package]\nname = \"app\"\n\n[dependencies]\n\
-                    laravel-rust = { version = \"0.5\", features = [\"database-sqlite\"] }\n";
+                    laravel-rust = { version = \"0.4\", features = [\"database-sqlite\"] }\n";
     fs::create_dir(sandbox.work.join("src")).unwrap();
     fs::write(sandbox.work.join("Cargo.toml"), manifest).unwrap();
     fs::write(
@@ -441,13 +441,13 @@ fn laravel_install_changes_an_app_once_and_refuses_other_versions() {
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.starts_with("error: this app requires laravel-rust 0.5"));
+    assert!(stderr.starts_with("error: this app requires laravel-rust 0.4"));
     assert!(stderr.contains("Nothing was changed."), "{stderr}");
     assert!(snapshot(&sandbox.work) == before);
 
     fs::write(
         sandbox.work.join("Cargo.toml"),
-        manifest.replace("0.5", "0.4"),
+        manifest.replace("0.4", "0.7"),
     )
     .unwrap();
     let installed = install();
@@ -462,7 +462,7 @@ fn laravel_install_changes_an_app_once_and_refuses_other_versions() {
             .unwrap();
         assert!(manifest.contains(&format!("{entry}\n")), "{manifest}");
     }
-    assert!(manifest.contains("version = \"=0.4.0\""));
+    assert!(manifest.contains("version = \"=0.7.0\""));
 
     let after = snapshot(&sandbox.work);
     let again = install();

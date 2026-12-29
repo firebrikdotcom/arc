@@ -124,6 +124,14 @@ ACCESS EXCLUSIVE lock that blocks reads and writes while the new unique index
 builds, so appends keep going only on databases already at 0.6 or later; see
 [Postgres setup](postgres-setup.md#locks-and-index-builds-during-initialize_schema).
 
+### arc-laravel 0.13 → 0.14 (Laravel for Rust 0.7.0): breaking changes
+
+**Only applications that use `arc-laravel` are affected.** `arc-laravel` 0.14 requires Laravel for
+Rust 0.7.0 (`laravel-rust = "=0.7.0"`) and no longer runs on 0.4.0. Arc's tables, settings and Rust
+API do not change, and `arc-core` stays on 0.13. Laravel itself changed: your own writes outside a
+transaction can now run twice after a lost connection. Follow the steps in
+[Moving from Laravel for Rust 0.4](laravel.md#moving-from-laravel-for-rust-04).
+
 ### 0.12 → 0.13 (arc-laravel on Laravel for Rust 0.4.0) — breaking changes
 
 **If your application does not use `arc-laravel`, only the version numbers change.** Bump them

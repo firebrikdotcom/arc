@@ -9,9 +9,9 @@ connection picks the backend at run time; its feature must be on (`cargo build
 --no-default-features --features postgres` builds a PostgreSQL-only store). MySQL and MariaDB
 are refused at boot.
 
-Pinned to `laravel-rust = "=0.4.0"` (edition 2024, Rust 1.99); your app must require the same
-version. Moving an app from Laravel for Rust 0.2: see "Moving from Laravel for Rust 0.2" in the
-guide.
+Pinned to `laravel-rust = "=0.7.0"` (edition 2024, Rust 1.99); your app must require the same
+version. Moving an app from Laravel for Rust 0.4 or 0.2: see "Moving from Laravel for Rust" in
+the guide.
 
 ## What it provides
 
@@ -54,7 +54,7 @@ Application::configure()
 - Keep the store on the connection your `db::transaction` uses; on another one it refuses to
   work inside the transaction rather than commit on its own. `ARC_SEPARATE_DATABASE=true`
   opts into a database of its own, giving up atomicity with your models.
-- **SQLite durability.** Laravel for Rust 0.4 opens SQLite files in WAL mode with
+- **SQLite durability.** Laravel for Rust opens SQLite files in WAL mode with
   `synchronous = NORMAL`, so a power loss can lose recently committed events. Add
   `synchronous=full` to the database URL to keep them; see "SQLite files: WAL and durability" in
   the guide.

@@ -13,7 +13,7 @@ pub use install::install;
 
 /// The `laravel-rust` version `arc-laravel` is pinned to. A test compares it with
 /// `crates/arc-laravel/Cargo.toml`.
-pub const LARAVEL_VERSION: &str = "0.4.0";
+pub const LARAVEL_VERSION: &str = "0.7.0";
 
 /// A Laravel for Rust application, found by its `Cargo.toml`.
 ///
