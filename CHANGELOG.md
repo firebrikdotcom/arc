@@ -1,5 +1,21 @@
 # Changelog
 
+Each crate has its own version. Entries up to 0.13.1 cover all crates; later ones name theirs.
+
+## Unreleased
+
+### Changed
+
+- **Arc crates are versioned and published independently.** A compatible release of one crate no
+  longer moves the others. `scripts/crates.py` bumps, checks and publishes them; see
+  [Publishing Arc Crates](docs/publishing-crates.md).
+- `arc new`, `arc plugin add` and `arc laravel install` write a version per Arc crate instead of the CLI's
+  own version. `arc console` takes `arc-auth-core` from the application's lockfile.
+- `arc plugin add` refuses an application whose `arc-*` crates are on another release line than the
+  plugins it installs, instead of installing a second copy of `arc-web`.
+- The Release workflow no longer has its unused job that ran `cargo publish` for the whole
+  workspace; crates are uploaded with `scripts/crates.py`.
+
 ## 0.13.1 - 2026-12-23
 
 A compatible release: no application needs changes. All fourteen crates and `arc-laravel` move

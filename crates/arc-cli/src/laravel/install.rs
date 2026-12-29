@@ -12,6 +12,7 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
 use super::source::{code_only, find_all};
 use super::{dependencies, LaravelApp, LARAVEL_VERSION};
 use crate::resource::{atomic_write, GeneratedFile};
+use crate::versions::{arc_version, is_supported, without_operator};
 
 const MANIFEST: &str = "Cargo.toml";
 const APP: &str = "src/app.rs";
@@ -310,16 +311,8 @@ fn check_laravel(entry: &Item) -> Result<bool, String> {
          cd my-app\n    cp .env.example .env\n    laravel key:generate\n    \
          arc laravel install\n\n\
          To keep this app, first make it build and run on laravel-rust {LARAVEL_VERSION}.",
-        env!("CARGO_PKG_VERSION")
+        arc_version("arc-laravel")
     ))
-}
-
-fn without_operator(version: &str) -> &str {
-    let version = version.trim();
-    version
-        .strip_prefix(['^', '~', '='])
-        .unwrap_or(version)
-        .trim_start()
 }
 
 fn features(entry: &Item) -> Vec<&str> {
@@ -353,7 +346,7 @@ fn arc_entry(package: &str, backends: Option<Backends>) -> Value {
     let mut table = InlineTable::new();
     match std::env::var("ARC_CLI_TEST_LOCAL_ROOT") {
         Ok(root) => table.insert("path", format!("{root}/crates/{package}").into()),
-        Err(_) => table.insert("version", env!("CARGO_PKG_VERSION").into()),
+        Err(_) => table.insert("version", arc_version(package).into()),
     };
     if let Some(backends) = backends.filter(|backends| backends.postgres) {
         // `sqlite` is arc-laravel's default feature.
@@ -389,7 +382,7 @@ fn check_arc_entry(
                 "optional",
             ];
             elsewhere.iter().all(|key| value(key).is_none())
-                && version_of(existing).is_some_and(is_this_release)
+                && version_of(existing).is_some_and(|version| is_supported(name, version))
         }
     };
     let enabled = features(existing);
@@ -404,22 +397,6 @@ fn check_arc_entry(
         "{name} is already in Cargo.toml, but not as this command would add it. Change it to:\n\n    \
          {name} = {wanted}"
     ))
-}
-
-/// Whether a requirement names this CLI's minor release: `0.13` or `0.13.N`.
-fn is_this_release(version: &str) -> bool {
-    let minor = concat!(
-        env!("CARGO_PKG_VERSION_MAJOR"),
-        ".",
-        env!("CARGO_PKG_VERSION_MINOR")
-    );
-    match without_operator(version).strip_prefix(minor) {
-        Some("") => true,
-        Some(rest) => rest
-            .strip_prefix('.')
-            .is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit())),
-        None => false,
-    }
 }
 
 // src/app.rs

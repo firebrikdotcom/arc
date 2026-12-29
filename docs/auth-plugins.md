@@ -23,6 +23,14 @@ The bundles are idempotent and may be combined:
 
 Individual capability names also work with `arc plugin add`.
 
+`arc plugin add` writes the plugin versions your CLI was tested with. Your application's `arc-*`
+crates must be on the same release line (for example `0.13`) as the ones the CLI installs; otherwise
+the command stops without changing files. Upgrade the application first if it is older, or the CLI
+if that is older. To keep the application's version, install an older CLI with
+`cargo install arc-web-cli --version X.Y.Z --locked`. Up to 0.13.1 the CLI has the same version as
+the crates it installs; later releases list them in `arc-versions.toml`, shown at
+`https://docs.rs/crate/arc-web-cli/X.Y.Z/source/arc-versions.toml`.
+
 On an empty identity database, interactive `make setup` prompts for the first administrator's name,
 email, and password. For noninteractive setup, provide `ARC_SETUP_ADMIN_NAME`,
 `ARC_SETUP_ADMIN_EMAIL`, and `ARC_SETUP_ADMIN_PASSWORD`.

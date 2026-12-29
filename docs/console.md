@@ -244,10 +244,10 @@ configuration and history are used unchanged.
   backend pin as the application and panic with its message on a
   `DATABASE_URL`/`DATABASE_DRIVER` that names the other backend, before
   connecting.
-- The console is generated against the CLI's Arc version. A 0.10.0 `arc console` needs the
-  application's `arc-web` at 0.10.0 (its helpers use `DatabaseConfig::from_env_pinned`, new in
-  0.10.0): in an application created by an earlier CLI, run `cargo update -p arc-web` (or raise
-  the `arc-web` version in `Cargo.toml`) before `arc console`.
+- The console is generated for the `arc-web` version the CLI was tested with (the one `arc new`
+  writes). Its helpers use `DatabaseConfig::from_env_pinned`, so the application needs `arc-web`
+  0.10.0 or later: in an application created by an earlier CLI, run `cargo update -p arc-web` (or
+  raise the `arc-web` version in `Cargo.toml`) before `arc console`.
 - `arc console` is tested on Linux only. On Windows it does not link the
   application's top-level files into the prelude, so modules that read them at
   compile time (for example with `include_str!`) may be skipped.

@@ -4,14 +4,18 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+# Each crate has its own version; crates that are not selected come from crates.io.
+version_of() { python3 scripts/crates.py version "$1"; }
+# What a crate requires of a sibling: always resolvable, even when the sibling's source is newer.
+requirement() { python3 scripts/crates.py requirement "$1" "$2"; }
 if (($#)); then
     crates=("$@")
 else
-    crates=(arc-core arc-auth-core arc-es-sqlite arc-es-postgres arc-es-nats arc-stack arc-ffi arc-web arc-auth-db arc-auth-session arc-auth-jwt arc-auth-admin arc-auth-rbac arc-web-cli)
+    # arc-laravel is outside the workspace: `cargo publish --dry-run` in its directory checks it.
+    mapfile -t crates < <(python3 scripts/crates.py order | grep -vx arc-laravel)
 fi
 
-# Package the release together so Cargo can resolve unpublished workspace versions.
+# Package the selection together so Cargo can resolve versions that are not published yet.
 package_args=()
 for crate in "${crates[@]}"; do
     package_args+=(-p "$crate")
@@ -20,7 +24,7 @@ cargo package --allow-dirty --no-verify "${package_args[@]}"
 
 package_overrides=()
 for crate in "${crates[@]}"; do
-
+    version="$(version_of "$crate")"
     package_dir="$repo_root/target/package/${crate}-${version}"
     package_archive="$repo_root/target/package/${crate}-${version}.crate"
     if [[ ! -f "$package_archive" ]]; then
@@ -48,7 +52,7 @@ done
 export CARGO_TARGET_DIR="$repo_root/target/publish-check"
 
 for crate in "${crates[@]}"; do
-    package_dir="$repo_root/target/package/${crate}-${version}"
+    package_dir="$repo_root/target/package/${crate}-$(version_of "$crate")"
     echo "Compiling packaged ${crate} tests..."
     cargo test --manifest-path "$package_dir/Cargo.toml" "${package_overrides[@]}" --all-features --no-run
 done
@@ -63,7 +67,7 @@ name = "arc-stack-package-consumer"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-arc-stack = { path = "$repo_root/target/package/arc-stack-${version}" }
+arc-stack = { path = "$repo_root/target/package/arc-stack-$(version_of arc-stack)" }
 EOF
     echo 'fn main() { let _ = arc_stack::config::DatabaseDriver::Sqlite; }' >"$consumer_dir/src/main.rs"
     cargo check --manifest-path "$consumer_dir/Cargo.toml" "${package_overrides[@]}"
@@ -84,16 +88,17 @@ if [[ " ${crates[*]} " =~ " arc-ffi " ]]; then
     cp -R crates/arc-ffi/tests/fixtures/native-app "$consumer_dir/native-app"
     mkdir -p "$consumer_dir/support"
     cp crates/arc-ffi/tests/support/mod.rs "$consumer_dir/support/"
-    python3 - "$consumer_dir/native-app" "$repo_root/target/package" "$version" <<'PYTHON'
+    python3 - "$consumer_dir/native-app" \
+        "=$(version_of arc-ffi)" "$(requirement arc-ffi arc-core)" "$(requirement arc-ffi arc-stack)" <<'PYTHON'
 from pathlib import Path
 import sys
-root, packages, version = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+root, ffi, core, stack = Path(sys.argv[1]), *sys.argv[2:]
 p = root / "Cargo.toml"
 s = p.read_text()
-for crate, old in [("arc-ffi", "../../.."), ("arc-core", "../../../../arc-core"), ("arc-stack", "../../../../arc-stack")]:
+for version, old in [(ffi, "../../.."), (core, "../../../../arc-core"), (stack, "../../../../arc-stack")]:
     # Registry version: this run's patch.crates-io overrides apply to crates packaged now;
     # crates already published resolve from crates.io, so one copy of each crate is used.
-    s = s.replace(f'path = "{old}"', f'version = "={version}"')
+    s = s.replace(f'path = "{old}"', f'version = "{version}"')
 p.write_text(s)
 p = root / "src/lib.rs"
 p.write_text(p.read_text().replace('../../../support/mod.rs', '../../support/mod.rs'))
@@ -124,9 +129,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-arc-web = { path = "$repo_root/target/package/arc-web-${version}", features = ["nats", "postgres"] }
-arc-stack = "${version}"
-arc-core = "${version}"
+arc-web = { path = "$repo_root/target/package/arc-web-$(version_of arc-web)", features = ["nats", "postgres"] }
+arc-stack = "$(requirement arc-web arc-stack)"
+arc-core = "$(requirement arc-web arc-core)"
 EOF
 
 cat >"$consumer_dir/src/main.rs" <<'EOF'

@@ -1,0 +1,14 @@
+# The Arc versions this CLI writes into the projects it generates or edits. Each is a published
+# version that generated code is tested with; Cargo picks up later compatible releases by itself.
+# `scripts/crates.py bump` updates this file when it bumps arc-web-cli.
+arc-auth-admin = "0.13.1"
+arc-auth-core = "0.13.1"
+arc-auth-db = "0.13.1"
+arc-auth-jwt = "0.13.1"
+arc-auth-rbac = "0.13.1"
+arc-auth-session = "0.13.1"
+arc-core = "0.13.1"
+arc-ffi = "0.13.1"
+arc-laravel = "0.13.1"
+arc-stack = "0.13.1"
+arc-web = "0.13.1"

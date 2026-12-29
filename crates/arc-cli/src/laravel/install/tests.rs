@@ -4,7 +4,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+fn core() -> &'static str {
+    arc_version("arc-core")
+}
+
+fn laravel() -> &'static str {
+    arc_version("arc-laravel")
+}
 
 /// The shape of Laravel's v0.4.0 starter.
 const STARTER_MANIFEST: &str = r#"[package]
@@ -127,8 +133,10 @@ fn installs_into_the_starter() {
         .replace(
             "# logs\n",
             &format!(
-                "# logs\narc-core = \"{VERSION}\"\narc-laravel = {{ version = \"{VERSION}\", \
-                 default-features = false, features = [\"postgres\"] }}\n"
+                "# logs\narc-core = \"{}\"\narc-laravel = {{ version = \"{}\", \
+                 default-features = false, features = [\"postgres\"] }}\n",
+                core(),
+                laravel()
             ),
         );
     assert_eq!(app.read(MANIFEST), expected);
@@ -164,11 +172,12 @@ fn installs_into_the_starter() {
 
 #[test]
 fn keeps_every_supported_form_of_the_laravel_entry() {
-    let sqlite = format!("arc-laravel = \"{VERSION}\"");
+    let version = laravel();
+    let sqlite = format!("arc-laravel = \"{version}\"");
     let postgres = format!(
-        "arc-laravel = {{ version = \"{VERSION}\", default-features = false, features = [\"postgres\"] }}"
+        "arc-laravel = {{ version = \"{version}\", default-features = false, features = [\"postgres\"] }}"
     );
-    let both = format!("arc-laravel = {{ version = \"{VERSION}\", features = [\"postgres\"] }}");
+    let both = format!("arc-laravel = {{ version = \"{version}\", features = [\"postgres\"] }}");
     for (entry, pinned, arc) in [
         (
             r#"laravel-rust = { version = "0.4.0", features = ["database-sqlite"] } # keep"#,
@@ -222,8 +231,8 @@ fn edits_a_dependency_written_as_its_own_table() {
             dependencies["laravel-rust"]["version"].as_str(),
             Some("=0.4.0")
         );
-        assert_eq!(dependencies["arc-core"].as_str(), Some(VERSION));
-        assert_eq!(dependencies["arc-laravel"].as_str(), Some(VERSION));
+        assert_eq!(dependencies["arc-core"].as_str(), Some(core()));
+        assert_eq!(dependencies["arc-laravel"].as_str(), Some(laravel()));
         assert!(app.read(MANIFEST).contains("# laravel"));
     }
 }
@@ -322,11 +331,12 @@ fn refuses_a_directory_that_is_not_a_laravel_app() {
 
 #[test]
 fn keeps_matching_arc_entries_and_refuses_others() {
-    let (major_minor, _) = VERSION.rsplit_once('.').unwrap();
+    let (major_minor, _) = core().rsplit_once('.').unwrap();
+    let (laravel_minor, _) = laravel().rsplit_once('.').unwrap();
     for entry in [
         format!("arc-core = \"{major_minor}\"\n"),
-        format!("arc-core = \"={VERSION}\"\n"),
-        format!("arc-laravel = {{ version = \"{major_minor}\", features = [\"postgres\"] }}\n"),
+        format!("arc-core = \"={}\"\n", core()),
+        format!("arc-laravel = {{ version = \"{laravel_minor}\", features = [\"postgres\"] }}\n"),
     ] {
         let app = TempApp::new();
         let manifest = STARTER_MANIFEST.replace("tracing =", &format!("{entry}tracing ="));
@@ -342,7 +352,7 @@ fn keeps_matching_arc_entries_and_refuses_others() {
             "arc-core",
         ),
         // Built for SQLite only, in a PostgreSQL app.
-        (format!("arc-laravel = \"{VERSION}\"\n"), "arc-laravel"),
+        (format!("arc-laravel = \"{}\"\n", laravel()), "arc-laravel"),
     ] {
         let app = TempApp::new();
         let manifest = STARTER_MANIFEST.replace("tracing =", &format!("{entry}tracing ="));

@@ -3,8 +3,7 @@
 This guide creates a native Android application that uses Arc through UniFFI.
 It does not add a web server or copy the Android prototype into your project.
 The generated project depends on the published `arc-core`, `arc-stack`, and
-`arc-ffi` crates, pinned to the same version as your `arc` CLI (0.9.0,
-published to crates.io).
+`arc-ffi` crates, pinned to the versions your `arc` CLI was tested with.
 
 ## Before you start
 
@@ -16,9 +15,15 @@ checks these tools without installing anything or downloading packages. It
 reports missing items and gives the relevant installation command. A running
 emulator is needed for emulator tests, not for generating the project.
 
-The generated `rust/Cargo.toml` pins each direct Arc crate to the CLI's exact
-version, for example `arc-ffi = { version = "=0.9.0" }`, so upgrading Arc in an
-existing project is a deliberate edit of those three lines.
+The generated `rust/Cargo.toml` pins each direct Arc crate to an exact version, so
+upgrading Arc in an existing project is a deliberate edit of those three lines.
+`cargo update` does not move them. Change all three to the versions a current CLI writes: run
+`arc new` with `--android` in a temporary directory and copy the three lines from its
+`rust/Cargo.toml`. Each crate has its own version, for example:
+
+```toml
+arc-ffi = { version = "=0.13.1" }
+```
 
 ## Create, build, and test
 
@@ -27,7 +32,7 @@ project. The build and emulator steps were verified with JDK 21, NDK 27, and the
 `emulator-5580` Medium_Phone_API_36.1 virtual device.
 
 ```bash
-cargo install arc-web-cli --version 0.9.0 --locked
+cargo install arc-web-cli --locked
 arc doctor --android
 arc new smoke-notes --android --no-git
 cd smoke-notes

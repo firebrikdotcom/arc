@@ -20,9 +20,7 @@ authored-vs-generated split into a whole-framework ownership contract, and attac
 policy and upgrade path that make "upgrade without starting from scratch" a stated guarantee
 instead of a hope.
 
-The published reusable crates share the workspace version (latest published
-0.8.11). Source now also includes the unpublished 0.9.0 candidates `arc-stack`
-and `arc-ffi`. `arc-stack` owns headless event-sourced stack assembly; `arc-web`
+The published reusable crates are listed in [Published Packages](../packages.md). `arc-stack` owns headless event-sourced stack assembly; `arc-web`
 is the web adapter and preserves its prior stack/config paths as re-exports;
 `arc-ffi` supplies native adapter infrastructure. `arc-app` (package `arc`) is
 the thin user-owned web application template.
@@ -92,7 +90,7 @@ template. The reusable source additions remain unpublished pending an
 authorized 0.9.0 release. The Android app migration to `arc-stack` + `arc-ffi`
 is separate follow-up work:
 
-- Publish the `arc-stack` → `arc-web` and `arc-ffi` additions only in an authorized, validated lockstep release.
+- Publish the `arc-stack` → `arc-web` and `arc-ffi` additions only in an authorized, validated release.
 - Ship an `arc new` CLI (or equivalent) so apps start from a thin template instead of
   clone-and-edit of this monorepo.
 
@@ -105,9 +103,15 @@ boundary (Arc-owned runtime trees must not reappear under `crates/arc-app/src`).
 
 ### 3. SemVer and public API policy
 
-**Versioning strategy.** All `arc-*` crates version in **lockstep** with the workspace version
-through `0.x` (simplest to reason about pre-1.0; adapter crates pin `arc-core` by exact version).
-Independent versioning is deferred until `1.0`.
+**Versioning strategy.** Each `arc-*` crate has its **own version** and is released on its own
+(since 2026-12-24; before that, all crates moved in lockstep and this was deferred until `1.0`).
+A crate requires, with a caret requirement, the sibling versions it was tested with. A breaking
+release of a crate comes with a breaking release of every crate that depends on it, so one
+compatible set always exists. `scripts/crates.py` applies and checks these rules.
+Contracts that belong to no single crate (the handler manifest schema and its generator, the
+envelope Benthos delivers, root `migrations/`) follow the `vX.Y.Z` release of `arc-web-cli`: a break
+there is a breaking CLI release. In the upgrade promise above, "Arc `x.y`" means a set of `arc-*`
+crates that work together, as listed in [Published Packages](../packages.md).
 
 **Pre-1.0 SemVer rules.**
 
@@ -151,7 +155,7 @@ structs: `event_type` payloads add fields, never repurpose them.
 The supported upgrade procedure for a user application, per release:
 
 1. **Read the release notes** — every breaking change ships with a migration note.
-2. **Bump the `arc-*` dependency versions** in the app's `Cargo.toml` (lockstep: one version).
+2. **Bump the `arc-*` dependency versions** in the app's `Cargo.toml` (each crate has its own; on a breaking release move them together).
 3. **Run shipped migrations** — `make migrate`. Framework schema changes are always new
    migrations; Postgres self-initializes via `build_stores`.
 4. **Regenerate machine-owned files** — `make benthos-config` (and `make frontend-build` where
@@ -191,8 +195,8 @@ normative contract it implements.
 
 ### Negative / costs
 
-- Lockstep versioning forces version bumps on crates with no changes; accepted as the pre-1.0
-  simplicity trade-off.
+- With independent versions there is no single "Arc version": applications and bug reports name
+  crate versions. Accepted so that a fix in one crate does not republish the others.
 - Until `arc-web` is published and `arc new` ships, many apps still consume Arc as a monorepo
   clone; the ownership boundary is enforceable in-tree (`make doctor`) but the end-user install
   path is not yet package-only.
@@ -206,7 +210,7 @@ normative contract it implements.
 
 ## Follow-ups
 
-- Publish `arc-web` under the same lockstep SemVer policy as the other `arc-*` crates.
+- Publish `arc-web` under the same SemVer policy as the other `arc-*` crates.
 - Ship `arc new` (or equivalent) so applications start as thin templates depending on versioned
   crates rather than clone-and-edit of this monorepo.
 - Add banner + freshness checks for `crates/arc-app/src/schema.rs` and `dist/` (Benthos generated
