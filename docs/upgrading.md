@@ -50,8 +50,9 @@ source:
 ## Upgrade procedure
 
 1. **Bump the framework crates** in `crates/arc-app/Cargo.toml` (and the
-   workspace) to the new version. Arc releases the `arc-*` crates in lockstep,
-   so move them together.
+   workspace) to the new versions. Each `arc-*` crate has
+   its own version ([Published Packages](packages.md)). On a breaking release, move every
+   `arc-*` crate your application names together.
    ```bash
    cargo update -p arc-web -p arc-stack -p arc-ffi -p arc-core -p arc-es-sqlite
    ```
@@ -604,8 +605,8 @@ projector version bumps and catches up events Benthos dead-lettered.
   `EventStore`, `ReadModelStore` and `Projection` implementations compile
   unchanged and keep clear-and-replay (no checkpoints).
 
-- **SemVer:** `0.x` releases move in lockstep. A patch bump is compatible; a
-  minor bump may break the public API surface defined in ADR 0002.
+- **SemVer:** each crate has its own version (up to 0.13.1 they moved in lockstep).
+  Before 1.0 a patch bump is compatible; a minor bump may break the public API surface defined in ADR 0002.
 - **Event envelopes** evolve additively within an `envelope_version`.
 - **Handler manifests** reject unknown keys at generation time, so a manifest
   that references a removed capability fails fast at `make benthos-config`.

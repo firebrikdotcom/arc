@@ -28,10 +28,9 @@ To send offline work to a server, see [Sending offline work](docs/offline-queue.
 
 It uses Actix Web, Tera, SQLite or Postgres, NATS JetStream, and Benthos. Browser routes use cookie sessions; API routes use JWT bearer authentication.
 
-Version **0.13.1** is published across all fourteen Arc crates, plus `arc-laravel`; see the
-[package guide](docs/packages.md) and [changelog](CHANGELOG.md). It adds
-`arc laravel install` and breaks nothing. Coming from 0.12 with `arc-laravel`, which needs Laravel
-for Rust 0.4.0 since 0.13.0, see
+Each Arc crate has its own version; see the [package guide](docs/packages.md) and
+[changelog](CHANGELOG.md). Release 0.13.1 added `arc laravel install`. Release 0.13.0 broke only
+applications that use `arc-laravel`, which now needs Laravel for Rust 0.4.0: see
 [how to move from 0.2](docs/laravel.md#moving-from-laravel-for-rust-02).
 
 ## Quality checks
@@ -177,6 +176,7 @@ Run `make help` for the complete command list.
 - `arc-web-cli`: the published package that installs the `arc new` application and resource generator
 - `arc-app`: application-owned domains, routes, templates, validation, and migrations
 - `arc-laravel`: Arc's event store and event bus inside a Laravel for Rust application ([guide](docs/laravel.md))
+- `arc-workbench-rune` (preview, own workspace, not in the main build): the Workbench design system for the Rune native UI framework; see [docs/desktop-rune.md](docs/desktop-rune.md)
 
 Benthos is the only durable distributed event router. It consumes `events.>` and delivers to HTTP or NATS handlers; it never writes Arc databases directly.
 

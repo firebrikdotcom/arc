@@ -1,5 +1,7 @@
 # Changelog
 
+Each crate has its own version. Entries up to 0.13.1 cover all crates; later ones name theirs.
+
 ## Unreleased
 
 A breaking release for Rust code that matches Arc's error enums, builds an `AppendRequest` or an
@@ -129,6 +131,15 @@ again. The new settings are off by default. Steps for each item:
 
 ### Changed
 
+- **Arc crates are versioned and published independently.** A compatible release of one crate no
+  longer moves the others. `scripts/crates.py` bumps, checks and publishes them; see
+  [Publishing Arc Crates](docs/publishing-crates.md).
+- `arc new`, `arc plugin add` and `arc laravel install` write a version per Arc crate instead of the CLI's
+  own version. `arc console` takes `arc-auth-core` from the application's lockfile.
+- `arc plugin add` refuses an application whose `arc-*` crates are on another release line than the
+  plugins it installs, instead of installing a second copy of `arc-web`.
+- The Release workflow no longer has its unused job that ran `cargo publish` for the whole
+  workspace; crates are uploaded with `scripts/crates.py`.
 - **Duplicate events:** an append with an `event_id` that is already stored, or with the same id twice,
   returns `EventStoreError::DuplicateEvent { event_id }` in the SQLite, PostgreSQL, Laravel and
   in-memory stores. Nothing of the append is stored, and the command bus does not retry it. A duplicate

@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::versions::arc_version;
+
 pub const MANIFEST_PATH: &str = ".arc/android.json";
 const CHECKOUT_ERROR: &str =
     "ARC_PATH must identify a matching Arc checkout containing arc-core, arc-stack, and arc-ffi";
@@ -88,29 +90,43 @@ pub fn identifiers(name: &str) -> Result<(String, String), String> {
     ))
 }
 
-/// The Arc crates a generated Android project depends on.
+/// The Arc crates a generated Android project depends on directly.
+const ANDROID_CRATES: [&str; 3] = ["arc-core", "arc-stack", "arc-ffi"];
+
+/// Where a generated Android project takes those crates from.
 #[derive(Debug, PartialEq)]
 enum ArcSource {
-    /// Published crates pinned to this CLI's own version (the default).
-    Registry(String),
+    /// Published crates, pinned to the versions this CLI is tested with (the default).
+    Registry,
     /// A local Arc checkout opted into with `--arc-path` or `ARC_PATH`.
-    Checkout { root: PathBuf, version: String },
+    Checkout {
+        root: PathBuf,
+        versions: BTreeMap<&'static str, String>,
+    },
 }
 
 impl ArcSource {
+    fn version(&self, krate: &str) -> &str {
+        match self {
+            Self::Registry => arc_version(krate),
+            Self::Checkout { versions, .. } => &versions[krate],
+        }
+    }
+
     /// Inline TOML table body for one direct Arc dependency.
     fn dependency(&self, krate: &str) -> Result<String, String> {
+        let version = self.version(krate);
         match self {
-            Self::Registry(version) => Ok(format!(
+            Self::Registry => Ok(format!(
                 "version = {}",
                 toml::Value::String(format!("={version}"))
             )),
-            Self::Checkout { root, version } => {
+            Self::Checkout { root, .. } => {
                 let path = root.join("crates").join(krate);
                 let path = path.to_str().ok_or(CHECKOUT_ERROR)?;
                 Ok(format!(
                     "version = {}, path = {}",
-                    toml::Value::String(version.clone()),
+                    toml::Value::String(version.into()),
                     toml::Value::String(path.into())
                 ))
             }
@@ -118,52 +134,45 @@ impl ArcSource {
     }
 
     fn readme_note(&self) -> String {
+        let crates = ANDROID_CRATES
+            .map(|krate| format!("{krate} {}", self.version(krate)))
+            .join(", ");
         match self {
-            Self::Registry(version) => format!(
-                "The direct Arc dependencies (arc-core, arc-stack, arc-ffi) are pinned to version {version} from crates.io."
+            Self::Registry => format!(
+                "The direct Arc dependencies ({crates}) are pinned to these versions from crates.io."
             ),
-            Self::Checkout { version, .. } => format!(
-                "The direct Arc dependencies (arc-core, arc-stack, arc-ffi) use absolute paths to the local Arc checkout \
-                 selected with --arc-path or ARC_PATH (version {version}).\nKeep that checkout available while building."
+            Self::Checkout { .. } => format!(
+                "The direct Arc dependencies ({crates}) use absolute paths to the local Arc checkout \
+                 selected with --arc-path or ARC_PATH.\nKeep that checkout available while building."
             ),
         }
     }
 }
 
-/// Without `--arc-path` or `ARC_PATH`, use the published crates matching this CLI.
+/// Without `--arc-path` or `ARC_PATH`, use the published crates this CLI is tested with.
 fn arc_source(explicit: Option<&Path>, environment: Option<PathBuf>) -> Result<ArcSource, String> {
     let environment = environment.filter(|path| !path.as_os_str().is_empty());
     match explicit.map(Path::to_path_buf).or(environment) {
-        None => Ok(ArcSource::Registry(env!("CARGO_PKG_VERSION").into())),
-        Some(root) => checkout(&root).map(|(root, version)| ArcSource::Checkout { root, version }),
+        None => Ok(ArcSource::Registry),
+        Some(root) => checkout(&root),
     }
 }
 
-fn checkout(root: &Path) -> Result<(PathBuf, String), String> {
+fn checkout(root: &Path) -> Result<ArcSource, String> {
     let root = root.canonicalize().map_err(|_| CHECKOUT_ERROR)?;
-    let read = |path: &Path| -> Result<toml::Value, String> {
-        toml::from_str(&fs::read_to_string(path).map_err(|_| CHECKOUT_ERROR.to_string())?)
-            .map_err(|_| CHECKOUT_ERROR.to_string())
-    };
-    let workspace = read(&root.join("Cargo.toml"))?;
-    let version = workspace
-        .get("workspace")
-        .and_then(|w| w.get("package"))
-        .and_then(|p| p.get("version"))
-        .and_then(|v| v.as_str())
-        .ok_or(CHECKOUT_ERROR)?;
-    for name in ["arc-core", "arc-stack", "arc-ffi"] {
-        let manifest = read(&root.join(format!("crates/{name}/Cargo.toml")))?;
-        let package = manifest.get("package").ok_or(CHECKOUT_ERROR)?;
-        let v = package.get("version").ok_or(CHECKOUT_ERROR)?;
-        if package.get("name").and_then(|n| n.as_str()) != Some(name)
-            || !(v.as_str() == Some(version)
-                || v.get("workspace").and_then(|v| v.as_bool()) == Some(true))
-        {
+    let mut versions = BTreeMap::new();
+    for name in ANDROID_CRATES {
+        let manifest = fs::read_to_string(root.join(format!("crates/{name}/Cargo.toml")))
+            .map_err(|_| CHECKOUT_ERROR)?;
+        let manifest: toml::Value = toml::from_str(&manifest).map_err(|_| CHECKOUT_ERROR)?;
+        let field = |key: &str| manifest.get("package")?.get(key)?.as_str();
+        let version = field("version").ok_or(CHECKOUT_ERROR)?;
+        if field("name") != Some(name) {
             return Err(CHECKOUT_ERROR.into());
         }
+        versions.insert(name, version.to_owned());
     }
-    Ok((root, version.into()))
+    Ok(ArcSource::Checkout { root, versions })
 }
 
 // Replace template tokens once so literal token-like text in a checkout path is preserved.
@@ -602,19 +611,20 @@ mod tests {
         }
     }
 
+    const FAKE_VERSIONS: [(&str, &str); 3] = [
+        ("arc-core", "1.2.3"),
+        ("arc-stack", "1.4.0"),
+        ("arc-ffi", "2.0.1"),
+    ];
+
     fn fake_checkout(root: &Path) {
         fs::create_dir_all(root).unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace.package]\nversion = \"1.2.3\"\n",
-        )
-        .unwrap();
-        for krate in ["arc-core", "arc-stack", "arc-ffi"] {
+        for (krate, version) in FAKE_VERSIONS {
             let dir = root.join("crates").join(krate);
             fs::create_dir_all(&dir).unwrap();
             fs::write(
                 dir.join("Cargo.toml"),
-                format!("[package]\nname = \"{krate}\"\nversion.workspace = true\n"),
+                format!("[package]\nname = \"{krate}\"\nversion = \"{version}\"\n"),
             )
             .unwrap();
         }
@@ -657,12 +667,12 @@ mod tests {
     fn checkout_precedence_validation_and_registry_default() {
         let temp = Temp::new();
         fake_checkout(&temp.0);
-        let registry = ArcSource::Registry(env!("CARGO_PKG_VERSION").into());
+        let registry = ArcSource::Registry;
         assert_eq!(arc_source(None, None).unwrap(), registry);
         assert_eq!(arc_source(None, Some(PathBuf::new())).unwrap(), registry);
         let checkout = ArcSource::Checkout {
             root: temp.0.canonicalize().unwrap(),
-            version: "1.2.3".into(),
+            versions: FAKE_VERSIONS.map(|(n, v)| (n, v.to_owned())).into(),
         };
         assert_eq!(
             arc_source(Some(&temp.0), Some("/missing".into())).unwrap(),
@@ -672,7 +682,7 @@ mod tests {
         assert_eq!(arc_source(None, Some(temp.0.clone())).unwrap(), checkout);
         fs::write(
             temp.0.join("crates/arc-ffi/Cargo.toml"),
-            "[package]\nname = \"arc-ffi\"\nversion = \"9.0.0\"",
+            "[package]\nname = \"other\"\nversion = \"9.0.0\"",
         )
         .unwrap();
         assert_eq!(
@@ -684,12 +694,12 @@ mod tests {
     #[test]
     fn default_project_pins_published_arc_crates_without_paths() {
         let temp = Temp::new();
-        let source = ArcSource::Registry(env!("CARGO_PKG_VERSION").into());
+        let source = ArcSource::Registry;
         let root = generate_project("registry-app", &temp.0, &source, false).unwrap();
         let cargo: toml::Value =
             toml::from_str(&fs::read_to_string(root.join("rust/Cargo.toml")).unwrap()).unwrap();
-        let pinned = format!("={}", env!("CARGO_PKG_VERSION"));
-        for name in ["arc-core", "arc-stack", "arc-ffi"] {
+        for name in ANDROID_CRATES {
+            let pinned = format!("={}", arc_version(name));
             let dependency = cargo["dependencies"][name].as_table().unwrap();
             assert_eq!(
                 dependency["version"].as_str(),
@@ -705,10 +715,8 @@ mod tests {
         let stack = cargo["dependencies"]["arc-stack"].as_table().unwrap();
         assert_eq!(stack["default-features"].as_bool(), Some(false));
         let readme = fs::read_to_string(root.join("README.md")).unwrap();
-        assert!(readme.contains(&format!(
-            "pinned to version {} from crates.io",
-            env!("CARGO_PKG_VERSION")
-        )));
+        assert!(readme.contains(&format!("arc-ffi {})", arc_version("arc-ffi"))));
+        assert!(readme.contains("pinned to these versions from crates.io"));
         assert!(!readme.contains("{{"));
     }
 
@@ -737,14 +745,14 @@ mod tests {
         }
         let cargo: toml::Value =
             toml::from_str(&fs::read_to_string(root.join("rust/Cargo.toml")).unwrap()).unwrap();
-        for name in ["arc-core", "arc-stack", "arc-ffi"] {
+        for (name, version) in FAKE_VERSIONS {
             assert_eq!(
                 cargo["dependencies"][name]["path"].as_str().unwrap(),
                 checkout.join("crates").join(name).to_str().unwrap()
             );
             assert_eq!(
                 cargo["dependencies"][name]["version"].as_str(),
-                Some("1.2.3")
+                Some(version)
             );
         }
         let kotlin = root.join("app/src/main/java/com/example/arc/app_my_notes/ResourceCatalog.kt");

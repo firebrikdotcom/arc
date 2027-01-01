@@ -1,6 +1,6 @@
 [package]
 name = "arc-core"
-version.workspace = true
+version = "0.13.1"
 edition.workspace = true
 authors.workspace = true
 description = "Event sourcing primitives for arc framework (headless, no web dependencies)"

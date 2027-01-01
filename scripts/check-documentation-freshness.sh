@@ -5,12 +5,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-if [ -z "$VERSION" ]; then
-  echo "Unable to read workspace version from Cargo.toml." >&2
-  exit 1
-fi
-
 fail=0
 
 require() {
@@ -29,21 +23,7 @@ forbid() {
   fi
 }
 
-# The development version is the workspace version; the published version is
-# the one docs/packages.md names (progress.md is a local, untracked file).
-PUBLISHED_VERSION="$(sed -n 's/^The latest published package version is \*\*\([0-9][0-9.]*\)\*\*.*$/\1/p' docs/packages.md | head -n 1)"
-if [[ ! "$PUBLISHED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Invalid latest published version in docs/packages.md" >&2
-  exit 1
-fi
-if [[ "$(printf '%s\n' "$VERSION" "$PUBLISHED_VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
-  echo "Published version cannot exceed the workspace version" >&2
-  exit 1
-fi
-require "The latest published package version is **$PUBLISHED_VERSION**" docs/packages.md "package publication status"
-require "Source version **$VERSION**" docs/packages.md "package source version"
-require "arc-core = \"$PUBLISHED_VERSION\"" docs/packages.md "published dependency example"
-require "arc-web = \"$PUBLISHED_VERSION\"" docs/packages.md "published dependency example"
+# Crate versions in the docs are checked by scripts/crates.py check.
 require "The routing generator, config" docs/packages.md "implemented routing overview"
 require "routing integration suite publishes through" docs/event-handlers.md "routing integration coverage"
 
@@ -65,4 +45,4 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
-echo "check-documentation-freshness: OK: v$VERSION documentation and routing status match source."
+echo "check-documentation-freshness: OK: documentation and routing status match source."

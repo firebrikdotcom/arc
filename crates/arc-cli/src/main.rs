@@ -8,6 +8,7 @@ mod laravel;
 mod plugin;
 mod resource;
 mod scaffold;
+mod versions;
 
 use resource::{create_resource, NewResource};
 use scaffold::{create_project, Database, NewProject, DATABASE_VALUE_ERROR};
