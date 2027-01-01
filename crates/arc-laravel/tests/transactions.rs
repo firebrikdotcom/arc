@@ -752,3 +752,47 @@ backend_tests! {
         .await;
     }
 }
+
+backend_tests! {
+    /// Arc's multi-aggregate `CommandBus::transaction` needs `EventStore::append_batch`, which
+    /// `LaravelEventStore` does not offer: the first command is refused with
+    /// `EventStoreError::Unsupported` and nothing is stored. (`LaravelCommandBus::transaction` is
+    /// the Laravel `db::transaction` that covers several commands instead.)
+    #[tokio::test]
+    async fn arc_command_bus_transactions_are_unsupported_and_store_nothing() {
+        let db = TestDb::new();
+        let app = db.migrated().await;
+        let store = store(&app).await;
+        let (bus, recorder) = recording_bus().await;
+        let commands: LaravelCommandBus<Account> = command_bus(&store, &bus).unwrap();
+        app.scope(async || {
+            let arc_bus: &arc_core::command_bus::CommandBus<Account> = &commands;
+            let error = arc_bus
+                .transaction(|tx| async move {
+                    tx.dispatch(arc_bus, open("acc-1"), ctx()).await?;
+                    tx.dispatch(arc_bus, open("acc-2"), ctx()).await
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    CommandBusError::AppendFailed {
+                        source: EventStoreError::Unsupported,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(count("events", "").await, 0);
+            assert_eq!(count("event_publications", "").await, 0);
+            // A plain command still works.
+            commands.dispatch(open("acc-1"), ctx()).await.unwrap();
+            assert_eq!(count("events", "").await, 1);
+            // Delivery runs after the response by default: wait for it.
+            arc_laravel::wait_for_deliveries().await;
+        })
+        .await;
+        assert_eq!(*recorder.seen.lock().unwrap(), ["arc AccountOpened 1"]);
+    }
+}

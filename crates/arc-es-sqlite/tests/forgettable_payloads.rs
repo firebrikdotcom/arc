@@ -107,7 +107,7 @@ impl Backend for Sqlite {
         let changes_events = sql.starts_with("UPDATE events");
         let store = SqliteEventStore::new(self.url()).await.unwrap();
         if changes_events {
-            store.apply_append_only(false).await.unwrap();
+            store.remove_append_only().await.unwrap();
         }
         self.connect().batch_execute(sql).unwrap();
         if changes_events {
@@ -141,4 +141,27 @@ async fn vacuum_removes_the_deleted_bytes() {
     store.erase_subject("p1").await.unwrap();
     db.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").await;
     assert!(!has(&db));
+}
+
+/// The tables come from the Diesel migration `create_forgettable_payloads`: a start with the
+/// setting on never creates them, and says which command to run.
+#[tokio::test]
+async fn the_setting_needs_the_migration() {
+    let db = Sqlite::new().await.unwrap();
+    db.exec(
+        "DROP TABLE event_personal_erasures; DROP INDEX idx_event_personal_data_subject; \
+         DROP TABLE event_personal_data",
+    )
+    .await;
+    let off = SqliteEventStore::new(db.url()).await.unwrap();
+    off.with_forgettable_payloads(false).await.unwrap();
+    let store = SqliteEventStore::new(db.url()).await.unwrap();
+    let error = match store.with_forgettable_payloads(true).await {
+        Ok(_) => panic!("started without the tables"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("ARC_FORGETTABLE_PAYLOADS=true"), "{error}");
+    assert!(error.contains("create_forgettable_payloads"), "{error}");
+    assert!(error.contains("`make migrate`"), "{error}");
+    assert!(!db.tables().await.iter().any(|t| t.contains("personal")));
 }

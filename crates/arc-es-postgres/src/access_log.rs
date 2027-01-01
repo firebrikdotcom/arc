@@ -531,10 +531,10 @@ impl AccessLogger for PostgresAccessLogger {
             entries.push(entry);
             last = Some(cursor);
         }
-        Ok(AccessLogPage {
+        Ok(AccessLogPage::new(
             entries,
-            next: last.filter(|_| rows.len() > limit),
-        })
+            last.filter(|_| rows.len() > limit),
+        ))
     }
 }
 
@@ -756,8 +756,10 @@ mod tests {
             .unwrap();
         let mut tx = cut_off.pool.begin().await.unwrap();
         lock_schema(&mut tx).await.unwrap();
-        // The first server says nothing more, and its connection stays open.
-        tokio::time::timeout(Duration::from_secs(10), test.logger())
+        // The first server says nothing more, and its connection stays open. Postgres ends its
+        // transaction after 3 s idle; without that, the second server's 30 s statement timeout
+        // would fail it. NEVER leaves room for a loaded machine.
+        tokio::time::timeout(NEVER, test.logger())
             .await
             .expect("a second server starts although the first one holds the lock");
         drop(tx);
@@ -1360,17 +1362,32 @@ mod tests {
         ))
         .await;
         // A first group that could take every connection, and a second one that
-        // waits in line before the writes when the first group ends.
-        let mut searches = Vec::new();
-        for (count, pause) in [(MAX_CONNECTIONS, 300), (12, 100)] {
-            for _ in 0..count {
+        // waits in line before the writes when the first group ends. Tasks start in
+        // the order they are spawned, and the semaphore serves them in that order.
+        let searches: Vec<_> = (0..MAX_CONNECTIONS + 12)
+            .map(|_| {
                 let logger = logger.clone();
-                searches.push(tokio::spawn(async move {
-                    logger.search(&AccessLogQuery::default()).await
-                }));
+                tokio::spawn(async move { logger.search(&AccessLogQuery::default()).await })
+            })
+            .collect();
+        // Write only once searches hold every connection they may take, and the others wait.
+        let sleeping = "SELECT count(*) FROM pg_stat_activity \
+                        WHERE wait_event = 'PgSleep' AND query ILIKE '%access_log%'";
+        let limit = i64::from((MAX_CONNECTIONS / 2).max(1));
+        tokio::time::timeout(NEVER, async {
+            loop {
+                let count: i64 = sqlx::query_scalar(sleeping)
+                    .fetch_one(&test.admin)
+                    .await
+                    .unwrap();
+                if count == limit && logger.limited.available_permits() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(pause)).await;
-        }
+        })
+        .await
+        .expect("the searches never took their connections");
         for _ in 0..5 {
             let (one, two) = tokio::join!(try_read(&logger), try_read(&logger));
             one.unwrap();

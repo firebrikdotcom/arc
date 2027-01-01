@@ -26,6 +26,8 @@ pub struct CreatedResource {
     pub api_path: Option<String>,
     /// Things the person should know about what was generated.
     pub warnings: Vec<String>,
+    /// Steps the person still has to take, such as creating roles.
+    pub reminders: Vec<String>,
 }
 
 struct Names {
@@ -163,8 +165,13 @@ pub fn create_resource(resource: &NewResource) -> Result<CreatedResource, String
         ));
     }
 
+    let reminders = role_reminder(&resource.roles, &resource.write_roles)
+        .into_iter()
+        .collect();
+
     Ok(CreatedResource {
         warnings,
+        reminders,
         type_name: names.type_name,
         files: files.into_iter().map(|file| file.relative).collect(),
         api_path: resource.api.then(|| format!("/api/{}", names.view)),
@@ -228,12 +235,14 @@ fn validate_auth(resource: &NewResource) -> Result<(), String> {
         ("--roles", &resource.roles),
         ("--write-roles", &resource.write_roles),
     ] {
-        if let Some(role) = roles.iter().find(|role| {
-            role.is_empty() || role.trim() != role.as_str() || role.contains(['"', '\\', '\n'])
-        }) {
-            return Err(format!(
-                "{flag} has an invalid role name `{role}`; use names separated by commas, without spaces: editor,admin"
-            ));
+        if let Some(role) = roles.iter().find(|role| !valid_role_name(role)) {
+            let mut message = format!(
+                "{flag} has an invalid role name `{role}`; separate names with commas, without spaces, quotes or empty names"
+            );
+            if let Some(suggestion) = suggest_roles(roles) {
+                message.push_str(&format!(": {flag} {suggestion}"));
+            }
+            return Err(message);
         }
     }
     if !resource.write_roles.is_empty() && open_api(resource) {
@@ -254,6 +263,56 @@ fn validate_auth(resource: &NewResource) -> Result<(), String> {
         return Err("--write-roles cannot guard browser pages without authentication; run `arc plugin add auth-db-session` first, or remove --ui".into());
     }
     Ok(())
+}
+
+/// The roles every new `arc-auth-db` database has.
+const DEFAULT_ROLES: [&str; 2] = ["admin", "user"];
+
+/// The documentation section that shows how to create a role.
+const CREATE_ROLE_DOCS: &str =
+    "https://github.com/firebrikdotcom/arc/blob/master/docs/auth-plugins.md#create-a-role";
+
+fn valid_role_name(role: &str) -> bool {
+    !role.is_empty()
+        && !role
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+}
+
+/// The role list the person most likely meant, or `None` when nothing valid is left.
+fn suggest_roles(roles: &[String]) -> Option<String> {
+    let names = roles
+        .iter()
+        .map(|role| {
+            let cleaned = role.replace(['"', '\\'], "");
+            cleaned.split_whitespace().collect::<Vec<_>>().join("_")
+        })
+        .filter(|role| !role.is_empty())
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then(|| names.join(","))
+}
+
+/// A reminder to create the roles that a new database does not have.
+fn role_reminder(roles: &[String], write_roles: &[String]) -> Option<String> {
+    let mut missing: Vec<&str> = Vec::new();
+    for role in roles.iter().chain(write_roles) {
+        if !DEFAULT_ROLES.contains(&role.as_str()) && !missing.contains(&role.as_str()) {
+            missing.push(role);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "create the role{} {} before you assign {}: a new database has only `admin` and `user`. See \"Create a role\": {CREATE_ROLE_DOCS}",
+        if missing.len() == 1 { "" } else { "s" },
+        missing
+            .iter()
+            .map(|role| format!("`{role}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if missing.len() == 1 { "it" } else { "them" },
+    ))
 }
 
 fn register_ui_route(root: &Path, names: &Names) -> Result<(), String> {
@@ -1075,6 +1134,7 @@ fn create_android_resource(
                 files: vec![],
                 api_path: None,
                 warnings: vec![],
+                reminders: vec![],
             });
         }
         return Err(android_conflict([format!(
@@ -1181,6 +1241,7 @@ fn create_android_resource(
         files: created,
         api_path: None,
         warnings: vec![],
+        reminders: vec![],
     })
 }
 
@@ -1790,6 +1851,70 @@ mod tests {
             assert!(!destination.join("role-lists/src/domain/record").exists());
             fs::remove_dir_all(destination).unwrap();
         }
+    }
+
+    #[test]
+    fn each_api_resource_gets_its_own_scope() {
+        for name in ["Customer", "Invoice"] {
+            let names = parse_name(name).unwrap();
+            let files = generated_files(&names, "1".into(), true, false, None, None, &[], &[]);
+            let api = files
+                .iter()
+                .find(|file| file.relative.ends_with("api.rs"))
+                .expect("an --api resource has api.rs");
+            let scope = format!("web::scope(\"/{}\")", names.view);
+            assert!(api.contents.contains(&scope), "{name}: {}", api.contents);
+            assert!(!api.contents.contains("web::scope(\"\")"), "{name}");
+        }
+    }
+
+    #[test]
+    fn role_names_with_whitespace_are_refused_with_the_corrected_input() {
+        for (invalid, suggestion) in [
+            ("admin, viewer", "--roles admin,viewer"),
+            ("my role", "--roles my_role"),
+            ("viewer,\teditor", "--roles viewer,editor"),
+            ("viewer,", "--roles viewer"),
+        ] {
+            let destination = temp_root();
+            let error = role_resource(&destination, invalid, "").unwrap_err();
+            assert!(error.contains("invalid role name"), "{invalid}: {error}");
+            assert!(error.ends_with(suggestion), "{invalid}: {error}");
+            assert!(!error.contains("editor,admin"), "{invalid}: {error}");
+            assert!(!destination.join("role-lists/src/domain/record").exists());
+            fs::remove_dir_all(destination).unwrap();
+        }
+        let destination = temp_root();
+        let error = role_resource(&destination, "viewer", "edi tor").unwrap_err();
+        assert!(error.ends_with("--write-roles edi_tor"), "{error}");
+        fs::remove_dir_all(destination).unwrap();
+    }
+
+    #[test]
+    fn roles_a_new_database_lacks_get_a_reminder() {
+        let destination = temp_root();
+        let (_, created) =
+            generate_role_resource(&destination, "viewer,admin", "editor", Some("jwt")).unwrap();
+        assert_eq!(created.reminders.len(), 1, "{:?}", created.reminders);
+        let reminder = &created.reminders[0];
+        assert!(reminder.contains("`viewer`, `editor`"), "{reminder}");
+        assert!(!reminder.contains("`admin`,"), "{reminder}");
+        assert!(
+            reminder.contains("auth-plugins.md#create-a-role"),
+            "{reminder}"
+        );
+        fs::remove_dir_all(destination).unwrap();
+
+        let destination = temp_root();
+        let (_, created) =
+            generate_role_resource(&destination, "admin,user", "admin", Some("jwt")).unwrap();
+        assert!(created.reminders.is_empty(), "{:?}", created.reminders);
+        fs::remove_dir_all(destination).unwrap();
+
+        assert_eq!(role_reminder(&[], &[]), None);
+        assert!(role_reminder(&["approver".into()], &[])
+            .unwrap()
+            .starts_with("create the role `approver` before you assign it"));
     }
 
     #[test]

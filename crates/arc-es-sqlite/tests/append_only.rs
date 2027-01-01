@@ -95,23 +95,22 @@ fn request(id: &str, sequence: i64) -> AppendRequest<'_> {
         payload: serde_json::json!({ "n": sequence }),
     })
     .with_audit(AuditMetadata::system());
-    AppendRequest {
-        aggregate_type: "Account",
-        aggregate_id: id,
-        version_check: match sequence {
+    AppendRequest::new(
+        "Account",
+        id,
+        match sequence {
             1 => VersionCheck::New,
             n => VersionCheck::Expected(n - 1),
         },
-        events: vec![event],
-        snapshot: Some(Snapshot::new(
-            id,
-            "Account",
-            sequence,
-            serde_json::json!({ "n": sequence }),
-        )),
-        queue_publication: true,
-        personal: Vec::new(),
-    }
+        vec![event],
+    )
+    .with_snapshot(Some(Snapshot::new(
+        id,
+        "Account",
+        sequence,
+        serde_json::json!({ "n": sequence }),
+    )))
+    .with_queue_publication(true)
 }
 
 /// A row that has the `event_id` of a stored one.
@@ -133,21 +132,28 @@ async fn append_only_is_off_by_default() {
     db.exec("UPDATE events SET actor_id = 'x'; DELETE FROM events");
 }
 
-/// Not set means: never install, never remove. So one process that has it on is enough, whatever
-/// the order of the starts.
+/// Not set and `false` mean: never install, never remove. So one process that has it on is
+/// enough, whatever the order of the starts, and only the command removes the triggers.
 #[tokio::test]
-async fn an_unset_setting_leaves_the_triggers_as_they_are() {
+async fn only_true_changes_the_triggers() {
     let db = Db::new();
     for (setting, triggers) in [
         (None, 0),
+        (Some(false), 0),
         (Some(true), 2),
         (None, 2),
+        (Some(false), 2),
         (Some(true), 2),
-        (Some(false), 0),
-        (None, 0),
     ] {
         db.start(setting).await;
         assert_eq!(db.triggers(), triggers, "{setting:?}");
+    }
+    assert!(db.store().await.remove_append_only().await.unwrap());
+    assert_eq!(db.triggers(), 0);
+    assert!(!db.store().await.remove_append_only().await.unwrap());
+    for setting in [None, Some(false)] {
+        db.start(setting).await;
+        assert_eq!(db.triggers(), 0, "{setting:?}");
     }
     // It repairs nothing either, and needs no `events` table.
     db.start(true).await;
@@ -253,7 +259,7 @@ async fn append_only_allows_appends_acks_snapshots() {
 }
 
 #[tokio::test]
-async fn turning_off_removes_only_arcs_triggers_at_next_start() {
+async fn the_command_removes_only_arcs_triggers() {
     let db = Db::new();
     let store = db.start(true).await;
     store.append_request(request("a", 1)).await.unwrap();
@@ -264,11 +270,13 @@ async fn turning_off_removes_only_arcs_triggers_at_next_start() {
          BEGIN INSERT INTO audit VALUES (2); END",
     );
     db.start(false).await;
+    db.refused("UPDATE events SET actor_id = 'x'");
+    store.remove_append_only().await.unwrap();
     db.exec("UPDATE events SET actor_id = 'x'");
     assert_eq!(db.number("SELECT count(*) AS n FROM audit"), 2);
     db.start(true).await;
     db.refused("UPDATE events SET actor_id = 'y'");
-    db.start(false).await;
+    store.remove_append_only().await.unwrap();
     db.exec("DELETE FROM events");
 }
 
@@ -310,7 +318,12 @@ async fn concurrent_starts_install_once() {
         let mut starts = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let store = db.store().await;
-            starts.spawn(async move { store.apply_append_only(on).await });
+            starts.spawn(async move {
+                match on {
+                    true => store.apply_append_only(true).await,
+                    false => store.remove_append_only().await.map(drop),
+                }
+            });
         }
         while let Some(start) = starts.join_next().await {
             start.unwrap().unwrap();
@@ -363,8 +376,13 @@ async fn failures_name_the_setting() {
     let store = SqliteEventStore::new(&read_only).await.unwrap();
     store.apply_append_only(None).await.unwrap();
     store.apply_append_only(false).await.unwrap();
+    assert!(!store.remove_append_only().await.unwrap());
     let error = store.apply_append_only(true).await.unwrap_err().to_string();
     assert!(error.contains("ARC_EVENTS_APPEND_ONLY=true"), "{error}");
+    assert!(error.contains("readonly database"), "{error}");
+    db.start(true).await;
+    let error = store.remove_append_only().await.unwrap_err().to_string();
+    assert!(error.contains("events append-only off"), "{error}");
     assert!(error.contains("readonly database"), "{error}");
 }
 
@@ -470,10 +488,6 @@ async fn changes_and_triggers_that_stay_are_logged() {
         ),
         // Once in a process: a server builds its stores for every aggregate type.
         (None, None),
-        (
-            Some(false),
-            Some("WARN ARC_EVENTS_APPEND_ONLY is false: removed"),
-        ),
         (Some(false), None),
     ] {
         db.start(on).await;
@@ -484,6 +498,25 @@ async fn changes_and_triggers_that_stay_are_logged() {
             "{lines:?}"
         );
     }
+    // `false` keeps them, and says how to remove them.
+    let db = Db::new();
+    db.start(true).await;
+    LINES.take();
+    db.start(false).await;
+    let lines = LINES.take();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("WARN ARC_EVENTS_APPEND_ONLY is false, and the triggers")
+            && lines[0].contains("`events append-only off`"),
+        "{lines:?}"
+    );
+    db.store().await.remove_append_only().await.unwrap();
+    let lines = LINES.take();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("WARN events append-only off: removed"),
+        "{lines:?}"
+    );
 }
 
 /// The SQL that the guide gives to apps without another Arc process is what Arc installs.

@@ -73,6 +73,7 @@ pub enum HandlerLane {
 
 /// Errors that can occur during event bus operations.
 #[derive(Debug, Clone, Error)]
+#[non_exhaustive]
 pub enum EventBusError {
     /// Handler execution failed
     #[error("Event handler failed for event '{event_type}' (event_id: {event_id}): {message}")]

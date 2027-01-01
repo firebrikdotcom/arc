@@ -69,3 +69,18 @@ CREATE TABLE projection_checkpoints (
     last_sequence  BIGINT NOT NULL,
     PRIMARY KEY (projection, aggregate_type, aggregate_id)
 );
+
+CREATE TABLE event_personal_data (
+    event_id TEXT NOT NULL PRIMARY KEY,
+    subject_id TEXT NOT NULL,
+    fields TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    created_at_us BIGINT NOT NULL
+);
+
+CREATE INDEX idx_event_personal_data_subject ON event_personal_data(subject_id);
+
+CREATE TABLE event_personal_erasures (
+    event_id TEXT NOT NULL PRIMARY KEY,
+    erased_at_us BIGINT NOT NULL
+);

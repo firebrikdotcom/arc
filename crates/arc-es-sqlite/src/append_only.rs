@@ -84,11 +84,21 @@ fn first_time(conn: &mut SqliteConnection) -> QueryResult<bool> {
     Ok(logged.insert(file))
 }
 
-fn failure(setting: Option<bool>, message: impl std::fmt::Display) -> EventStoreError {
-    let (value, action) = match setting {
-        Some(true) => ("ARC_EVENTS_APPEND_ONLY=true", "install"),
-        Some(false) => ("ARC_EVENTS_APPEND_ONLY=false", "remove"),
-        None => ("ARC_EVENTS_APPEND_ONLY is not set", "look up"),
+/// What a start or the removal command was doing.
+#[derive(Clone, Copy)]
+enum Action {
+    Install,
+    Remove,
+    /// Only reading, with this setting.
+    Read(Option<bool>),
+}
+
+fn failure(action: Action, message: impl std::fmt::Display) -> EventStoreError {
+    let (value, action) = match action {
+        Action::Install => ("ARC_EVENTS_APPEND_ONLY=true", "install"),
+        Action::Remove => ("events append-only off", "remove"),
+        Action::Read(Some(_)) => ("ARC_EVENTS_APPEND_ONLY=false", "look up"),
+        Action::Read(None) => ("ARC_EVENTS_APPEND_ONLY is not set", "look up"),
     };
     database_error(format!(
         "{value}: could not {action} the append-only triggers on events: {message}. See \
@@ -97,11 +107,12 @@ fn failure(setting: Option<bool>, message: impl std::fmt::Display) -> EventStore
 }
 
 impl SqliteEventStore {
-    /// Install or repair (`true`) or remove (`false`) the triggers that refuse `UPDATE` and
-    /// `DELETE` on `events`. With `None` the database stays as it is, and triggers that are there
-    /// are logged. `arc-stack` calls it at every start with `ARC_EVENTS_APPEND_ONLY`, `None` when
-    /// that is not set. Appends, acknowledgements and snapshots work either way.
-    /// Guide: `docs/append-only-events.md`.
+    /// Install or repair the triggers that refuse `UPDATE` and `DELETE` on `events` (`true`).
+    /// `false` and `None` (not set) leave the database as it is and log triggers that are there:
+    /// the setting only tightens, so a process started with another value cannot turn them off
+    /// for every other one. [`Self::remove_append_only`] removes them. `arc-stack` calls it at
+    /// every start with `ARC_EVENTS_APPEND_ONLY`, `None` when that is not set. Appends,
+    /// acknowledgements and snapshots work either way. Guide: `docs/append-only-events.md`.
     ///
     /// When the triggers already match, it only reads. Otherwise it changes them in one write
     /// transaction, so processes that start together take turns and the later ones find nothing
@@ -112,76 +123,109 @@ impl SqliteEventStore {
     /// A database error, or `true` on a database whose migrations did not run yet.
     pub async fn apply_append_only(&self, on: impl Into<Option<bool>>) -> EventStoreResult<()> {
         match on.into() {
-            Some(on) => self.set_append_only(on).await,
-            None => self.log_append_only().await,
+            Some(true) => self.set_append_only(true).await.map(drop),
+            setting => self.log_append_only(setting).await,
         }
     }
 
-    /// The setting is not set: only say what is there.
-    async fn log_append_only(&self) -> EventStoreResult<()> {
+    /// Remove Arc's append-only triggers from `events`, once, as an operator decision: the
+    /// app's `events append-only off` command calls it. Returns whether there were any. A process
+    /// that starts with `ARC_EVENTS_APPEND_ONLY=true` installs them again.
+    /// Guide: `docs/append-only-events.md`.
+    ///
+    /// # Errors
+    ///
+    /// A database error, for example a read-only database.
+    pub async fn remove_append_only(&self) -> EventStoreResult<bool> {
+        let removed = self.set_append_only(false).await?;
+        if removed {
+            tracing::warn!(
+                "events append-only off: removed the triggers that refused UPDATE and DELETE on \
+                 events. A process that starts with ARC_EVENTS_APPEND_ONLY=true installs them \
+                 again"
+            );
+        }
+        Ok(removed)
+    }
+
+    /// Only say what is there: the setting is `false` or not set.
+    async fn log_append_only(&self, setting: Option<bool>) -> EventStoreResult<()> {
         let pool = self.pool.clone();
         let gate = self.gate.clone();
+        let action = Action::Read(setting);
         let (present, intact) = tokio::task::spawn_blocking(move || {
-            let mut conn = pool.get().map_err(|e| failure(None, e))?;
+            let mut conn = pool.get().map_err(|e| failure(action, e))?;
             let _reading = gate.read(&mut conn);
             let read = |conn: &mut SqliteConnection| -> QueryResult<(bool, bool)> {
                 let present = !changes(conn, false)?.is_empty() && first_time(conn)?;
                 Ok((present, present && changes(conn, true)?.is_empty()))
             };
-            read(&mut conn).map_err(|e| failure(None, e))
+            read(&mut conn).map_err(|e| failure(action, e))
         })
         .await
         .map_err(|e| EventStoreError::other(format!("Task join error: {e}")))??;
-        if intact {
+        let value = match setting {
+            Some(_) => "ARC_EVENTS_APPEND_ONLY is false",
+            None => "ARC_EVENTS_APPEND_ONLY is not set",
+        };
+        if intact && setting.is_some() {
+            tracing::warn!(
+                "{value}, and the triggers that refuse UPDATE and DELETE on events are still on: \
+                 the setting never removes them. To remove them, run the app's `events \
+                 append-only off` command once (docs/append-only-events.md)"
+            );
+        } else if intact {
             tracing::info!(
-                "ARC_EVENTS_APPEND_ONLY is not set, and the triggers that refuse UPDATE and \
-                 DELETE on events are still on. To turn them off, set \
-                 ARC_EVENTS_APPEND_ONLY=false and start again"
+                "{value}, and the triggers that refuse UPDATE and DELETE on events are still on. \
+                 To remove them, run the app's `events append-only off` command once \
+                 (docs/append-only-events.md)"
             );
         } else if present {
             tracing::warn!(
-                "ARC_EVENTS_APPEND_ONLY is not set, and the append-only triggers on events are \
-                 incomplete or changed. Start with ARC_EVENTS_APPEND_ONLY=true to repair them, or \
-                 with false to remove them"
+                "{value}, and the append-only triggers on events are incomplete or changed. \
+                 Start with ARC_EVENTS_APPEND_ONLY=true to repair them, or run the app's `events \
+                 append-only off` command to remove them"
             );
         }
         Ok(())
     }
 
-    async fn set_append_only(&self, on: bool) -> EventStoreResult<()> {
+    /// Make the triggers match `on`; whether anything changed.
+    async fn set_append_only(&self, on: bool) -> EventStoreResult<bool> {
         let pool = self.pool.clone();
         let gate = self.gate.clone();
+        let action = if on { Action::Install } else { Action::Remove };
         let changed = tokio::task::spawn_blocking(move || -> EventStoreResult<bool> {
             {
-                let mut conn = pool.get().map_err(|e| failure(Some(on), e))?;
+                let mut conn = pool.get().map_err(|e| failure(action, e))?;
                 let _reading = gate.read(&mut conn);
                 let unchanged = changes(&mut conn, on)
-                    .map_err(|e| failure(Some(on), e))?
+                    .map_err(|e| failure(action, e))?
                     .is_empty();
                 if unchanged {
                     return Ok(false);
                 }
-                if on && !is_migrated(&mut conn).map_err(|e| failure(Some(on), e))? {
+                if on && !is_migrated(&mut conn).map_err(|e| failure(action, e))? {
                     return Err(failure(
-                        Some(on),
+                        action,
                         "the events table is missing or from an older Arc version; run the \
                          migrations first",
                     ));
                 }
             }
             let permit = gate.write(&pool);
-            let mut conn = pool.get().map_err(|e| failure(Some(on), e))?;
+            let mut conn = pool.get().map_err(|e| failure(action, e))?;
             let result = connection::write_transaction(
                 &mut conn,
                 &permit,
-                |message| failure(Some(on), message),
+                |message| failure(action, message),
                 |conn| {
                     // Another process may have done it since the read above.
-                    let statements = changes(conn, on).map_err(|e| failure(Some(on), e))?;
+                    let statements = changes(conn, on).map_err(|e| failure(action, e))?;
                     for statement in &statements {
                         diesel::sql_query(statement)
                             .execute(conn)
-                            .map_err(|e| failure(Some(on), e))?;
+                            .map_err(|e| failure(action, e))?;
                     }
                     Ok(!statements.is_empty())
                 },
@@ -196,12 +240,7 @@ impl SqliteEventStore {
                 "ARC_EVENTS_APPEND_ONLY is true: installed the triggers that refuse UPDATE and \
                  DELETE on events"
             );
-        } else if changed {
-            tracing::warn!(
-                "ARC_EVENTS_APPEND_ONLY is false: removed the triggers that refused UPDATE and \
-                 DELETE on events. If other processes have it on, give every process the same value"
-            );
         }
-        Ok(())
+        Ok(changed)
     }
 }

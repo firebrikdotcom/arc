@@ -230,15 +230,10 @@ pub async fn snapshots_over_both_formats_still_load<B: Backend>(db: B) {
     for (id, writer) in [("old", None), ("new", Some(true))] {
         db.signed(KEY, writer)
             .await
-            .append_request(AppendRequest {
-                aggregate_type: "Item",
-                aggregate_id: id,
-                version_check: VersionCheck::New,
-                events: vec![event(id, 1, "Created")],
-                snapshot: Some(Snapshot::new(id, "Item", 1, state.clone())),
-                queue_publication: false,
-                personal: Vec::new(),
-            })
+            .append_request(
+                AppendRequest::new("Item", id, VersionCheck::New, vec![event(id, 1, "Created")])
+                    .with_snapshot(Some(Snapshot::new(id, "Item", 1, state.clone()))),
+            )
             .await
             .unwrap();
         for reader in [None, Some(true)] {

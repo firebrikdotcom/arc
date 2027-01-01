@@ -57,6 +57,14 @@ See [Authentication Plugins](auth-plugins.md).
 - [Test the application](testing.md)
 - [Fix common startup problems](troubleshooting.md)
 
+## Upgrade an application
+
+- [Upgrade to a new Arc release](upgrading.md): the steps for an `arc new` application, then each
+  release's section.
+- [Migrate to 0.14](migrating-to-0.14.md): the Rust API changes of 0.14, step by step, with search
+  commands, exact replacements and a table from each compiler error to its fix. Written so that a
+  coding agent can follow it.
+
 ## License
 
 Arc is licensed under either of the MIT license ([LICENSE-MIT](https://github.com/firebrikdotcom/arc/blob/master/LICENSE-MIT)) or the Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/firebrikdotcom/arc/blob/master/LICENSE-APACHE)), at your option. Unless you state otherwise, any contribution you submit for inclusion is dual licensed as above, without any additional terms or conditions.

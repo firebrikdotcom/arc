@@ -231,7 +231,10 @@ let widget = arc_laravel::transaction(async |_| {
 
 Commands on several aggregates in that closure are saved together too. The `bus.transaction` of the
 other stores ([Several aggregates in one transaction](command-bus.md#several-aggregates-in-one-transaction))
-is not available on arc-laravel's store: this one covers model writes as well.
+is not available on arc-laravel's store: this one covers model writes as well. Arc's
+`CommandBus::transaction` on a `LaravelEventStore` (reached through `Deref`, because
+`LaravelCommandBus::transaction` is this Laravel transaction) fails at the first command with
+`CommandBusError::AppendFailed { source: EventStoreError::Unsupported, .. }` and stores nothing.
 
 Also `arc_laravel::transaction_with_policy(policy, ..)`, `LaravelEventStore::transaction(..)`
 and `LaravelCommandBus::transaction(..)` (the bus's own policy). The free function resolves the
@@ -347,8 +350,10 @@ When a connection drops during a query outside a transaction, Laravel reconnects
 once more, writes included. It never does this inside a transaction.
 
 - **Arc's events are saved in a transaction**, so they are never written twice this way. If the
-  connection drops while that transaction runs or commits, the command fails with a database error.
-  Arc doesn't run it again: `arc_laravel::is_retryable` is `false`.
+  connection drops while that transaction runs, the command fails with a `DatabaseError`; if it
+  drops while the transaction commits, with `EventStoreError::CommitUnknown` (see
+  [Mapping expected failures to HTTP](#mapping-expected-failures-to-http)). Arc doesn't run it
+  again: `arc_laravel::is_retryable` is `false`.
 - **The outcome can be unknown.** If the connection drops while the transaction commits, the
   database may have saved everything, or still be saving it, when the error reaches you. Dispatch the
   command again only if its events have fixed ids: a second try then saves nothing twice. Loading the
@@ -395,9 +400,15 @@ never retried by Arc: whether to retry, and how often, is the client's decision.
 send a request again safely. To answer such a request like the first one, compare the stored event
 first: see [Safe retries](command-bus.md#safe-retries).
 
-When the PostgreSQL connection is lost during the commit, the events may be saved although the command
-failed. This store reports that as a plain `DatabaseError`, not as the `CommitUnknown` of the other
-stores. Do not send such a command again unless its events have fixed ids.
+When the connection is lost during the commit of an append, the events may be saved although the
+command failed. Like the other stores, this one then returns `EventStoreError::CommitUnknown`
+(`CommandBusError::AppendFailed { source: CommitUnknown, .. }`, and `is_commit_unknown()` is `true`);
+the bus never retries it. It does so for no answer, an I/O error, a session ended with `FATAL`, a lost
+connection (PostgreSQL class 08 or 57P01 to 57P05), `40003`, and SQLite's `SQLITE_IOERR`. Another error
+answer of the server stays a `DatabaseError`: nothing was stored. Treat `CommitUnknown` as "maybe
+saved": read the stream, or rely on fixed event ids and `DuplicateEvent`, before you send the command
+again (see [Safe retries](command-bus.md#safe-retries)). Inside your own `db::transaction`, the outcome
+belongs to that transaction's commit, as before.
 
 ## Reacting to events
 

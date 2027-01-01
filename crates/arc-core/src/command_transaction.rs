@@ -56,7 +56,9 @@ impl<A: Aggregate> CommandBus<A> {
     /// - **Delivery starts after the commit**: each command's events go through its own bus, in
     ///   dispatch order, exactly as after [`dispatch`](Self::dispatch). A failing delivery does
     ///   not stop the later ones; the first failure is returned as
-    ///   [`CommandBusError::PublishFailed`], which means that everything **is saved**. A caller
+    ///   [`CommandBusError::CommittedDeliveryFailed`], which means that everything **is saved**.
+    ///   `transaction` never returns that error otherwise, and it never returns its own
+    ///   [`CommandBusError::PublishFailed`]. A caller
     ///   that is cancelled between the commit and the last delivery leaves the rest undelivered;
     ///   with [durable publication](Self::with_durable_publication), which is recommended for
     ///   transactions, the relay delivers it.
@@ -70,9 +72,10 @@ impl<A: Aggregate> CommandBus<A> {
     ///   fails with [`EventStoreError::Unsupported`].
     /// - A command that returns no events writes nothing, so its aggregate's version is **not**
     ///   checked at the commit.
-    /// - `bus.dispatch` inside `work` is not part of the transaction: it saves on its own. Do not
-    ///   pass its [`CommandBusError::PublishFailed`] on with `?`: from `transaction` that error
-    ///   reads as "the transaction is saved".
+    /// - `bus.dispatch` inside `work` is not part of the transaction: it saves on its own. When
+    ///   `work` passes its [`CommandBusError::PublishFailed`] on with `?`, `transaction` returns
+    ///   that `PublishFailed`, and nothing of the transaction is saved (only that one dispatch
+    ///   is). Use [`CommandTransaction::dispatch`] for commands that belong to the transaction.
     /// - Keep `work` short. The [publication grace](EventStore::pending_publications) of an event
     ///   counts from the moment its command was handled, not from the commit.
     ///
@@ -147,22 +150,25 @@ async fn commit(store: &dyn EventStore, saves: Vec<Save>) -> CommandBusResult<()
     };
     let requests = saves
         .iter()
-        .map(|save| AppendRequest {
-            aggregate_type: save.aggregate_type,
-            aggregate_id: &save.aggregate_id,
-            version_check: save.version_check,
-            events: save.events.clone(),
-            snapshot: save.snapshot.clone(),
-            queue_publication: save.outlet.durable_publication,
-            personal: save.personal.clone(),
+        .map(|save| {
+            AppendRequest::new(
+                save.aggregate_type,
+                &save.aggregate_id,
+                save.version_check,
+                save.events.clone(),
+            )
+            .with_snapshot(save.snapshot.clone())
+            .with_queue_publication(save.outlet.durable_publication)
+            .with_personal(save.personal.clone())
         })
         .collect();
     store
         .append_batch(requests)
         .await
         .map_err(|error| CommandBusError::AppendFailed {
-            aggregate_id: saves
-                .get(error.index)
+            aggregate_id: error
+                .index
+                .and_then(|index| saves.get(index))
                 .map(|save| save.aggregate_id.clone())
                 .unwrap_or_default(),
             source: error.source,
@@ -177,13 +183,28 @@ async fn commit(store: &dyn EventStore, saves: Vec<Save>) -> CommandBusResult<()
             .await;
         if let Err(error) = delivered {
             if first_failure.is_ok() {
-                first_failure = Err(error);
+                first_failure = Err(committed(error));
             } else {
                 tracing::warn!(%error, "another delivery of a committed transaction failed");
             }
         }
     }
     first_failure
+}
+
+/// A delivery error of a committed transaction, told apart from a [`CommandBusError::PublishFailed`]
+/// that `work` returned (from a `bus.dispatch` outside the transaction, which commits nothing).
+fn committed(error: CommandBusError) -> CommandBusError {
+    match error {
+        CommandBusError::PublishFailed {
+            aggregate_id,
+            source,
+        } => CommandBusError::CommittedDeliveryFailed {
+            aggregate_id,
+            source,
+        },
+        other => other,
+    }
 }
 
 /// The commands of one [`CommandBus::transaction`] attempt. Clones are the same transaction; all

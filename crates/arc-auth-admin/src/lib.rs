@@ -570,10 +570,7 @@ impl From<RoleChange> for HistoryRow {
     fn from(change: RoleChange) -> Self {
         Self {
             at: change.changed_at_us.div_euclid(1_000_000),
-            by_id: match change.changed_by {
-                RoleActor::User(id) => Some(id),
-                RoleActor::System => None,
-            },
+            by_id: change.changed_by.user_id().map(str::to_owned),
             by_name: change.changed_by_name,
             old_roles: change.old_roles,
             new_roles: change.new_roles,

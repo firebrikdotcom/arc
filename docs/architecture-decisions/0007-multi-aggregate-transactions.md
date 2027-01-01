@@ -1,8 +1,8 @@
 # ADR 0007: Multi-aggregate command transactions
 
-- Status: **Proposed** (2026-12-23)
+- Status: **Accepted** (2026-12-28; accepted by the owner)
 - Date: 2026-12-23
-- Deciders: Arc framework architecture, owner
+- Deciders: Arc framework architecture, owner (accepted 2026-12-28)
 - Related: [Command Bus](../command-bus.md#several-aggregates-in-one-transaction), [ADR 0005: One Database Backend](0005-single-database-backend-per-app.md), [ADR 0006: Projection Checkpoints](0006-projection-checkpoints.md), [Laravel for Rust](../laravel.md)
 
 ## Context
@@ -87,8 +87,12 @@ SQLite takes its one write lock at the start (`BEGIN IMMEDIATE`).
 ### After the commit
 
 Each command's events go through their own bus, in dispatch order, as after a single `dispatch`. A
-delivery that fails does not stop the others. The first failure is returned as `PublishFailed`, which
-means *saved*. With durable publication the events stay pending for the relay instead.
+delivery that fails does not stop the others. The first failure is returned as
+`CommandBusError::CommittedDeliveryFailed { aggregate_id, source }`, which means *saved* and names the
+aggregate whose events were not delivered. With durable publication the events stay pending for the
+relay instead. `transaction` never returns `PublishFailed` for its own deliveries (owner decision,
+2026-12-28): a `PublishFailed` out of `transaction` comes from the closure and means that the
+transaction saved nothing. A single `dispatch` keeps `PublishFailed` for the same case.
 
 The rest is lost when the caller is cancelled between two deliveries, so the documentation recommends
 durable publication for transactions. The grace that keeps other relays away from new events counts
@@ -124,11 +128,13 @@ transaction recorded. A version conflict and a duplicate event id are never retr
 - No schema change and no new setting.
 - The closure can run more than once, so it must be free of side effects, like `handle`.
 
-- A `PublishFailed` of a plain `bus.dispatch` inside the closure looks like one of the transaction when
-  the closure passes it on. The closure's error type belongs to the application, so Arc cannot mark it
-  without another error variant that every caller has to handle; the documentation warns instead.
-- `EventStoreError` has a new variant. `arc-laravel`'s store does not return it yet: there, a
-  connection lost during the commit is still a `DatabaseError`.
+- A saved transaction whose delivery failed has its own variant, `CommittedDeliveryFailed`, so a
+  `PublishFailed` of a plain `bus.dispatch` that the closure passes on can no longer be mistaken for
+  it. Code that matched `PublishFailed` after `transaction` to mean "saved" must match the new variant
+  ([Migrating to 0.14](../migrating-to-0.14.md#step-6-treat-committeddeliveryfailed-as-saved-after-commandbustransaction)).
+  `arc-web` answers it with 500 and `"error":"CommittedDeliveryFailed"`.
+- `EventStoreError` has a new variant, `CommitUnknown`. Every built-in store returns it, `arc-laravel`'s
+  too (for an append outside the application's own `db::transaction`).
 
 ## Not chosen
 

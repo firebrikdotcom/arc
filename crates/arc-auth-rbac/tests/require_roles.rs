@@ -8,7 +8,7 @@ use actix_web::{
     web, App, HttpMessage, HttpResponse,
 };
 use arc_auth_core::{
-    AuthError, CollectionPage, CollectionQuery, Identity, IdentityStore, RoleActor,
+    AuthError, CollectionPage, CollectionQuery, Identity, IdentityStore, RoleActor, RoleChange,
 };
 use arc_auth_rbac::{RbacPlugin, RequireRoles};
 use arc_web::ui::{TemplateBundle, TemplateDef, TemplateName, UiHost, UiRegistry};
@@ -71,6 +71,16 @@ impl IdentityStore for Users {
     ) -> Result<Identity, AuthError> {
         unimplemented!()
     }
+    async fn create_user_as(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[String],
+        _: &RoleActor,
+    ) -> Result<Identity, AuthError> {
+        unimplemented!()
+    }
     async fn update_profile(&self, _: &str, _: &str, _: &str) -> Result<Identity, AuthError> {
         unimplemented!()
     }
@@ -78,6 +88,9 @@ impl IdentityStore for Users {
         unimplemented!()
     }
     async fn set_roles(&self, _: &str, _: &[String], _: &RoleActor) -> Result<Identity, AuthError> {
+        unimplemented!()
+    }
+    async fn role_history(&self, _: &str, _: u32) -> Result<Vec<RoleChange>, AuthError> {
         unimplemented!()
     }
     async fn set_active(&self, _: &str, _: bool) -> Result<Identity, AuthError> {

@@ -347,6 +347,29 @@ pub fn event_integrity_key_id() -> String {
     env::var("EVENT_INTEGRITY_KEY_ID").unwrap_or_else(|_| "default".to_string())
 }
 
+/// An on/off setting from the process environment, read like every other one of Arc's:
+/// `true` or `1` is on; unset, empty, `false` or `0` is off; case and surrounding spaces do not
+/// matter. Used for `EVENT_INTEGRITY_SIGN_ACTOR`, `ARC_FORGETTABLE_PAYLOADS` and plugin settings
+/// such as `AUTH_BLOCK_OWN_ROLE_CHANGE`.
+///
+/// # Errors
+///
+/// Any other value: `invalid NAME `value`; expected true or false`. Callers refuse to start.
+pub fn on_off_setting(name: &str) -> io::Result<bool> {
+    let value = env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    parse_on_off_setting(name, value.as_deref())
+}
+
+/// [`on_off_setting`] for a value read elsewhere (`None` when unset).
+///
+/// # Errors
+///
+/// As [`on_off_setting`].
+pub fn parse_on_off_setting(name: &str, value: Option<&str>) -> io::Result<bool> {
+    parse_sign_actor(name, value)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
 /// Whether the signatures of new events also cover their `actor_id`:
 /// `EVENT_INTEGRITY_SIGN_ACTOR`, `false` when unset. Reading events does not depend on it.
 ///
@@ -354,10 +377,7 @@ pub fn event_integrity_key_id() -> String {
 ///
 /// A value other than `true`, `false`, `1` or `0`.
 pub fn event_integrity_sign_actor() -> io::Result<bool> {
-    const NAME: &str = "EVENT_INTEGRITY_SIGN_ACTOR";
-    let value = env::var_os(NAME).map(|value| value.to_string_lossy().into_owned());
-    parse_sign_actor(NAME, value.as_deref())
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+    on_off_setting("EVENT_INTEGRITY_SIGN_ACTOR")
 }
 
 /// The key, its id and whether to sign the actor; `None` when events are not signed.
@@ -375,9 +395,11 @@ pub(crate) fn event_integrity() -> io::Result<Option<(Vec<u8>, String, bool)>> {
 }
 
 /// Whether the database refuses `UPDATE` and `DELETE` on `events`: `ARC_EVENTS_APPEND_ONLY`.
-/// Building the stores installs or repairs the trigger for `true` and removes it for `false`.
-/// `None`, when the variable is unset or empty, leaves the database as it is: it never installs
-/// the trigger, and does not turn off one that is there. Guide: `docs/append-only-events.md`.
+/// The setting only tightens: building the stores installs or repairs the trigger for `true`, and
+/// leaves the database as it is for `false` and for `None` (the variable unset or empty), logging
+/// a trigger that is there. Only the app's `events append-only off` command
+/// ([`crate::es_stack::remove_events_append_only`]) removes it, so one process started with
+/// another value cannot turn it off for every server. Guide: `docs/append-only-events.md`.
 ///
 /// # Errors
 ///
@@ -401,11 +423,7 @@ pub fn events_append_only() -> io::Result<Option<bool>> {
 ///
 /// A value other than `true`, `false`, `1` or `0`.
 pub fn forgettable_payloads() -> io::Result<bool> {
-    const NAME: &str = arc_core::personal::FORGETTABLE_PAYLOADS_ENV;
-    let value = env::var_os(NAME).map(|value| value.to_string_lossy().into_owned());
-    // The same values as every other on/off setting of the event store.
-    parse_sign_actor(NAME, value.as_deref())
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+    on_off_setting(arc_core::personal::FORGETTABLE_PAYLOADS_ENV)
 }
 
 #[cfg(test)]

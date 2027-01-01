@@ -49,18 +49,69 @@ source:
 
 ## Upgrade procedure
 
+Choose the path of your application:
+
+- [An application created with `arc new`](#an-application-created-with-arc-new);
+- [This repository's sample application (`arc-app`)](#this-repositorys-sample-application-arc-app);
+- a [Laravel for Rust](laravel.md) application: change the `arc-core` and `arc-laravel` versions in
+  its `Cargo.toml` (see step 2 below), then run `cargo update -p arc-core -p arc-laravel`. Skip the
+  steps of the two other paths; its own are in the Laravel guide,
+  [from 0.4](laravel.md#moving-from-laravel-for-rust-04) or
+  [from 0.2](laravel.md#moving-from-laravel-for-rust-02).
+
+On every path, **read the release sections below** for each version that you pass, starting with
+[To the next release](#to-the-next-release). They name what breaks, also for `arc-laravel`, and the
+steps to take.
+
+### An application created with `arc new`
+
+1. **Upgrade the CLI**, so that `arc generate` writes code that matches the new crates:
+   ```bash
+   cargo install arc-web-cli --version 0.14.0
+   arc --version
+   ```
+2. **Change the versions** of every `arc-*` dependency in `Cargo.toml`: `arc-core`, `arc-web`, and the
+   ones that `arc plugin add` added (such as `arc-auth-db`, `arc-auth-session`, `arc-auth-jwt`,
+   `arc-auth-rbac`). A breaking release of `arc-core` moves all of them, as in 0.14. A version such as `"0.13.1"` accepts only `0.13.x`, so
+   `cargo update` alone never reaches a minor release such as 0.14, which may break the public
+   API (ADR 0002).
+   ```toml
+   arc-core = "0.14.0"
+   arc-web = "0.14.0"
+   arc-auth-db = "0.14.0"   # and every other arc-* line
+   ```
+   Then update the lockfile. Do not name `arc-ffi` or other crates the application does not use:
+   `cargo update -p` fails for them.
+   ```bash
+   cargo update
+   ```
+3. **Make the changes** that the release sections below list for your application. For 0.14, start
+   with [Migrating to 0.14](migrating-to-0.14.md).
+4. **Run the migrations.** With `arc-auth-db`, run `make setup` instead: it also runs the
+   application's pending migrations and adds the tables that the plugin owns.
+   ```bash
+   make migrate      # or: make setup, with arc-auth-db
+   ```
+5. **Build and test:**
+   ```bash
+   make test
+   ```
+
+The `Makefile` of an `arc new` application has no `doctor`, `lint`, `e2e` or `benthos-config`
+target. Those steps below are only for this repository's sample application.
+
+### This repository's sample application (`arc-app`)
+
 1. **Bump the framework crates** in `crates/arc-app/Cargo.toml` (and the
    workspace) to the new versions. Each `arc-*` crate has
    its own version ([Published Packages](packages.md)). On a breaking release, move every
-   `arc-*` crate your application names together.
+   `arc-*` crate your application names together. For a minor release, change the versions first, as in step 2 above.
+
    ```bash
    cargo update -p arc-web -p arc-stack -p arc-ffi -p arc-core -p arc-es-sqlite
    ```
-   Name only the crates your application uses. A Laravel for Rust application skips the steps
-   below. For a compatible release it runs `cargo update -p arc-core -p arc-laravel`; for a breaking
-   one it follows the Laravel guide, [from 0.4](laravel.md#moving-from-laravel-for-rust-04) or
-   [from 0.2](laravel.md#moving-from-laravel-for-rust-02).
-2. **Run migrations** — framework-shipped Diesel migrations are forward-only.
+   Name only the crates your application uses.
+2. **Run migrations**: framework-shipped Diesel migrations are forward-only.
    ```bash
    make migrate
    ```
@@ -84,13 +135,38 @@ void the upgrade promise.
 
 ## To the next release
 
+### 0.13 to 0.14: API migration
+
+0.14 breaks the public Rust API once, so that later releases can add error variants and request
+fields without breaking applications again. **Follow [Migrating to 0.14](migrating-to-0.14.md)**: an ordered procedure
+with a search command and an exact replacement for each change, and a table from each compiler error
+to its fix. In short:
+
+- `EventStoreError`, `CommandBusError`, `IntegrityError`, `AccessLogError`, `EventBusError` and
+  `AuthError` are `#[non_exhaustive]`: every `match` on them needs a `_` arm (`E0004`).
+- `AppendRequest` is `#[non_exhaustive]`: build it with `AppendRequest::new(..)` and `with_*`
+  setters, and destructure it with `..` (`E0639`, `E0638`).
+- `BatchAppendError` is `#[non_exhaustive]`, with `BatchAppendError::at` and `::whole`, and its
+  `index` is an `Option<usize>` (`E0639`, `E0308`, `E0277`).
+- `IdentityStore::create_user_as` and `role_history` are required (`E0046`).
+- `CommandBus::transaction` returns the new `CommandBusError::CommittedDeliveryFailed` instead of
+  `PublishFailed` when the transaction is saved and a delivery failed. `arc-web` answers it with 500
+  and `"error":"CommittedDeliveryFailed"`. No compiler error.
+- Android resources made with `arc generate resource --ffi` gain the errors `Duplicate` and
+  `CommitUnknown`. No compiler error.
+- Without a compiler error: SQLite applications add the migration `create_forgettable_payloads`;
+  `ARC_EVENTS_APPEND_ONLY=false` never removes the trigger, and older generated applications add
+  the `events append-only off` command; `arc-auth-db` refuses to start with an invalid
+  `AUTH_BLOCK_OWN_ROLE_CHANGE` or without `role_changes`; `arc-laravel` returns `CommitUnknown` for a
+  lost commit.
+
+### What breaks
+
 What breaks, each with its steps below:
 
-- a `match` that lists every variant of `EventStoreError`, `IntegrityError`, `AccessLogError` or
-  `AuthError`;
-- code that builds or destructures an `AppendRequest`, or builds an `ArcConfig` of `arc-laravel`;
-- calls and implementations of `IdentityStore::set_roles`; with `arc-auth-admin`, an `IdentityStore`
-  of your own also needs `create_user_as` and `role_history`, which the compiler does not tell you;
+- the Rust API changes above, in [Migrating to 0.14](migrating-to-0.14.md);
+- code that builds an `ArcConfig` of `arc-laravel`;
+- calls and implementations of `IdentityStore::set_roles`;
 - applications with `arc-auth-db`: run `make setup` again, and create roles before you assign them;
 - code, clients and tests that expect the old error of a repeated event id or of a commit whose
   connection was lost, or an empty 403;
@@ -98,11 +174,15 @@ What breaks, each with its steps below:
 
 ### Logs
 
-Add `arc_core=info,arc_es=info,arc_auth=info` to `RUST_LOG` in the `.env` of every environment:
+Add `arc_core=info,arc_es=info,arc_auth=info` to `RUST_LOG` in the `.env` of every environment, and
+in `.env.example`: `make setup` builds a missing `.env` from it.
 
 ```dotenv
 RUST_LOG=my_app=info,arc_web=info,arc_core=info,arc_es=info,arc_auth=info,actix_web=info
 ```
+
+`my_app` is the package name in your `Cargo.toml`, with each `-` written as `_` (`my-app` becomes
+`my_app`).
 
 `RUST_LOG` shows only the names that it lists, and applications created with 0.13 or earlier list only
 their own name, `arc_web` and `actix_web`. Without the new names, these errors and warnings are not
@@ -111,15 +191,15 @@ shown:
 - `arc_core`: the personal fields of an event are missing, or a delivery failed;
 - `arc_es`: the append-only trigger is still on although the setting is missing, or a start waits for
   another server's schema lock and looks as if it hangs;
-- `arc_auth`: `AUTH_BLOCK_OWN_ROLE_CHANGE` has a value that is not allowed, or a browser session could
-  not be read, saved or ended.
+- `arc_auth`: a browser session could not be read, saved or ended. (A value of
+  `AUTH_BLOCK_OWN_ROLE_CHANGE` that is not allowed now stops the start instead.)
 
 ### Duplicate events
 
 `EventStoreError` has a new variant, `DuplicateEvent { event_id }`: the append carries an event id
 that is already stored. No database change is needed.
 
-- A `match` on `EventStoreError` without a `_` arm needs a new one:
+- To handle it, add an arm before the `_` arm that every `match` on `EventStoreError` now has:
 
   ```rust
   EventStoreError::DuplicateEvent { event_id } => { /* already stored: compare, then answer */ }
@@ -144,13 +224,16 @@ concerns plain `dispatch` and `append`:
 
 - `EventStoreError` has a new variant, `CommitUnknown { message }`: the connection was lost while the
   database was committing, so the events may or may not be stored. On PostgreSQL this used to be a
-  `DatabaseError`. A `match` without a `_` arm needs a new one, and code that sends a command again
+  `DatabaseError`. Code that sends a command again
   after a `DatabaseError` should ask `CommandBusError::is_commit_unknown()` first. See
   [Safe retries](command-bus.md#safe-retries).
-- `arc-laravel` is the exception: its store still reports a commit lost on PostgreSQL as a
-  `DatabaseError`, so `is_commit_unknown()` is `false` there. Send such a command again only if its
-  events have fixed ids.
+- `arc-laravel` returns it too, for an append whose commit lost its answer (PostgreSQL and SQLite);
+  before, it was a `DatabaseError`. See [the Laravel guide](laravel.md#mapping-expected-failures-to-http) for
+  which errors count.
 - A custom `EventStore` that sends its commit over a network should return it too.
+- When the transaction is saved and a delivery fails, `transaction` returns the new
+  `CommandBusError::CommittedDeliveryFailed`, not `PublishFailed`; see
+  [step 6 of Migrating to 0.14](migrating-to-0.14.md#step-6-treat-committeddeliveryfailed-as-saved-after-commandbustransaction).
 - A custom `EventStore` keeps compiling. To support transactions, implement `append_batch` and
   `transaction_scope` together. A wrapper around another store must forward both; without that,
   transactions through it fail with `EventStoreError::Unsupported`.
@@ -175,8 +258,7 @@ off does not change that. Also read [what it costs](integrity-chain.md#sign-the-
 
 For your code:
 
-- `IntegrityError` has a new variant, `ActorSigningUnsupported`: a `match` without a `_` arm needs a
-  new one.
+- `IntegrityError` has a new variant, `ActorSigningUnsupported`.
 - Code that recomputes stored signatures with `sign_event` should call
   `arc_core::integrity::verify_event`, which knows both formats. The same goes for scripts that read
   `integrity_signature`: it can now start with `v2:`.
@@ -185,16 +267,22 @@ For your code:
 
 ### Append-only events table
 
-Nothing changes unless you set `ARC_EVENTS_APPEND_ONLY=true`. There is no migration: Arc installs and
-removes the trigger at start. Before you turn it on:
+Nothing changes unless you set `ARC_EVENTS_APPEND_ONLY=true`. There is no migration: Arc installs the
+trigger at start. The setting only tightens: **no value removes the trigger**, not `false` and not
+deleting the line. To remove it, run the app's one-shot command `events append-only off` (see
+[Turn it off](append-only-events.md#turn-it-off)). Before you turn it on:
 
-- Give every process the same value. A process without the setting, or with an older Arc version, leaves
-  the trigger as it is. Only a start with `ARC_EVENTS_APPEND_ONLY=false` removes it: **deleting the line
-  does not turn it off**.
+- Give every process the same value. A process without the setting, with `false`, or with an older Arc
+  version leaves the trigger as it is and logs that it is on.
 - Look for code, scripts and tests that run `UPDATE`, `DELETE` or `TRUNCATE` on `events`: they will
   fail. See [Change events on purpose](append-only-events.md#change-events-on-purpose).
-- To go back to an older Arc version without the trigger, start once with
-  `ARC_EVENTS_APPEND_ONLY=false` first.
+- An application generated before 0.14 has no `events` command: add it with
+  [step 10 of Migrating to 0.14](migrating-to-0.14.md#step-10-add-the-events-command-to-srcmainrs).
+- Code written against a pre-release build of 0.14 that called
+  `SqliteEventStore::apply_append_only(false)` or `PostgresEventStore::with_append_only(false)` to
+  remove the trigger (tests that edit `events` by hand, for example) now leaves it in place, without a
+  compiler error: call `remove_append_only()` instead ([step 9](migrating-to-0.14.md#step-9-replace-code-that-removed-the-append-only-trigger-with-false)).
+- To go back to an older Arc version without the trigger, run `events append-only off` first.
 
 ### Access log in PostgreSQL
 
@@ -203,24 +291,32 @@ Nothing changes unless you set `ACCESS_LOG_DRIVER=postgres` (see
 at the next start; entries of an existing SQLite journal are not copied. If your database already
 has a table named `access_log`, the server does not start with this driver.
 
-`AccessLogError` has two new variants, `Unsupported` and `Database`: a `match` that lists every
-variant needs an arm for each. Your own `AccessLogger` keeps compiling; its `search` returns
+`AccessLogError` has two new variants, `Unsupported` and `Database`. Your own `AccessLogger` keeps compiling; its `search` returns
 `Unsupported` until you write one.
 
 ### Forgettable payloads
 
-Nothing changes unless you set `ARC_FORGETTABLE_PAYLOADS=true` and choose fields. There is no migration:
-Arc creates the two tables at the first start with the setting on. To use it, follow
+Nothing changes unless you set `ARC_FORGETTABLE_PAYLOADS=true` and choose fields. The two tables of the
+fields, `event_personal_data` and `event_personal_erasures`:
+
+- **SQLite:** come from a new Arc migration. An application created with `arc new` before 0.14 must add
+  `migrations/2026-12-28-000001_create_forgettable_payloads/` with the `up.sql` and `down.sql` in
+  [step 8 of Migrating to 0.14](migrating-to-0.14.md#step-8-add-the-forgettable-payloads-migration-sqlite), then run `make migrate`. Without them, a start with the
+  setting on stops with "ARC_FORGETTABLE_PAYLOADS=true, but the tables event_personal_data and
+  event_personal_erasures are missing"; with the setting off nothing changes. New applications and
+  `arc-app` have the migration.
+- **PostgreSQL:** no change: Arc creates them at the first start with the setting on.
+
+To use it, follow
 [Turn it on](forgettable-payloads.md#turn-it-on). Upgrade every process first, and do not go back to an
 older Arc version after the first event with such fields: it would show markers as values.
 
 For your code:
 
-- `AppendRequest` has a new field, `personal`. Code that builds one adds `personal: Vec::new()`. A store
+- `AppendRequest` has a new field, `personal` (empty unless set with `with_personal`). A store
   of your own that destructures it must refuse a request where it is not empty
   (`arc_core::personal::not_enabled()`), or save it.
-- `EventStoreError` has a new variant, `PersonalDataMismatch { event_id }`: a `match` without a `_` arm
-  needs a new one.
+- `EventStoreError` has a new variant, `PersonalDataMismatch { event_id }`.
 - An event store of your own that wraps another one must forward `supports_personal_data`,
   `personal_data` and `erase_subject`.
 - Projectors that an earlier `arc generate resource` or `arc new` made stop at the first erased name. The
@@ -232,7 +328,8 @@ For your code:
 ### Several resources with an API
 
 In an app with more than one `arc generate resource ... --api`, only the first resource answered, and
-the others gave 404. Correct every existing resource before you generate another one: an old one that
+the others gave 404. When the first one was generated with `--api-auth jwt` or `--roles`, the others
+answered 401 or 403 instead, by the first resource's login and roles. Correct every existing resource before you generate another one: an old one that
 is registered first also hides the new ones. Change its `src/domain/<resource>/api.rs`. The addresses
 stay the same:
 
@@ -258,8 +355,16 @@ To let some roles only read, see
 [Separate roles for reading and changing](auth-plugins.md#separate-roles-for-reading-and-changing).
 Look first for `GET` routes that change data: they count as reading.
 
-`arc generate resource` is stricter. `--roles "viewer, editor"` is now refused; write
-`viewer,editor`, and check resources you generated earlier for a role that starts with a space. As
+`arc generate resource` is stricter. `--roles "viewer, editor"` and `--roles "my role"` are now
+refused, and the error shows the list corrected (`viewer,editor`). Check resources you generated
+earlier for a role that starts with a space:
+
+```bash
+grep -rnE 'RequireRoles::new\(&\[[^]]*" ' src/
+```
+
+A role other than `admin` and `user` must be created before you assign it; the command now reminds
+you (see [Create a role](auth-plugins.md#create-a-role)). As
 before, `--roles` needs `--api-auth jwt` or `--ui-auth session` in the same command. New: if the
 command still leaves the API open (`--api --ui --ui-auth session`, no `--api-auth jwt`) or the browser
 pages open (`--api --ui --api-auth jwt` without `arc-auth-session` in the application), it generates
@@ -268,16 +373,17 @@ open part.
 
 Generated `--ui` applications serve their home page at `/`, not `/home`. In an existing
 application, change `href="/home"` to `href="/"` in `resources/views/layouts/public.html`,
-`resources/views/errors/404.html` and `resources/views/errors/500.html`, unless you added a `/home`
-route.
+`resources/views/errors/403.html`, `resources/views/errors/404.html` and
+`resources/views/errors/500.html`, unless you added a `/home` route. Do it in `errors/403.html`
+before you register it as [the access denied page](ui.md#the-access-denied-page).
 
 ### Role history
 
 Only for applications with `arc-auth-db`:
 
 1. **Run `make setup` again** on each database, with the new version and before you serve it. It
-   adds the `role_changes` table, and also runs the application's pending migrations. Until then, changing roles and creating a
-   user with roles fail with "run `make setup`"; signing in and reading keep working. If you manage
+   adds the `role_changes` table, and also runs the application's pending migrations. Until then, the server does not start:
+   ``plugin auth-db cannot start: the role_changes table is missing; run `make setup` to create it``. If you manage
    the PostgreSQL schema yourself, apply `arc_auth_db::POSTGRES_ROLE_CHANGES_MIGRATION`.
 2. **Say who changes roles.** `set_roles` has a third argument:
 
@@ -292,27 +398,48 @@ Only for applications with `arc-auth-db`:
    does not exist and report success. They now fail with `AuthError::UnknownRoles` and change
    nothing. See [Create a role](auth-plugins.md#create-a-role).
 
-`AuthError` has two new variants, `UnknownRoles` and `OwnRoleChange`: a `match` that lists every
-variant needs an arm for each. `set_roles` with the roles a user already has no longer ends their
+`AuthError` has two new variants, `UnknownRoles` and `OwnRoleChange`. `set_roles` with the roles a user already has no longer ends their
 browser sessions; to sign someone out everywhere, change their password or deactivate them.
 
-Your own `IdentityStore` needs the new `set_roles` argument. The admin pages also call
-`create_user_as` and `role_history`, whose defaults return an error, so write them if you use
-`arc-auth-admin`.
+Your own `IdentityStore` needs the new `set_roles` argument, and you must implement `create_user_as`
+and `role_history` ([step 5 of Migrating to 0.14](migrating-to-0.14.md#step-5-implement-create_user_as-and-role_history-in-your-identitystore)). If your store keeps no history, `create_user_as` may call `create_user`, and
+`role_history` may return `Ok(vec![])`. Either way, `set_roles` must return `AuthError::UnknownRoles`
+for a role that does not exist, and change nothing.
 
 Changes made directly in the database are not recorded. To refuse administrators changing their own
-roles, set `AUTH_BLOCK_OWN_ROLE_CHANGE=true`.
+roles, set `AUTH_BLOCK_OWN_ROLE_CHANGE=true`. A value other than `true`, `false`, `1`, `0` or empty
+stops the start (``plugin auth-db cannot start: invalid AUTH_BLOCK_OWN_ROLE_CHANGE `ture`; expected true or false``):
+check the value in every `.env` before you upgrade.
 
-For the history to read well on a phone, copy the `.data-table--stack` rules from a new `--ui`
-application's `public/styles.css` into yours. Without them the table scrolls sideways. Copy these two
-as well: the first shows role names in the letter case they are stored in (`Admin` and `admin` are
-different roles), the second wraps a long user name in the page heading
-and the breadcrumbs.
+A plugin of your own can refuse a start the same way, with the new `ArcPlugin::check` hook. Its default
+does nothing, so existing plugins compile unchanged: see
+[Checks before a start](auth-plugins.md#checks-before-a-start-for-plugin-authors).
 
-```css
-.badge--verbatim { text-transform: none; }
-.page-head h1, .breadcrumbs { overflow-wrap: anywhere; }
-```
+Optional, for the pages to read well: add these rules to your `public/styles.css`. They are in the
+`public/styles.css` of a new `--ui` application.
+
+- On a phone, the history table shows each row as a block, instead of scrolling sideways:
+
+  ```css
+  @media (max-width: 40rem) {
+    .data-table--stack, .data-table--stack tbody, .data-table--stack tr { display: block; }
+    .data-table--stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .data-table--stack tr { padding: .5rem 1rem; border-bottom: 1px solid var(--border); }
+    .data-table--stack tr:last-child { border-bottom: 0; }
+    .data-table--stack td { position: relative; display: block; min-height: 1.9rem; padding: .35rem 0 .35rem 7.25rem; border: 0; overflow-wrap: anywhere; }
+    .data-table--stack td::before { content: attr(data-label); position: absolute; left: 0; color: var(--ink-muted); font: 800 .68rem var(--mono); text-transform: uppercase; }
+  }
+  ```
+
+- Role names show in the letter case they are stored in (`Admin` and `admin` are different roles),
+  a long user name wraps in the page heading and the breadcrumbs, and a field that a form error
+  scrolls to stays below the top bar:
+
+  ```css
+  .badge--verbatim { text-transform: none; }
+  .page-head h1, .breadcrumbs { overflow-wrap: anywhere; }
+  .field input { scroll-margin-top: 6rem; }
+  ```
 
 ## Compatibility notes
 

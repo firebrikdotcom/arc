@@ -221,6 +221,9 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             for warning in created.warnings {
                 eprintln!("warning: {warning}");
             }
+            for reminder in created.reminders {
+                println!("Next: {reminder}");
+            }
             Ok(())
         }
         Some("console") => {

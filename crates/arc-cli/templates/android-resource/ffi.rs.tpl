@@ -24,6 +24,14 @@ pub enum {{Type}}ResourceError {
     AlreadyExists,
     #[error("{{module}} changed concurrently; refresh before editing")]
     Conflict,
+    /// The change's event id is already stored: a resend of a change that was saved before
+    /// (an offline queue can count it as saved once it compared the stored change).
+    #[error("this change was already saved")]
+    Duplicate,
+    /// The commit's answer was lost: the change may or may not be saved. Send it again with the
+    /// same event ids; a `Duplicate` then says that it was saved.
+    #[error("the change may or may not have been saved; check before sending it again")]
+    CommitUnknown,
     #[error("storage operation failed")]
     Storage,
     #[error("the change was committed but delivery failed; refresh before making another change")]
@@ -47,7 +55,10 @@ impl From<CommandBusError> for {{Type}}ResourceError {
                 _ => Self::Storage,
             },
             CommandBusError::AppendFailed { source: EventStoreError::ConcurrencyConflict { .. }, .. } => Self::Conflict,
-            CommandBusError::PublishFailed { .. } => Self::CommittedDeliveryFailed,
+            CommandBusError::AppendFailed { source: EventStoreError::DuplicateEvent { .. }, .. } => Self::Duplicate,
+            CommandBusError::AppendFailed { source: EventStoreError::CommitUnknown { .. }, .. } => Self::CommitUnknown,
+            CommandBusError::PublishFailed { .. } | CommandBusError::CommittedDeliveryFailed { .. } => Self::CommittedDeliveryFailed,
+            // Both enums are non-exhaustive: a variant added later is a storage failure.
             _ => Self::Storage,
         }
     }

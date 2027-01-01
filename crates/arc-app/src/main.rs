@@ -122,6 +122,11 @@ async fn main() -> std::io::Result<()> {
         }
         "migrate" => commands::migrate::run(&args).await,
         "seed" => commands::seed::run().await,
+        // `events append-only off`: ARC_EVENTS_APPEND_ONLY only ever installs the trigger.
+        "events" => {
+            let database = arc_web::helpers::config::DatabaseConfig::from_env_pinned(None)?;
+            arc_web::commands::events::run(&args[2..], &database).await
+        }
         _ => {
             error!("Unknown command: {}", command);
             Ok(())

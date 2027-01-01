@@ -344,15 +344,7 @@ async fn projections<B: Backend>(db: &B) -> (Box<InProcessEventBus>, Arc<dyn Rea
 }
 
 fn request<'a>(kind: &'a str, id: &'a str, events: Vec<Event>, durable: bool) -> AppendRequest<'a> {
-    AppendRequest {
-        aggregate_type: kind,
-        aggregate_id: id,
-        version_check: VersionCheck::New,
-        events,
-        snapshot: None,
-        queue_publication: durable,
-        personal: Vec::new(),
-    }
+    AppendRequest::new(kind, id, VersionCheck::New, events).with_queue_publication(durable)
 }
 
 pub fn moved(kind: &str, id: &str, sequence: i64, event_id: Uuid) -> Event {
@@ -750,12 +742,42 @@ pub async fn a_delivery_failure_after_commit_keeps_the_data<B: Backend>(db: B) {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, CommandBusError::PublishFailed { aggregate_id, .. } if aggregate_id == "a"),
+        matches!(&error, CommandBusError::CommittedDeliveryFailed { aggregate_id, .. } if aggregate_id == "a"),
         "{error:?}"
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(db.count("events").await, 3);
     assert_eq!((failing.len(), published.len()), (1, 1));
+}
+
+/// `work` calls the bus's own `dispatch`, which saves on its own and then fails to deliver, and
+/// passes that `PublishFailed` on with `?`. The caller gets the `PublishFailed` back, not
+/// `CommittedDeliveryFailed`: the transaction's own command is not saved.
+pub async fn a_forwarded_inner_publish_failure_is_not_a_commit<B: Backend>(db: B) {
+    let store = db.store().await;
+    let failing = Published::failing(1);
+    let published = Published::default();
+    let accounts = &bus::<Account>(store.clone(), &failing);
+    let ledger = &bus::<Ledger>(store.clone(), &published);
+    let error = accounts
+        .transaction(|tx| async move {
+            tx.dispatch(ledger, Record("l".into()), ctx()).await?;
+            accounts.dispatch(deposit("a", 1), ctx()).await?;
+            Ok::<_, CommandBusError>(())
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CommandBusError::PublishFailed { aggregate_id, .. } if aggregate_id == "a"),
+        "{error:?}"
+    );
+    assert!(!matches!(
+        error,
+        CommandBusError::CommittedDeliveryFailed { .. }
+    ));
+    // Only the plain dispatch is saved; the transaction's ledger command is not.
+    assert_eq!(db.count("events").await, 1);
+    assert_eq!(published.len(), 0);
 }
 
 /// With durable publication a failed delivery stays pending, and the relay delivers it.
@@ -883,7 +905,7 @@ pub async fn a_refused_batch_leaves_no_rows<B: Backend>(db: B) {
         .append_batch(vec![first(Uuid::new_v4()), stale])
         .await
         .unwrap_err();
-    assert_eq!(error.index, 1);
+    assert_eq!(error.index, Some(1));
     assert!(
         matches!(error.source, EventStoreError::ConcurrencyConflict { .. }),
         "{error:?}"
@@ -1089,6 +1111,7 @@ macro_rules! all_transaction_tests {
             duplicate_event_ids_save_nothing,
             transient_failure_reruns_whole_closure,
             a_delivery_failure_after_commit_keeps_the_data,
+            a_forwarded_inner_publish_failure_is_not_a_commit,
             a_failed_durable_delivery_is_relayed,
             batch_events_are_acknowledged_by_their_own_bus,
             crash_before_delivery_is_relayed,

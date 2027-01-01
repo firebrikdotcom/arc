@@ -2122,6 +2122,64 @@ async fn the_unique_key_upgrade_scopes_events_by_search_path() {
     admin.close().await.unwrap();
 }
 
+/// ADR 0009: a `COMMIT` that the server refused rolled back, so the append is a `DatabaseError`;
+/// a `COMMIT` without an answer (the session ended while committing) may have taken effect, so it
+/// is `CommitUnknown`, as in `arc_es_postgres`. A deferred constraint trigger fails or ends the
+/// session at the commit itself.
+#[tokio::test]
+async fn a_refused_commit_is_a_database_error_and_a_lost_one_is_commit_unknown() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let app = db.migrated().await;
+    let store = store(&app).await;
+    app.scope(async || {
+        exec(
+            "CREATE FUNCTION arc_test_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF NEW.aggregate_id = 'refused' THEN RAISE EXCEPTION 'refused at commit'; END IF; \
+               IF NEW.aggregate_id = 'lost' THEN PERFORM pg_terminate_backend(pg_backend_pid()); \
+               END IF; \
+               RETURN NULL; \
+             END $$",
+        )
+        .await;
+        exec(
+            "CREATE CONSTRAINT TRIGGER arc_test_at_commit AFTER INSERT ON events \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION arc_test_at_commit()",
+        )
+        .await;
+        let append = async |id: &str| {
+            let event = stamped_event("Account", id, 1, "AccountOpened", json!({}));
+            store
+                .append_to("Account", id, VersionCheck::New, vec![event])
+                .await
+        };
+
+        let refused = append("refused").await.unwrap_err();
+        assert!(
+            matches!(refused, EventStoreError::DatabaseError { .. }),
+            "{refused:?}"
+        );
+        assert!(
+            refused.to_string().contains("refused at commit"),
+            "{refused}"
+        );
+
+        let lost = append("lost").await.unwrap_err();
+        assert!(
+            matches!(lost, EventStoreError::CommitUnknown { .. }),
+            "{lost:?}"
+        );
+
+        // The pool replaces the ended session; neither append took effect.
+        append("kept").await.unwrap();
+        assert_eq!(count("events", "").await, 1);
+    })
+    .await;
+}
+
 // ── Lost connections ────────────────────────────────────────────────────────────────────────
 
 /// The pid of the other session on `observer`'s database whose `pg_stat_activity` row matches

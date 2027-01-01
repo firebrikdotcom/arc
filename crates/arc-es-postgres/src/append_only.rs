@@ -58,101 +58,159 @@ fn attempt_time(deadlock_timeout: Duration) -> Duration {
     (deadlock_timeout + Duration::from_millis(500)).clamp(MIN_ATTEMPT, MAX_ATTEMPT)
 }
 
-/// Make the trigger on `events` match `setting`; `None` changes nothing, and logs a trigger that
-/// is there. The caller holds the schema lock on `conn`, outside a transaction. When nothing has
-/// to change, this takes no lock on `events`.
+/// What a start or the removal command does.
+#[derive(Clone, Copy)]
+enum Action {
+    Install,
+    Remove,
+    /// Only reading, with this setting (`false` or not set).
+    Read(Option<bool>),
+}
+
+/// The catalog state of the trigger on the `events` table of `search_path`.
+struct State {
+    schema: String,
+    database: String,
+    installed: Option<bool>,
+    present: bool,
+    body: Option<String>,
+    shared: bool,
+}
+
+impl State {
+    async fn read(conn: &mut sqlx::PgConnection, action: Action) -> EventStoreResult<Self> {
+        let failed = |error| failure(action, &error);
+        let state = sqlx::query(STATE)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(failed)?;
+        Ok(Self {
+            schema: state.try_get("events_schema").map_err(failed)?,
+            database: state.try_get("database").map_err(failed)?,
+            installed: state.try_get("installed").map_err(failed)?,
+            present: state.try_get("present").map_err(failed)?,
+            body: state.try_get("body").map_err(failed)?,
+            shared: state.try_get("shared").map_err(failed)?,
+        })
+    }
+
+    /// Written by hand from the guide, it can be indented in another way.
+    fn same_function(&self) -> bool {
+        self.body
+            .as_deref()
+            .is_some_and(|body| body.split_whitespace().eq(FUNCTION_BODY.split_whitespace()))
+    }
+}
+
+/// Install or repair the trigger on `events` for `Some(true)`; `false` and `None` change nothing,
+/// and log a trigger that is there (the setting only tightens). The caller holds the schema lock
+/// on `conn`, outside a transaction. When nothing has to change, this takes no lock on `events`.
 pub(crate) async fn apply(
     conn: &mut sqlx::PgConnection,
     setting: Option<bool>,
     policy: SchemaLockPolicy,
 ) -> EventStoreResult<()> {
-    let failed = |error| failure(setting, &error);
-    let state = sqlx::query(STATE)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(failed)?;
-    let schema: String = state.try_get("events_schema").map_err(failed)?;
-    let installed: Option<bool> = state.try_get("installed").map_err(failed)?;
-    let present: bool = state.try_get("present").map_err(failed)?;
-    let body: Option<String> = state.try_get("body").map_err(failed)?;
-    let shared: bool = state.try_get("shared").map_err(failed)?;
-
-    // Written by hand from the guide, it can be indented in another way.
-    let same = |body: &str| body.split_whitespace().eq(FUNCTION_BODY.split_whitespace());
-    let same_function = body.as_deref().is_some_and(same);
-    let Some(on) = setting else {
-        let database: String = state.try_get("database").map_err(failed)?;
-        if present && !first_time(format!("{database}.{schema}")) {
-            return Ok(());
-        }
-        if installed == Some(true) && same_function {
-            tracing::info!(
-                schema,
-                "ARC_EVENTS_APPEND_ONLY is not set, and the trigger that refuses UPDATE, DELETE \
-                 and TRUNCATE on events is still on. To turn it off, set \
-                 ARC_EVENTS_APPEND_ONLY=false and start again"
-            );
-        } else if present {
-            tracing::warn!(
-                schema,
-                "ARC_EVENTS_APPEND_ONLY is not set, and the append-only trigger on events is \
-                 there but disabled or changed. Start with ARC_EVENTS_APPEND_ONLY=true to repair \
-                 it, or with false to remove it"
-            );
-        }
-        return Ok(());
-    };
-
+    if setting != Some(true) {
+        return log(conn, setting).await;
+    }
+    let state = State::read(conn, Action::Install).await?;
+    let schema = &state.schema;
     let mut statements = Vec::new();
-    if on {
-        if !same_function {
-            statements.push(format!(
-                "CREATE OR REPLACE FUNCTION {schema}.arc_events_append_only() RETURNS trigger \
-                 LANGUAGE plpgsql AS $arc${FUNCTION_BODY}$arc$"
-            ));
-        }
-        if installed != Some(true) {
-            if present {
-                statements.push(format!(
-                    "DROP TRIGGER arc_events_append_only ON {schema}.events"
-                ));
-            }
-            statements.push(format!(
-                "CREATE TRIGGER arc_events_append_only BEFORE UPDATE OR DELETE OR TRUNCATE \
-                 ON {schema}.events FOR EACH STATEMENT \
-                 EXECUTE FUNCTION {schema}.arc_events_append_only()"
-            ));
-        }
-    } else if present {
+    if !state.same_function() {
         statements.push(format!(
-            "DROP TRIGGER arc_events_append_only ON {schema}.events"
+            "CREATE OR REPLACE FUNCTION {schema}.arc_events_append_only() RETURNS trigger \
+             LANGUAGE plpgsql AS $arc${FUNCTION_BODY}$arc$"
         ));
-        // An application may use the function for a table of its own.
-        if body.is_some() && !shared {
-            statements.push(format!("DROP FUNCTION {schema}.arc_events_append_only()"));
+    }
+    if state.installed != Some(true) {
+        if state.present {
+            statements.push(format!(
+                "DROP TRIGGER arc_events_append_only ON {schema}.events"
+            ));
         }
+        statements.push(format!(
+            "CREATE TRIGGER arc_events_append_only BEFORE UPDATE OR DELETE OR TRUNCATE \
+             ON {schema}.events FOR EACH STATEMENT \
+             EXECUTE FUNCTION {schema}.arc_events_append_only()"
+        ));
     }
     if statements.is_empty() {
         return Ok(());
     }
+    // Replacing a trigger waits for readers too, creating one only for writers.
+    let action = Action::Install;
+    change(conn, action, state.present, &statements.join(";\n"), policy).await?;
+    tracing::info!(
+        schema,
+        "ARC_EVENTS_APPEND_ONLY is true: installed the trigger that refuses UPDATE, DELETE and \
+         TRUNCATE on events"
+    );
+    Ok(())
+}
 
-    // Removing a trigger waits for readers too, creating one only for writers.
-    let needs_exclusive = present;
-    change(conn, on, needs_exclusive, &statements.join(";\n"), policy).await?;
-    if on {
-        tracing::info!(
-            schema,
-            "ARC_EVENTS_APPEND_ONLY is true: installed the trigger that refuses UPDATE, DELETE and \
-             TRUNCATE on events"
-        );
+/// The setting is `false` or not set: only say what is there, once per `events` table.
+async fn log(conn: &mut sqlx::PgConnection, setting: Option<bool>) -> EventStoreResult<()> {
+    let state = State::read(conn, Action::Read(setting)).await?;
+    let schema = &state.schema;
+    if !state.present || !first_time(format!("{}.{schema}", state.database)) {
+        return Ok(());
+    }
+    let value = match setting {
+        Some(_) => "ARC_EVENTS_APPEND_ONLY is false",
+        None => "ARC_EVENTS_APPEND_ONLY is not set",
+    };
+    if state.installed == Some(true) && state.same_function() {
+        if setting.is_some() {
+            tracing::warn!(
+                schema,
+                "{value}, and the trigger that refuses UPDATE, DELETE and TRUNCATE on events is \
+                 still on: the setting never removes it. To remove it, run the app's `events \
+                 append-only off` command once (docs/append-only-events.md)"
+            );
+        } else {
+            tracing::info!(
+                schema,
+                "{value}, and the trigger that refuses UPDATE, DELETE and TRUNCATE on events is \
+                 still on. To remove it, run the app's `events append-only off` command once \
+                 (docs/append-only-events.md)"
+            );
+        }
     } else {
         tracing::warn!(
             schema,
-            "ARC_EVENTS_APPEND_ONLY is false: removed the trigger that refused UPDATE, DELETE and \
-             TRUNCATE on events. If other servers have it on, give every server the same value"
+            "{value}, and the append-only trigger on events is there but disabled or changed. \
+             Start with ARC_EVENTS_APPEND_ONLY=true to repair it, or run the app's `events \
+             append-only off` command to remove it"
         );
     }
     Ok(())
+}
+
+/// Remove Arc's trigger (and its function, unless another trigger uses it); whether there was a
+/// trigger. The caller holds the schema lock on `conn`, outside a transaction.
+pub(crate) async fn remove(
+    conn: &mut sqlx::PgConnection,
+    policy: SchemaLockPolicy,
+) -> EventStoreResult<bool> {
+    let state = State::read(conn, Action::Remove).await?;
+    let schema = &state.schema;
+    if !state.present {
+        return Ok(false);
+    }
+    let mut statements = vec![format!(
+        "DROP TRIGGER arc_events_append_only ON {schema}.events"
+    )];
+    // An application may use the function for a table of its own.
+    if state.body.is_some() && !state.shared {
+        statements.push(format!("DROP FUNCTION {schema}.arc_events_append_only()"));
+    }
+    change(conn, Action::Remove, true, &statements.join(";\n"), policy).await?;
+    tracing::warn!(
+        schema,
+        "events append-only off: removed the trigger that refused UPDATE, DELETE and TRUNCATE on \
+         events. A server that starts with ARC_EVENTS_APPEND_ONLY=true installs it again"
+    );
+    Ok(true)
 }
 
 /// Whether this process has not logged the trigger of this `events` table yet: a server sets its
@@ -167,7 +225,7 @@ fn first_time(events: String) -> bool {
 /// transaction holds them up: try again with short waits, within the schema lock policy's limit.
 async fn change(
     conn: &mut sqlx::PgConnection,
-    on: bool,
+    action: Action,
     needs_exclusive: bool,
     statements: &str,
     policy: SchemaLockPolicy,
@@ -175,7 +233,7 @@ async fn change(
     let deadlock_timeout: i64 = sqlx::query_scalar(DEADLOCK_TIMEOUT)
         .fetch_one(&mut *conn)
         .await
-        .map_err(|error| failure(Some(on), &error))?;
+        .map_err(|error| failure(action, &error))?;
     let deadlock_timeout = Duration::from_millis(deadlock_timeout.unsigned_abs());
     let wait = attempt_time(deadlock_timeout);
     let hint = if wait <= deadlock_timeout {
@@ -183,6 +241,10 @@ async fn change(
          very long: end it with pg_cancel_backend if you cannot wait"
     } else {
         ""
+    };
+    let what = match action {
+        Action::Install => "ARC_EVENTS_APPEND_ONLY=true",
+        _ => "events append-only off",
     };
     let started = Instant::now();
     let mut next_warning = Duration::ZERO;
@@ -195,7 +257,7 @@ async fn change(
             .as_database_error()
             .is_some_and(|db| db.code().as_deref() == Some("55P03"));
         if !locked {
-            return Err(failure(Some(on), &error));
+            return Err(failure(action, &error));
         }
         let waited = started.elapsed();
         let give_up = policy.timeout().is_some_and(|limit| waited >= limit);
@@ -207,9 +269,8 @@ async fn change(
         if give_up {
             return Err(EventStoreError::database(format!(
                 "gave up after {}s waiting for a lock on events to change its append-only trigger \
-                 (ARC_EVENTS_APPEND_ONLY={on}, {SCHEMA_LOCK_TIMEOUT_ENV}), held by {holder}. Let that \
-                 transaction or maintenance (such as VACUUM) finish or end it, then start \
-                 again{hint}",
+                 ({what}, {SCHEMA_LOCK_TIMEOUT_ENV}), held by {holder}. Let that transaction or \
+                 maintenance (such as VACUUM) finish or end it, then try again{hint}",
                 waited.as_secs(),
             )));
         }
@@ -218,7 +279,7 @@ async fn change(
             waited_secs = waited.as_secs(),
             holder = %holder,
             "waiting for a lock on events to change its append-only trigger \
-             (ARC_EVENTS_APPEND_ONLY={on}), held by {holder}{hint}"
+             ({what}), held by {holder}{hint}"
         );
         tokio::time::sleep(wait).await;
     }
@@ -240,31 +301,33 @@ async fn attempt(
     tx.commit().await
 }
 
-/// A startup error that names the setting and, where the cause is known, what to do.
-fn failure(setting: Option<bool>, error: &sqlx::Error) -> EventStoreError {
+/// A startup error that names the setting (or the command) and, where the cause is known, what
+/// to do.
+fn failure(action: Action, error: &sqlx::Error) -> EventStoreError {
     let code = error.as_database_error().and_then(|db| db.code());
-    let hint = match (code.as_deref(), setting) {
-        (Some("42501"), Some(true)) => {
+    let hint = match (code.as_deref(), action) {
+        (Some("42501"), Action::Install) => {
             ". The database role needs the TRIGGER right on events and CREATE on its schema, and \
              must own events (and the function arc_events_append_only) to replace a trigger that \
              was changed or disabled"
         }
-        (Some("42501"), Some(false)) => {
-            ". Only the owner of events can remove the trigger: start once with that role, or \
-             remove it by hand"
+        (Some("42501"), Action::Remove) => {
+            ". Only the owner of events can remove the trigger: run the command with that role, \
+             or remove it by hand"
         }
         // Another return type, or a procedure or an aggregate.
-        (Some("42P13" | "42809"), Some(true)) => {
+        (Some("42P13" | "42809"), Action::Install) => {
             ". The schema of events already has a function arc_events_append_only() that is not \
              Arc's: rename it (ALTER ROUTINE arc_events_append_only() RENAME TO ...) or drop it, \
              then start again"
         }
         _ => "",
     };
-    let (value, action) = match setting {
-        Some(true) => ("ARC_EVENTS_APPEND_ONLY=true", "install"),
-        Some(false) => ("ARC_EVENTS_APPEND_ONLY=false", "remove"),
-        None => ("ARC_EVENTS_APPEND_ONLY is not set", "look up"),
+    let (value, action) = match action {
+        Action::Install => ("ARC_EVENTS_APPEND_ONLY=true", "install"),
+        Action::Remove => ("events append-only off", "remove"),
+        Action::Read(Some(_)) => ("ARC_EVENTS_APPEND_ONLY=false", "look up"),
+        Action::Read(None) => ("ARC_EVENTS_APPEND_ONLY is not set", "look up"),
     };
     EventStoreError::database(format!(
         "{value}: could not {action} the append-only trigger on events: {error}{hint}. See \

@@ -4,7 +4,7 @@ use arc_core::audit::AuditMetadata;
 use arc_core::event::{Event, NewEvent};
 use arc_core::event_store::VersionCheck;
 use arc_stack::config::{events_append_only, DatabaseDriver};
-use arc_stack::es_stack::build_stores;
+use arc_stack::es_stack::{build_stores, remove_events_append_only};
 use serial_test::serial;
 
 const NAME: &str = "ARC_EVENTS_APPEND_ONLY";
@@ -30,7 +30,8 @@ impl Drop for Setting {
 
 /// One start after another on the same database, as an operator changes the setting: each start
 /// appends an event, and `run` (a statement from outside Arc) is refused only while the trigger
-/// is there.
+/// is there. The setting only tightens: `"off"` is the `events append-only off` command before
+/// the start, with the setting unset.
 async fn follows_the_setting(
     driver: DatabaseDriver,
     url: &str,
@@ -38,18 +39,29 @@ async fn follows_the_setting(
 ) {
     let starts = [
         (None, false),
+        (Some("false"), false),
         (Some("true"), true),
         (Some("1"), true),
-        // Deleting the line does not turn it off.
+        // Deleting the line does not turn it off, and neither does `false`.
         (None, true),
-        (Some("false"), false),
-        (None, false),
-        (Some("true"), true),
+        (Some("false"), true),
+        (Some("0"), true),
         (Some(""), true),
-        (Some("0"), false),
+        (Some("off"), false),
+        (None, false),
+        (Some("false"), false),
+        (Some("true"), true),
+        (Some("off"), false),
     ];
     for (n, (value, on)) in starts.into_iter().enumerate() {
-        let _setting = Setting::new(value);
+        let _setting = match value {
+            Some("off") => {
+                let _unset = Setting::new(None);
+                assert!(remove_events_append_only(driver, url).await.unwrap());
+                Setting::new(None)
+            }
+            value => Setting::new(value),
+        };
         let store = build_stores(driver, url).await.unwrap().command_event_store;
         let id = format!("a{n}");
         let event = Event::new(NewEvent {
@@ -94,6 +106,7 @@ async fn a_wrong_value_refuses_to_start(driver: DatabaseDriver, url: &str) {
     );
 }
 
+/// Unset and `false` both leave the trigger as it is; the start only logs them differently.
 #[test]
 #[serial]
 fn append_only_unset_is_not_false() {

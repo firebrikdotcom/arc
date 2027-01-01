@@ -4,36 +4,68 @@ Each crate has its own version. Entries up to 0.13.1 cover all crates; later one
 
 ## Unreleased
 
-A breaking release for Rust code that matches Arc's error enums, builds an `AppendRequest` or an
-`ArcConfig`, or calls `set_roles`, and for applications with `arc-auth-db`, which need `make setup`
-again. The new settings are off by default. Steps for each item:
-[Upgrading](docs/upgrading.md#to-the-next-release).
+A breaking release of `arc-core`, and so of every Arc crate that depends on it, for Rust code that
+matches Arc's error enums, builds an `AppendRequest`, a
+`BatchAppendError` or an `ArcConfig`, implements or calls `IdentityStore`, or handles the result of
+`CommandBus::transaction`, and for applications with `arc-auth-db`, which need `make setup` again. The
+public API breaks once, so that later releases can add error variants and request fields without
+breaking applications. The new settings are off by default. Steps for each item:
+[Upgrading](docs/upgrading.md#to-the-next-release), and for the Rust API, step by step with each
+compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
 
 ### Breaking changes
 
-- New variants, for a `match` without a `_` arm:
+- `EventStoreError`, `CommandBusError`, `IntegrityError`, `AccessLogError`, `EventBusError` and
+  `AuthError` are `#[non_exhaustive]`: every `match` on them needs a `_` arm (`E0004`). Their variants are not, so they
+  can still be built and their fields matched. New variants:
   - `EventStoreError::DuplicateEvent`, `CommitUnknown` and `PersonalDataMismatch`;
+  - `CommandBusError::CommittedDeliveryFailed`;
   - `IntegrityError::ActorSigningUnsupported`;
   - `AccessLogError::Unsupported` and `Database`;
   - `AuthError::UnknownRoles` and `OwnRoleChange`.
-- New field `AppendRequest.personal`, for code that builds or destructures one.
-- `IdentityStore::set_roles` takes a third argument, `&RoleActor`. With `arc-auth-admin`, a store of
-  your own also implements `create_user_as` and `role_history`: it compiles without them, but the admin
-  pages then cannot create users or show role changes.
+- `AppendRequest` is `#[non_exhaustive]`, with a new field `personal`: build one with
+  `AppendRequest::new(aggregate_type, aggregate_id, version_check, events)` and the setters
+  `with_snapshot`, `with_queue_publication` and `with_personal`, and destructure it with `..` (`E0639`,
+  `E0638`). Its fields stay public.
+- `BatchAppendError` is `#[non_exhaustive]`: build it with `BatchAppendError::at(index, source)` or
+  `BatchAppendError::whole(source)` (also `From<EventStoreError>`). Its `index` is now
+  `Option<usize>`, `None` when the transaction failed as a whole (before: `0`), and its text says
+  `the transaction failed: ...` then.
+- `IdentityStore::set_roles` takes a third argument, `&RoleActor`. `create_user_as` and `role_history`
+  are required methods (`E0046`); before, their defaults returned an error at run time, so
+  `arc-auth-admin` could not create users or show role changes with a store of your own.
+- `CommandBus::transaction` returns the new `CommandBusError::CommittedDeliveryFailed { aggregate_id,
+  source }` when the transaction is saved and a delivery failed, instead of `PublishFailed`. A
+  `PublishFailed` out of `transaction` now always means that the transaction saved nothing. `dispatch`
+  is unchanged. `arc-web`'s `AppError` answers it with 500 and
+  `{"error":"CommittedDeliveryFailed","message":"The request was saved, but delivering its events failed. Do not send it again."}`
+  (before: the generic 500 `InternalServerError`).
+- Android resources of `arc generate resource --ffi`: `<Type>ResourceError` has two new variants,
+  `Duplicate` and `CommitUnknown` (before: `Storage`), and `CommittedDeliveryFailed` also covers a
+  transaction. Kotlin gets two new exception subclasses. Existing resources: copy them into
+  `rust/src/domain/<module>/ffi.rs` (see docs/migrating-to-0.14.md).
 - `arc-laravel`: two new `ArcConfig` fields, `integrity_sign_actor` and `event_integrity_sign_actor`,
   for code that builds one by hand.
-- `arc-auth-db` needs the new `role_changes` table: run `make setup` again. Until then, role changes
-  fail.
+- `arc-auth-db` needs the new `role_changes` table: run `make setup` again. Until then the server does
+  not start (``plugin auth-db cannot start: the role_changes table is missing; run `make setup` to create it``).
+- `arc-laravel`: an append whose commit lost its answer returns `EventStoreError::CommitUnknown`
+  instead of `DatabaseError`.
 - Assigning a role that does not exist now fails instead of doing nothing.
 - An append with an event id that is already stored returns `DuplicateEvent`, not `DatabaseError`,
   `ConcurrencyConflict` or `InvalidSequence`, and `arc-web` answers it with 409 instead of 500. The
   in-memory store refuses it too.
 - A connection lost during a commit on PostgreSQL returns `CommitUnknown`, not `DatabaseError`.
 - A 403 answer of `RequireRoles` now has a body.
-- `arc generate resource --roles` refuses a role name that is empty, spaced or quoted.
+- `arc generate resource --roles` and `--write-roles` refuse a role name that is empty, quoted or has
+  a space anywhere in it (`my role`). The error shows the list corrected (`--roles admin,viewer` for
+  `admin, viewer`).
 
 ### Added
 
+- **New types can grow too.** The types new in this release that applications match or build are
+  `#[non_exhaustive]` from the start: `RoleActor`, `RequestMatch` and `PersonalLookup` (match them
+  with a `_` arm), and `RoleChange`, `PersonalRecord`, `ErasureReport` and `AccessLogPage` (build
+  them with `new`). `RoleActor::kind` and `RoleActor::user_id` read it without a `match`.
 - **Several aggregates in one transaction.** New `CommandBus::transaction`: several commands, on
   different aggregates and command buses, are saved in one database transaction, or none of them is.
   Works on the SQLite, PostgreSQL and in-memory stores. Projections, handlers and publication run only
@@ -44,7 +76,7 @@ again. The new settings are off by default. Steps for each item:
     stores keep compiling (a transaction on them fails with `EventStoreError::Unsupported`). Helpers
     for them: `event_store::{BatchAppendError, TransactionScope, validate_batch}` and
     `integrity::signing_fingerprint`.
-  - `AuditError` and `EventBusError` implement `Clone`.
+  - `AuditError` and `EventBusError` implement `Clone`. `EventBusError` is `#[non_exhaustive]` too.
 - **Forgettable payloads.** `ARC_FORGETTABLE_PAYLOADS=true` lets an aggregate keep chosen payload
   fields out of its events, so that a person's data can be erased (`Aggregate::forgettable`). The event
   holds a marker and a salted hash that the signature covers; the values are saved in
@@ -62,8 +94,13 @@ again. The new settings are off by default. Steps for each item:
     NATS messages, dead letters, event handlers and the result of `dispatch` hold markers.
   - New module `arc_core::personal`, with `Personal<T>` for payload structs, `load` to read the values,
     and `compare_request` for "Safe retries".
-  - On PostgreSQL, `migrate` of the sample application `arc-app` creates the two tables too when the
-    setting is on, as a server start does.
+  - SQLite: the two tables come from the new Diesel migration
+    `2026-12-28-000001_create_forgettable_payloads`, and new `arc new` applications have them in their
+    base migration. A start only checks that they exist; without them, a start with the setting on
+    stops and names the migration. Existing SQLite applications add it before they turn the setting on
+    (docs/migrating-to-0.14.md, step 8).
+  - PostgreSQL: a start with the setting on creates the two tables, and so does `migrate` of the sample
+    application `arc-app`.
   - The projector of `arc generate resource` writes `[erased]` or `[missing]` when a forgettable name
     is gone.
 - **Signing the actor.** `EVENT_INTEGRITY_SIGN_ACTOR=true` makes the signatures of new events also
@@ -86,11 +123,18 @@ again. The new settings are off by default. Steps for each item:
   way. It stops mistakes, not a database admin or the owner of the table. See
   docs/append-only-events.md: how to turn it on, how to change events on purpose, how to run the app
   with a PostgreSQL role that does not own `events`, and how it differs from `integrity_signature`.
-  - `ARC_EVENTS_APPEND_ONLY=false` removes the trigger at the next start. **Deleting the line does not
-    turn it off**: without the setting Arc never installs and never removes the trigger, and logs once
-    that it is still on.
+  - The setting only tightens: no value removes the trigger. With `false`, or without the setting, a
+    start leaves it and logs once that it is still on (`WARN` for `false`, `INFO` when not set), so a
+    laptop or a test run cannot remove it for every server.
+  - The new one-shot command `events append-only off` (`cargo run -- events append-only off`, in the
+    sample application and in new `arc new` applications) removes it. On PostgreSQL only the owner of
+    `events` can run it. Applications generated earlier add the command to `src/main.rs`
+    (docs/migrating-to-0.14.md, step 10).
   - In code: `PostgresEventStore::with_append_only`, `SqliteEventStore::apply_append_only` (both take
-    a `bool` or an `Option<bool>`) and `arc_stack::config::events_append_only`, an `Option<bool>`.
+    a `bool` or an `Option<bool>`, and only install) and `arc_stack::config::events_append_only`, an
+    `Option<bool>`. To remove: `SqliteEventStore::remove_append_only()`,
+    `PostgresEventStore::remove_append_only()`, `arc_stack::es_stack::remove_events_append_only` and
+    `arc_web::commands::events::{run, USAGE}`.
 - **Access log in PostgreSQL.** `ACCESS_LOG_DRIVER=postgres` saves access log entries in one
   `access_log` table of the application's database, shared by every server
   (`arc_es_postgres::PostgresAccessLogger`). Off by default. If the table cannot be prepared, the
@@ -118,8 +162,15 @@ again. The new settings are off by default. Steps for each item:
   - `RoleActor` is `User(id)` or `System`. New `create_user_as` (`create_user` records the system) and
     `role_history`.
   - New setting `AUTH_BLOCK_OWN_ROLE_CHANGE`, off by default, refuses a user's change to their own
-    roles with `AuthError::OwnRoleChange`.
+    roles with `AuthError::OwnRoleChange`. A value other than `true`, `false`, `1`, `0` or empty stops
+    the start (``plugin auth-db cannot start: invalid AUTH_BLOCK_OWN_ROLE_CHANGE `ture`; expected true or false``).
+    `arc_auth_db::BLOCK_OWN_ROLE_CHANGE` is public, and `arc_stack::config::on_off_setting` /
+    `parse_on_off_setting` (also in `arc_web::helpers::config`) parse such settings.
   - The admin pages show a user's last 50 role changes.
+- **Checks before a start.** New `ArcPlugin::check` hook, with a default that does nothing:
+  `ArcAppBuilder::serve` runs it for every plugin before it opens a store or a listener, and an error
+  stops the start with `plugin <name> cannot start: <message>`. `DbIdentityPlugin` uses it (new
+  `DbIdentityStore::check()`).
 - **Safe retries.** New guide in docs/command-bus.md: how a client can send a request again without
   saving it twice. New `arc_core::event_store::first_repeated_id` for implementations of `EventStore`,
   and `is_commit_unknown()` on `EventStoreError` and `CommandBusError`.
@@ -157,8 +208,9 @@ again. The new settings are off by default. Steps for each item:
   the database was committing, so the events may or may not be stored. `dispatch`, `append` and
   `transaction` on PostgreSQL return it instead of a `DatabaseError`, and never retry it; SQLite returns
   it only for a disk I/O error during the commit. `arc-web`'s `AppError` answers it with 500 and
-  `"error": "CommitUnknown"`, and a message that says to check before sending again. Exception:
-  `arc-laravel`'s store still reports a lost commit on PostgreSQL as a `DatabaseError`.
+  `"error": "CommitUnknown"`, and a message that says to check before sending again. `arc-laravel`
+  returns it too for an append outside the app's own `db::transaction` (no answer, an I/O error, a
+  lost connection, `40003`, or SQLite's `SQLITE_IOERR` during the commit).
 - PostgreSQL: losing a race while a publication cursor is first written is now a `Transient` error,
   which is retried, instead of a `DatabaseError`.
 - **403 answers:** a refusal by `RequireRoles` used to have an empty body. Browsers now get a page in
@@ -166,6 +218,9 @@ again. The new settings are off by default. Steps for each item:
   still 403.
 - `arc generate resource --roles` still generates when the API routes or the browser pages stay open,
   and now warns about it.
+- `arc generate resource` with `--roles` or `--write-roles` naming a role other than `admin` and
+  `user` reminds you to create that role first, with a link to "Create a role" in
+  docs/auth-plugins.md.
 - Assigning a role that does not exist used to report success. It now fails with
   `AuthError::UnknownRoles`, which names every missing role, and changes nothing.
 - Setting the roles a user already has keeps their browser sessions.

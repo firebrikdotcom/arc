@@ -8,7 +8,7 @@
 //! written by both stores.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -585,6 +585,7 @@ impl LaravelEventStore {
             snapshot,
             queue_publication,
             personal,
+            ..
         } = request;
         if !personal.is_empty() {
             return Err(EventStoreError::other(
@@ -619,10 +620,15 @@ impl LaravelEventStore {
         // stream head unread, and is read once the (sub)transaction rolled back: the events
         // inserted before it must not stay, and after a unique violation (SQLite, or the
         // PostgreSQL fallback) PostgreSQL rejects every further statement.
+        // Set when an attempt of a transaction of its own (not a savepoint) wrote everything and
+        // returned: an error after that is the `COMMIT`'s, or of the work after it.
+        let committing = AtomicBool::new(false);
+        let committing = &committing;
         let outcome = connection
             .transaction_with_attempts(
                 APPEND_ATTEMPTS,
                 async |tx| -> laravel::Result<EventStoreResult<()>> {
+                    committing.store(false, Ordering::Relaxed);
                     // SQLite: the transaction holds the write lock before anything is read
                     // (Laravel's `BEGIN IMMEDIATE`, or the open transaction this savepoint is
                     // in), so a read never has to upgrade its lock later, which SQLite refuses
@@ -788,6 +794,7 @@ impl LaravelEventStore {
                         upsert_snapshot(tx, dialect, &snapshot).await?;
                     }
 
+                    committing.store(tx.level() == 1, Ordering::Relaxed);
                     Ok(Ok(()))
                 },
             )
@@ -816,6 +823,7 @@ impl LaravelEventStore {
                             .map_err(database_error)?;
                     Err(duplicate_or(&stored, new_events, error))
                 }
+                None if committing.load(Ordering::Relaxed) => Err(commit_error(error, dialect)),
                 None => Err(database_error(error)),
             },
         }
@@ -1767,6 +1775,33 @@ pub(crate) fn database_error(error: laravel::Error) -> EventStoreError {
     }
 }
 
+/// SQLite's `SQLITE_IOERR` primary code: an I/O error, which it can report after the commit took
+/// effect.
+const SQLITE_IOERR: i32 = 10;
+
+/// The store error for an append whose `COMMIT` (or the work after it) failed, as
+/// `arc-es-postgres` maps it. An error answer of the database that ends the transaction means that
+/// nothing was stored: [`database_error`]. Without an answer, or with one about the connection
+/// (PostgreSQL class 08, 57P01 to 57P05, or another lost connection), 40003 ("completion unknown"),
+/// or SQLite's I/O error, the database may have committed: [`EventStoreError::CommitUnknown`].
+/// Laravel for Rust decides the same way whether a failed `COMMIT` rolled back.
+pub(crate) fn commit_error(error: laravel::Error, dialect: Dialect) -> EventStoreError {
+    let rolled_back = server_error_of(&error).is_some_and(|server| {
+        let io_error = dialect == Dialect::Sqlite
+            && server
+                .code
+                .as_deref()
+                .and_then(|code| code.parse::<i32>().ok())
+                .is_some_and(|code| code & 0xff == SQLITE_IOERR);
+        !server.is_lost_connection() && server.code.as_deref() != Some("40003") && !io_error
+    });
+    if rolled_back {
+        database_error(error)
+    } else {
+        EventStoreError::commit_unknown(error.to_string())
+    }
+}
+
 fn other_connection() -> EventStoreError {
     EventStoreError::other(OTHER_CONNECTION)
 }
@@ -2024,15 +2059,10 @@ impl EventStore for LaravelEventStore {
         version_check: VersionCheck,
         events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(AppendRequest {
-            aggregate_type,
-            aggregate_id,
-            version_check,
-            events,
-            snapshot: None,
-            queue_publication: true,
-            personal: Vec::new(),
-        })
+        self.append_internal(
+            AppendRequest::new(aggregate_type, aggregate_id, version_check, events)
+                .with_queue_publication(true),
+        )
         .await
     }
 
@@ -2148,15 +2178,12 @@ impl EventStore for LaravelEventStore {
         version_check: VersionCheck,
         events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(AppendRequest {
+        self.append_internal(AppendRequest::new(
             aggregate_type,
             aggregate_id,
             version_check,
             events,
-            snapshot: None,
-            queue_publication: false,
-            personal: Vec::new(),
-        })
+        ))
         .await
     }
 

@@ -453,9 +453,10 @@ impl SqliteEventStore {
                         }
                         inserted.push(
                             append_in(conn, integrity.as_deref(), &requests[index..], seed)
-                                .map_err(|error| BatchAppendError {
-                                    index: index + error.index,
-                                    source: error.source,
+                                // Every error here comes from `requests[index]` or a later one.
+                                .map_err(|error| {
+                                    let at = index + error.index.unwrap_or(0);
+                                    BatchAppendError::at(at, error.source)
                                 })?,
                         );
                     }
@@ -824,14 +825,11 @@ fn duplicate_or(
                 .map(|event| event.event_id)
                 .find(|id| stored.contains(&id.to_string()));
             if let Some(event_id) = first {
-                return BatchAppendError {
-                    index,
-                    source: EventStoreError::DuplicateEvent { event_id },
-                };
+                return BatchAppendError::at(index, EventStoreError::DuplicateEvent { event_id });
             }
         }
     }
-    error.into()
+    BatchAppendError::at(0, error)
 }
 
 fn cursor_query<T>(conn: &mut SqliteConnection, query: T) -> EventStoreResult<Option<i64>>
@@ -1440,15 +1438,10 @@ impl EventStore for SqliteEventStore {
         version_check: VersionCheck,
         new_events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(AppendRequest {
-            aggregate_type,
-            aggregate_id,
-            version_check,
-            events: new_events,
-            snapshot: None,
-            queue_publication: false,
-            personal: Vec::new(),
-        })
+        self.append_internal(
+            AppendRequest::new(aggregate_type, aggregate_id, version_check, new_events)
+                .with_queue_publication(false),
+        )
         .await
     }
 
@@ -1459,15 +1452,10 @@ impl EventStore for SqliteEventStore {
         version_check: VersionCheck,
         new_events: Vec<Event>,
     ) -> EventStoreResult<()> {
-        self.append_internal(AppendRequest {
-            aggregate_type,
-            aggregate_id,
-            version_check,
-            events: new_events,
-            snapshot: None,
-            queue_publication: true,
-            personal: Vec::new(),
-        })
+        self.append_internal(
+            AppendRequest::new(aggregate_type, aggregate_id, version_check, new_events)
+                .with_queue_publication(true),
+        )
         .await
     }
 
@@ -3631,19 +3619,11 @@ mod tests {
     #[tokio::test]
     async fn duplicate_in_batch_stores_nothing() {
         let store = setup_test_store().await;
-        let request = |sequence: i64, events: Vec<Event>| AppendRequest {
-            aggregate_type: "User",
-            aggregate_id: "batch",
-            version_check: VersionCheck::Expected(sequence),
-            snapshot: Some(Snapshot::new(
-                "batch",
-                "User",
-                sequence + events.len() as i64,
-                json!({}),
-            )),
-            events,
-            queue_publication: true,
-            personal: Vec::new(),
+        let request = |sequence: i64, events: Vec<Event>| {
+            let version = sequence + events.len() as i64;
+            AppendRequest::new("User", "batch", VersionCheck::Expected(sequence), events)
+                .with_snapshot(Some(Snapshot::new("batch", "User", version, json!({}))))
+                .with_queue_publication(true)
         };
         let first = user_event("batch", 1);
         let taken = first.event_id;
@@ -4337,15 +4317,11 @@ mod tests {
             json!({ "revision": 1, "state": { "n": sequence } }),
         );
         store
-            .append_request(AppendRequest {
-                aggregate_type: "User",
-                aggregate_id,
-                version_check,
-                events,
-                snapshot: Some(snapshot),
-                queue_publication: true,
-                personal: Vec::new(),
-            })
+            .append_request(
+                AppendRequest::new("User", aggregate_id, version_check, events)
+                    .with_snapshot(Some(snapshot))
+                    .with_queue_publication(true),
+            )
             .await
     }
 

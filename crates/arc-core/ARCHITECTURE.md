@@ -726,7 +726,10 @@ impl<A: Aggregate> CommandBus<A> {
 
         // 5. Append events + snapshot (optimistic concurrency check)
         self.event_store
-            .append_request(AppendRequest { events: new_events.clone(), snapshot, /* .. */ })
+            .append_request(
+                AppendRequest::new(A::aggregate_type(), &id, version_check, new_events.clone())
+                    .with_snapshot(snapshot),
+            )
             .await?;
 
         // 6. Publish events

@@ -144,7 +144,10 @@ impl fmt::Debug for Forgettable {
 }
 
 /// One event's personal fields, as a store keeps them.
+///
+/// More fields may be added: build it with [`PersonalRecord::new`], and destructure it with `..`.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PersonalRecord {
     pub event_id: Uuid,
     /// The person.
@@ -156,6 +159,22 @@ pub struct PersonalRecord {
 }
 
 impl PersonalRecord {
+    /// The record of `event_id`: the person, the JSON object of the fields and the salt, as stored.
+    #[must_use]
+    pub fn new(
+        event_id: Uuid,
+        subject_id: impl Into<String>,
+        fields: impl Into<String>,
+        salt: impl Into<String>,
+    ) -> Self {
+        Self {
+            event_id,
+            subject_id: subject_id.into(),
+            fields: fields.into(),
+            salt: salt.into(),
+        }
+    }
+
     /// The hash that the event holds for these fields.
     #[must_use]
     pub fn hash(&self) -> String {
@@ -297,12 +316,12 @@ fn split_event(
             taken.insert(name.clone(), std::mem::replace(value, marker(STORED)));
         }
     }
-    let record = PersonalRecord {
-        event_id: event.event_id,
+    let record = PersonalRecord::new(
+        event.event_id,
         subject_id,
-        fields: Value::Object(taken).to_string(),
-        salt: new_salt(),
-    };
+        Value::Object(taken).to_string(),
+        new_salt(),
+    );
     event.payload[PERSONAL_KEY] = serde_json::json!({ "v": FORMAT, "hash": record.hash() });
     Ok(Some(record))
 }
@@ -350,7 +369,10 @@ pub fn not_enabled() -> EventStoreError {
 // -------------------------------------------------------------------- reading
 
 /// What a store has for one event ([`EventStore::personal_data`]).
+///
+/// More cases may be added: match it with a `_` arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PersonalLookup {
     /// The fields are there.
     Stored(PersonalRecord),
@@ -362,10 +384,21 @@ pub enum PersonalLookup {
 }
 
 /// How many events lost their personal fields ([`EventStore::erase_subject`]).
+///
+/// More fields may be added: build it with [`ErasureReport::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ErasureReport {
     /// `0` when nothing is stored for this id: the person was erased before, or the id is wrong.
     pub events: u64,
+}
+
+impl ErasureReport {
+    /// `events` events lost their personal fields.
+    #[must_use]
+    pub fn new(events: u64) -> Self {
+        Self { events }
+    }
 }
 
 /// Put the values of forgettable fields into `events`, for a handler or an export. The projection
@@ -831,7 +864,10 @@ fn is_text_repeated(value: &str, text: &str) -> bool {
 // ------------------------------------------------------------- resent requests
 
 /// How the payload of a stored event compares with a request ([`compare_request`]).
+///
+/// More cases may be added: match it with a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RequestMatch {
     /// The stored event has the same content, personal fields included.
     Same,

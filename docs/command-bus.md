@@ -203,6 +203,7 @@ async fn deposit(
       RequestMatch::Same => { /* accepted earlier */ }
       RequestMatch::Different => { /* the id was used for something else */ }
       RequestMatch::PersonalDataGone => { /* all that is left is the same */ }
+      _ => { /* a later release may add a case */ }
   }
   ```
 
@@ -314,8 +315,11 @@ Commands run one at a time. Await each `tx.dispatch` before you start the next: 
   [delivery timing](#delivery-timing).
 
 **After the commit, a delivery can still fail.** The events stay saved and the other deliveries still
-run. Without durable publication the first failure is returned as `PublishFailed`. As with `dispatch`,
-that means *saved*: do not send the commands again.
+run. Without durable publication the first failure is returned as
+`CommandBusError::CommittedDeliveryFailed { aggregate_id, source }`, which names the aggregate whose
+events were not delivered. It means *saved*: do not send the commands again. `arc-web` answers it
+with 500 and `"error":"CommittedDeliveryFailed"`. (A single `dispatch` reports the same case as
+`PublishFailed`.)
 
 **Use [durable publication](#durable-publication) on every bus that takes part.** The events of a
 transaction are delivered one command after another. If the caller goes away in between (a closed
@@ -340,8 +344,10 @@ each other in line; the later one then gets a conflict.
   them.
 - `bus.dispatch` inside the closure is not part of the transaction: it saves on its own. If you must
   call it there, do not pass its error on with a plain `?`. Its `PublishFailed` means that *its*
-  events are saved, but coming out of `transaction` it looks as if the whole transaction was. Turn it
-  into an error of your own, or call `bus.dispatch` before or after the transaction.
+  events are saved, and nothing of the transaction. Coming out of `transaction`, a `PublishFailed`
+  therefore always means that the transaction saved nothing; only `CommittedDeliveryFailed` means that
+  it was saved. Turn it into an error of your own, or call `bus.dispatch` before or after the
+  transaction.
 - A command that returns no events writes nothing, so nothing checks that its aggregate stayed the
   same until the commit. For example, a transfer first sends `CheckOpen` to the receiving customer,
   which answers "yes, open" without an event. Someone closes that customer before the commit: there

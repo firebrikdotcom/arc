@@ -16,11 +16,13 @@ and single-node applications.
 - Snapshot persistence through the `EventStore` snapshot methods.
 - Optional HMAC integrity-chain enforcement for persisted events.
 - Optional append-only triggers: `apply_append_only(true)` makes the database refuse `UPDATE` and
-  `DELETE` on `events`; `false` removes them, and `None` leaves them as they are. `arc-stack` calls it
-  with `ARC_EVENTS_APPEND_ONLY` (`None` when not set). See
+  `DELETE` on `events`; `false` and `None` leave them as they are (the setting only tightens).
+  `remove_append_only()` removes them, once: the app's `events append-only off` command.
+  `arc-stack` calls it with `ARC_EVENTS_APPEND_ONLY` (`None` when not set). See
   `docs/append-only-events.md`.
-- Optional forgettable payload fields: `with_forgettable_payloads(true).await?` creates the tables for
-  them, and `erase_subject` deletes one person's fields. `arc-stack` calls it with
+- Optional forgettable payload fields: `with_forgettable_payloads(true).await?` checks that the
+  tables for them exist (the Diesel migration `create_forgettable_payloads` creates them), and
+  `erase_subject` deletes one person's fields. `arc-stack` calls it with
   `ARC_FORGETTABLE_PAYLOADS`. See `docs/forgettable-payloads.md`.
 
 ## Example

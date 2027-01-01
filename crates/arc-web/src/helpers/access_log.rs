@@ -198,6 +198,7 @@ fn error_kind(error: &AccessLogError) -> &'static str {
         AccessLogError::Validation(_) => "validation",
         AccessLogError::Sink(_) | AccessLogError::Database { .. } => "sink",
         AccessLogError::Unsupported => "unsupported",
+        _ => "other",
     }
 }
 

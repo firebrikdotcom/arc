@@ -27,8 +27,10 @@ It is intended for production deployments and multi-process Arc applications.
   Snapshots are saved after the append (the default `append_request`), not in
   the same transaction.
 - Optional append-only trigger: `with_append_only(true)` makes `initialize_schema()` install a trigger
-  that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`; `false` removes it, and
-  `None` leaves it as it is. `arc-stack` sets it from `ARC_EVENTS_APPEND_ONLY` (`None` when not set). See `docs/append-only-events.md`.
+  that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`; `false` and `None` leave it as it is
+  (the setting only tightens). `remove_append_only()` removes it, once: the app's
+  `events append-only off` command. `arc-stack` sets it from `ARC_EVENTS_APPEND_ONLY` (`None` when
+  not set). See `docs/append-only-events.md`.
 - Optional forgettable payload fields: `with_forgettable_payloads(true)` makes `initialize_schema()`
   create the tables for them, and `erase_subject` deletes one person's fields. `arc-stack` sets it from
   `ARC_FORGETTABLE_PAYLOADS`. See `docs/forgettable-payloads.md`.
