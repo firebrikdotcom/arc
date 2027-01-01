@@ -48,6 +48,27 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 Without `Ui::frame` the app draws the system focus ring instead of the Workbench one.
 
+## Use it from git
+
+The crate is not on crates.io: it is `publish = false`, and crates.io refuses crates with git-only dependencies such as Rune. A Rust app outside this repository depends on it through git instead. Cargo finds the package by name anywhere in the repository, so no path is needed:
+
+```toml
+[dependencies]
+# a release tag
+arc-desktop-rune = { git = "https://github.com/firebrikdotcom/arc", tag = "vX.Y.Z" }
+# or an exact commit
+arc-desktop-rune = { git = "https://github.com/firebrikdotcom/arc", rev = "<commit>" }
+```
+
+```rust
+use arc_desktop_rune::{FAMILIES, FONTS, Ui};
+```
+
+- Pin a `tag` or `rev`. `branch = "master"` follows every change on the next `cargo update`. Arc's `v*` tags cover the whole repository, so they also pin this crate, but no tag up to `v0.13.1` contains it: until the next tag, pin a `rev`.
+- Rune comes along at the revision pinned in this crate's `Cargo.toml`, and the bundled fonts come with the checkout. The crate's own `Cargo.lock` does not apply: the app's lockfile resolves the other dependencies.
+- The app needs Rust 1.99 or newer. The first build downloads the Arc repository and compiles Rune from source.
+- Commits before the rename call the crate `arc-workbench-rune` (library `arc_workbench_rune`); a `rev` that old needs the old name.
+
 ## Run, snapshot and test
 
 ```sh

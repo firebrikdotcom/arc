@@ -82,6 +82,9 @@ Generated applications use published crates; they do not depend on an Arc reposi
 | `arc-auth-rbac` | Role-based authorization policy and middleware |
 | `arc-laravel` | Arc's event store and event bus on a Laravel for Rust application's SQLite or PostgreSQL connection (see [Laravel for Rust](laravel.md)) |
 
+`arc-desktop-rune`, the Workbench design system for native Rune apps, is a preview and is not
+published; use it from git (see [Workbench Design System (Rune)](desktop-rune.md#use-it-from-git)).
+
 > The in-process event bus remains the zero-dependency default and is read-after-write
 > consistent. For distributed delivery, select `EVENT_BUS=nats`; Benthos (Redpanda Connect)
 > consumes `events.>` and routes generated handler pipelines. The routing generator, config
