@@ -350,10 +350,11 @@ once more, writes included. It never does this inside a transaction.
   connection drops while that transaction runs or commits, the command fails with a database error.
   Arc doesn't run it again: `arc_laravel::is_retryable` is `false`.
 - **The outcome can be unknown.** If the connection drops while the transaction commits, the
-  database may have saved everything before the error reached you. Load the aggregate before you
-  dispatch the command again. Events that were saved are still delivered by the
-  [relay](#reacting-to-events). Your own `db::after_commit` work does not run in this case, even if
-  the data was saved.
+  database may have saved everything, or still be saving it, when the error reaches you. Dispatch the
+  command again only if its events have fixed ids: a second try then saves nothing twice. Loading the
+  aggregate first is not enough. See [Safe retries](command-bus.md#safe-retries).
+- **Saved events still arrive.** The [relay](#reacting-to-events) delivers them after a lost commit.
+  Your own `db::after_commit` work does not run, even if the data was saved.
 - **Your own writes outside a transaction can be applied twice**, in listeners too. Put them in a
   `db::transaction`, or protect them with a unique index.
 

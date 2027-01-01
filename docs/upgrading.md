@@ -56,9 +56,10 @@ source:
    ```bash
    cargo update -p arc-web -p arc-stack -p arc-ffi -p arc-core -p arc-es-sqlite
    ```
-   Name only the crates your application uses. A Laravel for Rust application runs
-   `cargo update -p arc-core -p arc-laravel` instead and skips the steps below; its own are in
-   the [Laravel guide](laravel.md#moving-from-laravel-for-rust-02).
+   Name only the crates your application uses. A Laravel for Rust application skips the steps
+   below. For a compatible release it runs `cargo update -p arc-core -p arc-laravel`; for a breaking
+   one it follows the Laravel guide, [from 0.4](laravel.md#moving-from-laravel-for-rust-04) or
+   [from 0.2](laravel.md#moving-from-laravel-for-rust-02).
 2. **Run migrations** — framework-shipped Diesel migrations are forward-only.
    ```bash
    make migrate
