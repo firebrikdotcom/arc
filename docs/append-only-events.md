@@ -330,8 +330,7 @@ Use both when you must be able to show that events were not changed.
 - To remove the trigger in code (a test that edits `events` by hand, for example), call
   `SqliteEventStore::remove_append_only()` or `PostgresEventStore::remove_append_only()`. Both return
   `Ok(true)` when they removed it and `Ok(false)` when there was none.
-  `arc_stack::es_stack::remove_events_append_only(driver, url)` (also
-  `arc_web::helpers::es_stack::remove_events_append_only`) does it from a database URL, and
+  `arc_stack::es_stack::remove_events_append_only(driver, url)` does it from a database URL, and
   `arc_web::commands::events::run` is the command itself.
 - [`arc-laravel`](laravel.md) does not read the setting, and works with the trigger in place. If no
   other Arc process uses the database, create the trigger in a migration of your app:

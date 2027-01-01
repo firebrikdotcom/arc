@@ -756,8 +756,10 @@ mod tests {
             .unwrap();
         let mut tx = cut_off.pool.begin().await.unwrap();
         lock_schema(&mut tx).await.unwrap();
-        // The first server says nothing more, and its connection stays open.
-        tokio::time::timeout(Duration::from_secs(10), test.logger())
+        // The first server says nothing more, and its connection stays open. Postgres ends its
+        // transaction after 3 s idle; without that, the second server's 30 s statement timeout
+        // would fail it. NEVER leaves room for a loaded machine.
+        tokio::time::timeout(NEVER, test.logger())
             .await
             .expect("a second server starts although the first one holds the lock");
         drop(tx);

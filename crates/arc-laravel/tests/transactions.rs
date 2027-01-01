@@ -789,6 +789,8 @@ backend_tests! {
             // A plain command still works.
             commands.dispatch(open("acc-1"), ctx()).await.unwrap();
             assert_eq!(count("events", "").await, 1);
+            // Delivery runs after the response by default: wait for it.
+            arc_laravel::wait_for_deliveries().await;
         })
         .await;
         assert_eq!(*recorder.seen.lock().unwrap(), ["arc AccountOpened 1"]);

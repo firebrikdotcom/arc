@@ -233,13 +233,15 @@ mod tests {
             assert!(done.status.success(), "{done:?}");
             assert_eq!(triggers().await, expected, "{value:?}");
         }
-        let removed = arc_web::helpers::es_stack::remove_events_append_only(
-            arc_web::helpers::config::DatabaseDriver::Postgres,
-            &url,
+        let database = arc_web::helpers::config::DatabaseConfig::resolve(
+            Some(arc_web::helpers::config::DatabaseDriver::Postgres.as_str()),
+            Some(&url),
         )
-        .await
         .unwrap();
-        assert!(removed);
+        let off = ["append-only".to_string(), "off".to_string()];
+        arc_web::commands::events::run(&off, &database)
+            .await
+            .unwrap();
         assert_eq!(triggers().await, 0);
         run(format!("DROP SCHEMA {schema} CASCADE")).await;
     }
