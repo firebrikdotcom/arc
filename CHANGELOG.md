@@ -131,6 +131,13 @@ again. The new settings are off by default. Steps for each item:
 
 ### Changed
 
+- **Breaking, `arc-laravel` 0.14: it requires Laravel for Rust 0.7.0** (`laravel-rust = "=0.7.0"`) and
+  no longer runs on 0.4.0. Arc's tables and existing settings do not change. After a lost
+  connection Laravel now runs a query outside a transaction once more, writes included: Arc's events
+  are not affected, but your own writes can be. See
+  [Moving from Laravel for Rust 0.4](docs/laravel.md#moving-from-laravel-for-rust-04).
+- **`arc-web-cli` 0.14: `arc laravel install` sets up Laravel for Rust 0.7 apps**, which `laravel new`
+  creates today, and refuses other versions.
 - **`arc-workbench-rune` is renamed `arc-desktop-rune`** (directory `crates/arc-desktop-rune`,
   library `arc_desktop_rune`), along with its CI job. It is still a preview and is not on crates.io; a
   Rust app can use it as a git dependency, see [Workbench Design System (Rune)](docs/desktop-rune.md#use-it-from-git).

@@ -239,14 +239,18 @@ Related warnings in the log:
   ended`: the lock's connection broke, or a pooler in transaction mode moved it to another
   session. The setup itself completed, but another process may have run its own at the same time.
   Check `laravel migrate:status`, and give `migrate` a direct connection to PostgreSQL.
+- The error `the session for Arc's event store schema lock reconnected to ..., not to ..., which the
+  application writes to`: the lock's connection broke while it waited, and the new one led to
+  another server or a standby, as in a failover. Arc's tables were not changed; migrations that ran
+  before Arc's stay applied. Run the command again once the failover ends.
 - `couldn't release Arc's event store schema lock; closing its session releases it`: nothing to do.
 
 ## A scheduled task overflows its stack in a debug build
 
 `thread 'tokio-rt-worker' has overflowed its stack` under `schedule:run` or `schedule:work` comes
-from the size of debug builds. Laravel for Rust 0.4's scheduler uses about 1.8 MiB of a worker
-thread's default 2 MiB stack before the task runs. Arc's own relay fits; a task that does much more
-may not. Release builds are far below the limit. For a debug build, give the threads more stack:
+from the size of debug builds: a worker thread's stack is 2 MiB by default. Laravel for Rust keeps
+its own large futures off the stack since 0.5, and Arc's relay fits. If a task of yours still
+overflows, give the threads more stack:
 
 ```bash
 RUST_MIN_STACK=4194304 cargo run -- schedule:work

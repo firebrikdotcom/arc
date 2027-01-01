@@ -208,7 +208,7 @@ jobs:
         working-directory: .
         run: scripts/test-arc-laravel-e2e.sh all --locked
 
-      # The CLI installs arc-laravel into Laravel's own 0.4.0 starter, which must then build,
+      # The CLI installs arc-laravel into Laravel's own 0.7.0 starter, which must then build,
       # migrate and boot.
       - name: Run `arc laravel install` live (SQLite + PostgreSQL)
         working-directory: .

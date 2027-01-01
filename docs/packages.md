@@ -17,8 +17,8 @@ Each Arc crate has its own version and is released on its own. These versions wo
 | `arc-auth-jwt` | 0.13.1 | JWT API authentication |
 | `arc-auth-admin` | 0.13.1 | Browser administration of accounts |
 | `arc-auth-rbac` | 0.13.1 | Role-based authorization |
-| `arc-laravel` | 0.13.1 | Arc on Laravel for Rust |
-| `arc-web-cli` | 0.13.1 | The `arc` command |
+| `arc-laravel` | 0.14.0 | Arc on Laravel for Rust |
+| `arc-web-cli` | 0.14.0 | The `arc` command |
 
 A compatible release of one crate reaches applications with `cargo update`; no other crate has to
 move. Generated Android projects pin exact versions and are the exception: see
@@ -28,7 +28,7 @@ than crates.io while its release is in progress, and this site is updated with e
 
 ## Release history
 
-Up to 0.13.1 all crates were released together under one version. 0.13.1 added `arc laravel install`, which sets up `arc-laravel` in a Laravel for Rust 0.4 app, and broke nothing. 0.13.0 was a breaking release for `arc-laravel` apps (Laravel for Rust 0.4.0 required; see [Upgrading](upgrading.md) and [Laravel](laravel.md)). 0.12.0 added `arc-laravel` (Arc's event store and bus on Laravel for Rust). 0.11.2 stops PostgreSQL schema setup from rebuilding the events stream index on every `migrate` and start, which blocked writes; 0.11.1 packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
+`arc-laravel` 0.14 runs on Laravel for Rust 0.7.0 and no longer on 0.4.0, and `arc-web-cli` 0.14 installs it; see [Upgrading](upgrading.md). Up to 0.13.1 all crates were released together under one version. 0.13.1 added `arc laravel install`, which sets up `arc-laravel` in a Laravel for Rust 0.4 app, and broke nothing. 0.13.0 was a breaking release for `arc-laravel` apps (Laravel for Rust 0.4.0 required; see [Upgrading](upgrading.md) and [Laravel](laravel.md)). 0.12.0 added `arc-laravel` (Arc's event store and bus on Laravel for Rust). 0.11.2 stops PostgreSQL schema setup from rebuilding the events stream index on every `migrate` and start, which blocked writes; 0.11.1 packages the adapter crates' checkpoint tests with them; 0.11.0 saves a checkpoint per projection and aggregate, so `arc serve` replays only events it has not applied instead of rebuilding every read model at each start, and moves `arc-es-postgres` to sqlx 0.9 (Rust 1.94; breaking, see [Upgrading](upgrading.md)); 0.10.0 adds `arc new --database sqlite|postgres`, which makes a generated
 application entirely SQLite or entirely PostgreSQL, PostgreSQL support in `arc-auth-db`
 (`postgres` feature) and a PostgreSQL JWT session store;
 0.9.6 adds the `arc console` write helpers `dispatch` and `dispatch_with`;

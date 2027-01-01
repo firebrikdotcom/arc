@@ -29,9 +29,9 @@ To send offline work to a server, see [Sending offline work](docs/offline-queue.
 It uses Actix Web, Tera, SQLite or Postgres, NATS JetStream, and Benthos. Browser routes use cookie sessions; API routes use JWT bearer authentication.
 
 Each Arc crate has its own version; see the [package guide](docs/packages.md) and
-[changelog](CHANGELOG.md). Release 0.13.1 added `arc laravel install`. Release 0.13.0 broke only
-applications that use `arc-laravel`, which now needs Laravel for Rust 0.4.0: see
-[how to move from 0.2](docs/laravel.md#moving-from-laravel-for-rust-02).
+[changelog](CHANGELOG.md). `arc laravel install` sets up `arc-laravel` in a Laravel
+for Rust 0.7 app. An app on an older Laravel moves first: see
+[how to move from 0.4](docs/laravel.md#moving-from-laravel-for-rust-04).
 
 ## Quality checks
 

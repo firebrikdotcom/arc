@@ -44,9 +44,14 @@ fn quick() -> RetryPolicy {
 }
 
 /// Another connection holding SQLite's write lock until `release` is called (or dropped).
+///
+/// The connection itself stays open until the drop. Laravel closes the connection of a refused
+/// BEGIN in the background, and SQLite's last close of a WAL database checkpoints it under an
+/// exclusive lock: a slow disk sync there outlasts the short busy timeout of the next query.
 struct Holder {
     release: Option<mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<SqliteConnection>>,
+    connection: Option<SqliteConnection>,
 }
 
 impl Holder {
@@ -59,17 +64,19 @@ impl Holder {
             // A message or a dropped sender both end the wait.
             let _ = wait.recv_timeout(Duration::from_secs(120));
             holder.batch_execute("ROLLBACK").unwrap();
+            holder
         });
         Self {
             release: Some(release),
             thread: Some(thread),
+            connection: None,
         }
     }
 
     fn release(&mut self) {
         drop(self.release.take());
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            self.connection = Some(thread.join().unwrap());
         }
     }
 }
