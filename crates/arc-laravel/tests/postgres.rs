@@ -2375,6 +2375,28 @@ async fn a_snapshot_write_replayed_after_a_lost_reply_leaves_one_correct_row() {
             .unwrap()
             .unwrap();
         assert_eq!((saved.version, saved.state), (2, json!({ "balance": 2 })));
+
+        // Another writer's newer snapshot lands between the two runs: the second leaves it alone.
+        exec(
+            "CREATE FUNCTION overtake() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN UPDATE snapshots SET version = 4, state = '{\"balance\": 4}'; \
+             RETURN NULL; END $$",
+        )
+        .await;
+        exec(
+            "CREATE TRIGGER overtake AFTER UPDATE ON snapshots FOR EACH ROW \
+             WHEN (OLD.version = 2 AND NEW.version = 3) EXECUTE FUNCTION overtake()",
+        )
+        .await;
+        proxy.lose(b"INSERT 0 1\0");
+        store.save_snapshot(&snapshot(3)).await.unwrap();
+        assert!(proxy.lost());
+        let saved = store
+            .load_snapshot_for("Account", "replayed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved.version, saved.state), (4, json!({ "balance": 4 })));
     })
     .await;
 }
