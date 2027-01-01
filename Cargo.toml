@@ -18,7 +18,7 @@ members = [
     "crates/arc-app",
 ]
 # Built on its own (edition 2024, Rust 1.99, above the workspace MSRV); see its Cargo.toml.
-exclude = ["crates/arc-laravel", "crates/arc-workbench-rune"]
+exclude = ["crates/arc-laravel", "crates/arc-desktop-rune"]
 
 # No shared version: each crate sets its own and is released on its own (docs/publishing-crates.md).
 [workspace.package]

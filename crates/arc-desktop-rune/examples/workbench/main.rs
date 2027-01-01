@@ -1,8 +1,8 @@
 //! Sample app: Arc's admin Workbench as a native Rune desktop app, built on
-//! `arc_workbench_rune`. It is a consumer of the library, not part of it.
+//! `arc_desktop_rune`. It is a consumer of the library, not part of it.
 //!
 //! The same screens as the web admin (`crates/arc-app/src/resources/views/`) drawn with the
-//! `arc_workbench_rune` design system: sign in, dashboard, profile and settings inside the
+//! `arc_desktop_rune` design system: sign in, dashboard, profile and settings inside the
 //! rail / topbar / workspace frame, plus a component gallery. Data comes from
 //! [`backend::MockBackend`] until the HTTP backend lands.
 //!
@@ -15,7 +15,7 @@ pub mod backend;
 pub mod model;
 pub mod screens;
 
-use arc_workbench_rune::{FAMILIES, FONTS, Ui};
+use arc_desktop_rune::{FAMILIES, FONTS, Ui};
 use rune::{AppSpec, Cx, El, col};
 
 #[cfg(test)]

@@ -16,8 +16,8 @@
 //! ```ignore
 //! // At the top of the root view; also sets the Workbench focus ring. Give the AppSpec
 //! // `fonts: FONTS` and `families: FAMILIES`.
-//! let ui = arc_workbench_rune::Ui::frame(cx);
-//! arc_workbench_rune::components::button(&ui, "save", "Save profile", Variant::Primary, |s: &mut App| s.save());
+//! let ui = arc_desktop_rune::Ui::frame(cx);
+//! arc_desktop_rune::components::button(&ui, "save", "Save profile", Variant::Primary, |s: &mut App| s.save());
 //! ```
 
 #![forbid(unsafe_code)]

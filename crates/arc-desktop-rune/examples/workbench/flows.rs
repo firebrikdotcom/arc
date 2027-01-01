@@ -5,7 +5,7 @@
 use crate::backend::MockBackend;
 use crate::model::{App, RAIL_COLLAPSED, RAIL_EXPANDED, RAIL_PREF, Screen};
 use crate::{keys, spec};
-use arc_workbench_rune::tokens::{lede_max_w, margin, pad, size, stroke, type_};
+use arc_desktop_rune::tokens::{lede_max_w, margin, pad, size, stroke, type_};
 use rune::prefs::Prefs;
 use rune::rune_json::Value;
 use rune::{AppSpec, ElementInfo, Env, Key, KeyEvent, Runtime, SecretInput};

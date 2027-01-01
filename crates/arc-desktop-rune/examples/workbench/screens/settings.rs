@@ -1,7 +1,7 @@
 //! Settings (`admin/pages/settings.html`): an empty state until the app adds settings.
 
-use arc_workbench_rune::Ui;
-use arc_workbench_rune::components::{breadcrumbs, empty_state, page_head, panel};
+use arc_desktop_rune::Ui;
+use arc_desktop_rune::components::{breadcrumbs, empty_state, page_head, panel};
 use rune::El;
 
 use crate::model::App;

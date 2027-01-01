@@ -138,6 +138,9 @@ again. The new settings are off by default. Steps for each item:
   [Moving from Laravel for Rust 0.4](docs/laravel.md#moving-from-laravel-for-rust-04).
 - **`arc-web-cli` 0.14: `arc laravel install` sets up Laravel for Rust 0.7 apps**, which `laravel new`
   creates today, and refuses other versions.
+- **`arc-workbench-rune` is renamed `arc-desktop-rune`** (directory `crates/arc-desktop-rune`,
+  library `arc_desktop_rune`), along with its CI job. It is still a preview and is not on crates.io; a
+  Rust app can use it as a git dependency, see [Workbench Design System (Rune)](docs/desktop-rune.md#use-it-from-git).
 - **Arc crates are versioned and published independently.** A compatible release of one crate no
   longer moves the others. `scripts/crates.py` bumps, checks and publishes them; see
   [Publishing Arc Crates](docs/publishing-crates.md).

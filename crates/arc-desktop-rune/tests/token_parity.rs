@@ -1,6 +1,6 @@
 //! Token parity drift guard.
 //!
-//! The Rune design system in `arc_workbench_rune::tokens` must stay identical to the
+//! The Rune design system in `arc_desktop_rune::tokens` must stay identical to the
 //! web Workbench design in `crates/arc-cli/templates/public/styles.css`. These
 //! tests parse that stylesheet at test time (std only, no regex) and compare:
 //!
@@ -27,12 +27,12 @@
 //! minimum), rules the desktop does not mirror (`.rail__signout`, `.skip-link`, transitions,
 //! `prefers-reduced-motion`), colours other than those roles, and layout properties other than
 //! the counts above (display, alignment, `grid-template` in other bands). Set `ARC_STYLES_CSS` to check another stylesheet. The tests run with `cargo test`
-//! in this crate and in the `arc-workbench-rune` CI job.
+//! in this crate and in the `arc-desktop-rune` CI job.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use arc_workbench_rune::tokens::{self, gap, hex, margin, pad, shadow, size, space, stroke, type_};
+use arc_desktop_rune::tokens::{self, gap, hex, margin, pad, shadow, size, space, stroke, type_};
 use rune::TextStyle;
 
 // ---------------------------------------------------------------------------
@@ -332,7 +332,7 @@ fn every_css_root_token_has_a_rune_token() {
     assert!(
         unknown.is_empty(),
         "token parity: {} declares custom properties with no Rune token: {}. \
-         Add them to arc_workbench_rune::tokens and to the tables in tests/token_parity.rs.",
+         Add them to arc_desktop_rune::tokens and to the tables in tests/token_parity.rs.",
         css_path().display(),
         unknown.join(", ")
     );

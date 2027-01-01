@@ -1,4 +1,4 @@
-# arc-workbench-rune
+# arc-desktop-rune
 
 Arc's Workbench design system for [Rune](https://github.com/anomalyco/rune): the same tokens,
 square corners, 2 pt dark borders, hard offset shadows, amber primary, dark ink rail and mono
@@ -10,7 +10,7 @@ in, dashboard, profile and settings over a mock backend); it is not part of the 
 ## Layout
 
 ```
-crates/arc-workbench-rune/
+crates/arc-desktop-rune/
   Cargo.toml              package plus its own [workspace] (the root workspace excludes it)
   src/
     lib.rs                FONTS, re-exports
@@ -33,10 +33,10 @@ crates/arc-workbench-rune/
 
 The web design system stays canonical: `crates/arc-cli/templates/public/styles.css` and
 `workbench.js`. Change a token there first, then mirror it in
-`crates/arc-workbench-rune/src/tokens.rs`; `tests/token_parity.rs` parses the stylesheet and
+`crates/arc-desktop-rune/src/tokens.rs`; `tests/token_parity.rs` parses the stylesheet and
 fails when a guarded value drifts (its module doc lists exactly what is compared;
 `ARC_STYLES_CSS` points it at another copy). It runs with `cargo test` here and in the
-`arc-workbench-rune` CI job. 1 CSS px is 1 Rune point and 1 rem is 16 points.
+`arc-desktop-rune` CI job. 1 CSS px is 1 Rune point and 1 rem is 16 points.
 
 ## Using the library
 

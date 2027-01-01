@@ -1,11 +1,11 @@
 //! Profile (`admin/pages/profile.html`): profile data and password forms.
 
-use arc_workbench_rune::components::{
+use arc_desktop_rune::components::{
     actions, alert, breadcrumbs, button, field, flow, margins, page_head, panel, panel_body,
     panel_head, password_field,
 };
-use arc_workbench_rune::data::{FieldKind, FieldSpec, PasswordKind};
-use arc_workbench_rune::{Tone, Ui, Variant};
+use arc_desktop_rune::data::{FieldKind, FieldSpec, PasswordKind};
+use arc_desktop_rune::{Tone, Ui, Variant};
 use rune::El;
 
 use crate::keys;
