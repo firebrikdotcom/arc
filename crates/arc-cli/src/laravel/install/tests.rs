@@ -12,7 +12,7 @@ fn laravel() -> &'static str {
     arc_version("arc-laravel")
 }
 
-/// The shape of Laravel's v0.4.0 starter.
+/// The shape of Laravel's v0.7.0 starter.
 const STARTER_MANIFEST: &str = r#"[package]
 name = "laravel-rust-skeleton"
 version = "0.1.0"
@@ -23,7 +23,7 @@ edition = "2024"
 name = "app"
 
 [dependencies]
-laravel-rust = { version = "0.4", features = ["database-postgres", "redis", "sqs"] }
+laravel-rust = { version = "0.7", features = ["database-postgres", "redis", "sqs"] }
 tracing = "0.1" # logs
 
 # Line tables keep panic locations.
@@ -118,7 +118,7 @@ impl Drop for TempApp {
 
 fn manifest_with(laravel: &str) -> String {
     STARTER_MANIFEST.replace(
-        r#"laravel-rust = { version = "0.4", features = ["database-postgres", "redis", "sqs"] }"#,
+        r#"laravel-rust = { version = "0.7", features = ["database-postgres", "redis", "sqs"] }"#,
         laravel,
     )
 }
@@ -129,7 +129,7 @@ fn installs_into_the_starter() {
     let output = app.installed();
 
     let expected = STARTER_MANIFEST
-        .replace(r#"version = "0.4", "#, r#"version = "=0.4.0", "#)
+        .replace(r#"version = "0.7", "#, r#"version = "=0.7.0", "#)
         .replace(
             "# logs\n",
             &format!(
@@ -180,23 +180,23 @@ fn keeps_every_supported_form_of_the_laravel_entry() {
     let both = format!("arc-laravel = {{ version = \"{version}\", features = [\"postgres\"] }}");
     for (entry, pinned, arc) in [
         (
-            r#"laravel-rust = { version = "0.4.0", features = ["database-sqlite"] } # keep"#,
-            r#"laravel-rust = { version = "=0.4.0", features = ["database-sqlite"] } # keep"#,
+            r#"laravel-rust = { version = "0.7.0", features = ["database-sqlite"] } # keep"#,
+            r#"laravel-rust = { version = "=0.7.0", features = ["database-sqlite"] } # keep"#,
             &sqlite,
         ),
         (
-            "laravel-rust = { features = [\n    \"database-postgres\", # main\n    \"database-sqlite\",\n], version = '^0.4' }",
-            "laravel-rust = { features = [\n    \"database-postgres\", # main\n    \"database-sqlite\",\n], version = \"=0.4.0\" }",
+            "laravel-rust = { features = [\n    \"database-postgres\", # main\n    \"database-sqlite\",\n], version = '^0.7' }",
+            "laravel-rust = { features = [\n    \"database-postgres\", # main\n    \"database-sqlite\",\n], version = \"=0.7.0\" }",
             &both,
         ),
         (
-            r#"laravel-rust = { version = "~0.4.0", default-features = false, features = ["database-postgres"] }"#,
-            r#"laravel-rust = { version = "=0.4.0", default-features = false, features = ["database-postgres"] }"#,
+            r#"laravel-rust = { version = "~0.7.0", default-features = false, features = ["database-postgres"] }"#,
+            r#"laravel-rust = { version = "=0.7.0", default-features = false, features = ["database-postgres"] }"#,
             &postgres,
         ),
         (
-            "laravel-rust.version = \"0.4\"\nlaravel-rust.features = [\"database-sqlite\"]",
-            "laravel-rust.version = \"=0.4.0\"\nlaravel-rust.features = [\"database-sqlite\"]",
+            "laravel-rust.version = \"0.7\"\nlaravel-rust.features = [\"database-sqlite\"]",
+            "laravel-rust.version = \"=0.7.0\"\nlaravel-rust.features = [\"database-sqlite\"]",
             &sqlite,
         ),
     ] {
@@ -221,7 +221,7 @@ fn edits_a_dependency_written_as_its_own_table() {
             MANIFEST,
             format!(
                 "[package]\nname = \"app\"\n\n{before}[dependencies.laravel-rust]\n\
-                 version = \"0.4\" # laravel\nfeatures = [\"database-sqlite\"]\n{after}"
+                 version = \"0.7\" # laravel\nfeatures = [\"database-sqlite\"]\n{after}"
             ),
         );
         app.installed();
@@ -229,7 +229,7 @@ fn edits_a_dependency_written_as_its_own_table() {
         let dependencies = &manifest["dependencies"];
         assert_eq!(
             dependencies["laravel-rust"]["version"].as_str(),
-            Some("=0.4.0")
+            Some("=0.7.0")
         );
         assert_eq!(dependencies["arc-core"].as_str(), Some(core()));
         assert_eq!(dependencies["arc-laravel"].as_str(), Some(laravel()));
@@ -240,16 +240,18 @@ fn edits_a_dependency_written_as_its_own_table() {
 #[test]
 fn refuses_other_laravel_versions_and_sources() {
     for version in [
+        "0.8",
+        "0.6",
         "0.5",
-        "0.3",
-        "0.2.0",
-        "=0.4.1",
-        "0.4.1",
-        ">=0.4",
+        "0.4",
+        "=0.4.0",
+        "=0.7.1",
+        "0.7.1",
+        ">=0.7",
         "*",
-        "0.40",
+        "0.70",
         "1",
-        "0.4, <0.4.1",
+        "0.7, <0.7.1",
     ] {
         let app = TempApp::new();
         app.write(
@@ -260,12 +262,12 @@ fn refuses_other_laravel_versions_and_sources() {
         );
         let error = app.refused();
         assert!(
-            error.contains(version) && error.contains("0.4.0 only"),
+            error.contains(version) && error.contains("0.7.0 only"),
             "{error}"
         );
         // The provider needs a database, so the key comes before the install.
         let steps = [
-            "--branch v0.4.0",
+            "--branch v0.7.0",
             "cd my-app",
             "cp .env.example .env",
             "key:generate",
@@ -284,21 +286,21 @@ fn refuses_other_laravel_versions_and_sources() {
             "`git`",
         ),
         (
-            r#"laravel-rust = { path = "../l", version = "0.4" }"#,
+            r#"laravel-rust = { path = "../l", version = "0.7" }"#,
             "`path`",
         ),
         ("laravel-rust.workspace = true", "`workspace`"),
         (
-            r#"laravel-rust = { version = "0.4", optional = true }"#,
+            r#"laravel-rust = { version = "0.7", optional = true }"#,
             "`optional`",
         ),
         (
             r#"laravel-rust = { features = ["database-sqlite"] }"#,
             "no version",
         ),
-        (r#"laravel-rust = "0.4""#, "neither `database-sqlite`"),
+        (r#"laravel-rust = "0.7""#, "neither `database-sqlite`"),
         (
-            r#"laravel-rust = { version = "0.4", features = ["database-mysql"] }"#,
+            r#"laravel-rust = { version = "0.7", features = ["database-mysql"] }"#,
             "doesn't support MySQL",
         ),
     ] {
@@ -314,9 +316,9 @@ fn refuses_a_directory_that_is_not_a_laravel_app() {
     for (manifest, reason) in [
         ("[package]\nname = \"app\"\n", "no `laravel-rust` entry"),
         ("[workspace]\nmembers = []\n", "no `laravel-rust` entry"),
-        ("[package]\nname = \"app\"\n[dev-dependencies]\nlaravel-rust = \"0.4\"\n", "no `laravel-rust` entry"),
-        ("[package]\nname = \"app\"\n[dependencies]\nlaravel = { package = \"laravel-rust\", version = \"0.4\" }\n", "no `laravel-rust` entry"),
-        ("[package]\nname = \"shop\"\n[dependencies]\nlaravel-rust = \"0.4\"\n", "not named `app`"),
+        ("[package]\nname = \"app\"\n[dev-dependencies]\nlaravel-rust = \"0.7\"\n", "no `laravel-rust` entry"),
+        ("[package]\nname = \"app\"\n[dependencies]\nlaravel = { package = \"laravel-rust\", version = \"0.7\" }\n", "no `laravel-rust` entry"),
+        ("[package]\nname = \"shop\"\n[dependencies]\nlaravel-rust = \"0.7\"\n", "not named `app`"),
         ("not toml", "could not read Cargo.toml"),
     ] {
         let app = TempApp::new();

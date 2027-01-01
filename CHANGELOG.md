@@ -182,6 +182,13 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
 
 ### Changed
 
+- **Breaking, `arc-laravel` 0.14: it requires Laravel for Rust 0.7.0** (`laravel-rust = "=0.7.0"`) and
+  no longer runs on 0.4.0. Arc's tables and existing settings do not change. After a lost
+  connection Laravel now runs a query outside a transaction once more, writes included: Arc's events
+  are not affected, but your own writes can be. See
+  [Moving from Laravel for Rust 0.4](docs/laravel.md#moving-from-laravel-for-rust-04).
+- **`arc-web-cli` 0.14: `arc laravel install` sets up Laravel for Rust 0.7 apps**, which `laravel new`
+  creates today, and refuses other versions.
 - **Arc crates are versioned and published independently.** A compatible release of one crate no
   longer moves the others. `scripts/crates.py` bumps, checks and publishes them; see
   [Publishing Arc Crates](docs/publishing-crates.md).

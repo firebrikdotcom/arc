@@ -4,10 +4,11 @@
 application's SQLite or PostgreSQL connection. Arc events and Laravel models live in the same
 database and can commit or roll back together in one `db::transaction`.
 
-The crate targets `laravel-rust` **0.4.0** exactly (released 2026-12-16; edition 2024, Rust
+The crate targets `laravel-rust` **0.7.0** exactly (released 2026-12-26; edition 2024, Rust
 1.99). Laravel for Rust is in beta and each minor version may change its public API, so the pin
-is exact: your app must require the same `laravel-rust = "=0.4.0"`. If your app is still on 0.2,
-start with [Moving from Laravel for Rust 0.2](#moving-from-laravel-for-rust-02).
+is exact: your app must require the same `laravel-rust = "=0.7.0"`. If your app is on an older
+version, start with [Moving from Laravel for Rust 0.4](#moving-from-laravel-for-rust-04) or
+[from 0.2](#moving-from-laravel-for-rust-02).
 
 ## The developer choice: CRUD or event sourcing
 
@@ -28,7 +29,7 @@ kind of listener — an Arc `EventHandler` or a Laravel `#[listener]` — or it 
 
 ## Install
 
-Run this from the root of your Laravel for Rust 0.4 app:
+Run this from the root of your Laravel for Rust 0.7 app:
 
 ```sh
 arc laravel install
@@ -38,7 +39,7 @@ laravel migrate
 The command:
 
 - adds `arc-core` and `arc-laravel` to `Cargo.toml`, with the database feature your
-  `laravel-rust` line enables, and pins `laravel-rust` to `=0.4.0`, keeping its features;
+  `laravel-rust` line enables, and pins `laravel-rust` to `=0.7.0`, keeping its features;
 - registers `ArcServiceProvider` in `src/app.rs`;
 - adds two optional settings to `.env` and `.env.example`, commented out.
 
@@ -46,11 +47,11 @@ Running it again changes nothing. When it can't edit a file safely, or the app u
 version, it changes nothing and tells you what to do. Next, [bind a command bus](#wire-it-up) and
 [schedule a relay](#reacting-to-events) for each aggregate.
 
-**`laravel new` creates Laravel for Rust 0.5 apps**, which `arc-laravel` doesn't support yet. Start
-a new app from Laravel's 0.4.0 starter instead:
+`laravel new` creates an app on Laravel's newest version. If that is no longer 0.7, start a new app
+from Laravel's 0.7.0 starter instead:
 
 ```sh
-git clone --branch v0.4.0 https://github.com/laravel/rust my-app
+git clone --branch v0.7.0 https://github.com/laravel/rust my-app
 cd my-app
 cp .env.example .env
 laravel key:generate
@@ -65,8 +66,8 @@ app, `key:generate` included, needs a database it can reach.
 # Cargo.toml of your Laravel app
 [dependencies]
 arc-core = "0.13"
-arc-laravel = "0.13"
-laravel-rust = "=0.4.0"
+arc-laravel = "0.14"
+laravel-rust = "=0.7.0"
 ```
 
 A Laravel app already has a `laravel-rust` line: change its version and keep its features. Don't
@@ -249,7 +250,7 @@ policy from `ARC_BUSY_RETRY_*` (`ARC_BUSY_RETRY_ATTEMPTS=0` turns it off).
 - **What it never retries.** A `ConcurrencyConflict`, a domain rejection, a constraint
   violation, any other error, and anything after the commit: an `AfterCommitError` is
   returned as it is, the data is committed.
-- **SQLite takes the write lock first.** Laravel for Rust 0.4 begins every transaction on a
+- **SQLite takes the write lock first.** Laravel for Rust begins every transaction on a
   writable SQLite connection with `BEGIN IMMEDIATE`, so each attempt holds the write lock
   before the closure runs, and a closure that reads before it writes cannot fail at once with
   `SQLITE_BUSY_SNAPSHOT` after another connection committed in between. The wait for a rival
@@ -342,6 +343,23 @@ disk. See [Configuration](configuration.md#retrying-busy-databases).
 The store itself no longer retries a standalone append (one attempt instead of three), so
 retries don't multiply. Each retry is logged (`warn` for the first, `debug` after), and a
 command that runs out of retries logs one `error` with its attempts and elapsed time.
+
+### Lost connections
+
+When a connection drops during a query outside a transaction, Laravel reconnects and runs the query
+once more, writes included. It never does this inside a transaction.
+
+- **Arc's events are saved in a transaction**, so they are never written twice this way. If the
+  connection drops while that transaction runs or commits, the command fails with a database error.
+  Arc doesn't run it again: `arc_laravel::is_retryable` is `false`.
+- **The outcome can be unknown.** If the connection drops while the transaction commits, the
+  database may have saved everything, or still be saving it, when the error reaches you. Dispatch the
+  command again only if its events have fixed ids: a second try then saves nothing twice. Loading the
+  aggregate first is not enough. See [Safe retries](command-bus.md#safe-retries).
+- **Saved events still arrive.** The [relay](#reacting-to-events) delivers them after a lost commit.
+  Your own `db::after_commit` work does not run, even if the data was saved.
+- **Your own writes outside a transaction can be applied twice**, in listeners too. Put them in a
+  `db::transaction`, or protect them with a unique index.
 
 ### Mapping expected failures to HTTP
 
@@ -650,7 +668,7 @@ What to expect:
 
 ## SQLite files: WAL and durability
 
-Laravel for Rust 0.4 opens a writable SQLite file in WAL mode unless the URL sets `journal_mode`,
+Laravel for Rust opens a writable SQLite file in WAL mode unless the URL sets `journal_mode`,
 and with `synchronous = NORMAL` unless the URL sets `synchronous`, whatever the journal mode.
 
 **With the defaults, a power loss or an operating system crash can lose recently committed
@@ -680,7 +698,7 @@ Enable the `postgres` feature and point the application's default connection at 
 the store follows the connection's driver, so nothing else changes:
 
 ```toml
-arc-laravel = { version = "0.13", features = ["postgres"] }
+arc-laravel = { version = "0.14", features = ["postgres"] }
 ```
 
 `migrate` creates the same tables, columns, defaults, constraints and indexes that
@@ -873,17 +891,36 @@ A projection's name is its checkpoint identity. `arc serve` refuses two registra
 one, but it cannot see an engine in another process: give every engine on one database its
 own projection names. `tests/parity.rs` covers both ways on SQLite.
 
+## Moving from Laravel for Rust 0.4
+
+`arc-laravel` 0.13 runs on Laravel for Rust 0.4.0; 0.14 runs on 0.7.0 only. Both need Rust 1.99.
+Arc's tables and existing settings do not change.
+
+1. **Change the versions** of `arc-core`, `arc-laravel` and `laravel-rust` in `Cargo.toml` to the
+   ones in [Install](#install). Move them together: two Laravel versions, or two `arc-core`
+   versions, can't share one application.
+2. **Follow Laravel's [upgrade guide](https://docs.rs/crate/laravel-rust/0.7.0/source/docs/upgrade.md)**,
+   sections 0.5.0, 0.6.0 and 0.7.0. Some changes compile but behave differently, such as the default
+   table names of a few models.
+3. **Look at your own writes outside a transaction.** When a database connection drops during a
+   query, Laravel now reconnects and runs the query once more. If the database had already saved
+   the first write, it is saved twice. Arc's events are not affected: see
+   [Lost connections](#lost-connections).
+4. **Update code that uses Arc's error enums, `AppendRequest` or `ArcConfig`.** This release adds
+   variants and fields to them: see [Upgrading](upgrading.md#to-the-next-release).
+5. **Check the result.** `cargo tree -i laravel-rust` shows 0.7.0 only, your tests pass, and a
+   dispatched command reaches its listeners.
+
 ## Moving from Laravel for Rust 0.2
 
-`arc-laravel` 0.12.0 runs on Laravel for Rust 0.2.0; 0.13 runs on 0.4.0 only. Both need Rust
+`arc-laravel` 0.12.0 runs on Laravel for Rust 0.2.0; 0.14 runs on 0.7.0 only. Both need Rust
 1.99. Arc's tables do not change.
 
 1. **Back up the database.** On SQLite, stop the application first.
-2. **Change the versions** in `Cargo.toml`: `arc-core` and `arc-laravel` to `"0.13"`, and
-   `laravel-rust` to `"=0.4.0"` (see [Install](#install)). Two Laravel versions can't share one
-   application.
-3. **Follow Laravel's [upgrade guide](https://docs.rs/crate/laravel-rust/0.4.0/source/docs/upgrade.md)**,
-   sections 0.3.0 and 0.4.0. It also covers changes that have nothing to do with Arc.
+2. **Change the versions** of `arc-core`, `arc-laravel` and `laravel-rust` in `Cargo.toml` to the
+   ones in [Install](#install). Two Laravel versions can't share one application.
+3. **Follow Laravel's [upgrade guide](https://docs.rs/crate/laravel-rust/0.7.0/source/docs/upgrade.md)**,
+   sections 0.3.0 to 0.7.0. It also covers changes that have nothing to do with Arc.
 4. **Rename the types and methods** that touch Arc:
 
    | Before | After |
@@ -900,7 +937,7 @@ own projection names. `tests/parity.rs` covers both ways on SQLite.
    ones a power loss can lose committed events. Add `synchronous=full` to the database URL to
    prevent that, or `journal_mode=delete&synchronous=full` to keep the setup of 0.2. See
    [SQLite files: WAL and durability](#sqlite-files-wal-and-durability).
-6. **Check the result.** `cargo tree -i laravel-rust` shows 0.4.0 only, your tests pass,
+6. **Check the result.** `cargo tree -i laravel-rust` shows 0.7.0 only, your tests pass,
    `laravel migrate:status` lists `create_arc_event_store_tables` as already run, the application
    boots without an Arc warning, and a dispatched command reaches its listeners.
 
@@ -923,9 +960,6 @@ own projection names. `tests/parity.rs` covers both ways on SQLite.
 - **The PostgreSQL schema lock has a session of its own**, checked to be on the server the
   application writes to. `migrate` can fail when it finds no such session, and so can boot on a
   partly migrated database. See [PostgreSQL](#postgresql).
-- **Scheduled tasks use more stack in debug builds.** arc-laravel boxes its delivery futures so
-  a scheduled relay fits, but a larger task of yours can overflow: see
-  [Troubleshooting](troubleshooting.md#a-scheduled-task-overflows-its-stack-in-a-debug-build).
 
 ## Caveats
 
