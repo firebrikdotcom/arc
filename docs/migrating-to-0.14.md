@@ -30,6 +30,10 @@ The other changes of the release (settings, migrations, `make setup`, logs, CSS)
    ```bash
    grep -nE '^arc-[a-z-]+ *=' Cargo.toml
    ```
+   A Laravel for Rust application with `arc-laravel`: `arc-laravel` 0.14 requires Laravel for Rust
+   0.7.0 (`laravel-rust = "=0.7.0"`). Move to it first, with
+   [Moving from Laravel for Rust 0.4](laravel.md#moving-from-laravel-for-rust-04), then set
+   `arc-core` and `arc-laravel` to `"0.14.0"`.
 3. Update the lockfile:
    ```bash
    cargo update

@@ -350,8 +350,10 @@ When a connection drops during a query outside a transaction, Laravel reconnects
 once more, writes included. It never does this inside a transaction.
 
 - **Arc's events are saved in a transaction**, so they are never written twice this way. If the
-  connection drops while that transaction runs or commits, the command fails with a database error.
-  Arc doesn't run it again: `arc_laravel::is_retryable` is `false`.
+  connection drops while that transaction runs, the command fails with a `DatabaseError`; if it
+  drops while the transaction commits, with `EventStoreError::CommitUnknown` (see
+  [Mapping expected failures to HTTP](#mapping-expected-failures-to-http)). Arc doesn't run it
+  again: `arc_laravel::is_retryable` is `false`.
 - **The outcome can be unknown.** If the connection drops while the transaction commits, the
   database may have saved everything, or still be saving it, when the error reaches you. Dispatch the
   command again only if its events have fixed ids: a second try then saves nothing twice. Loading the
