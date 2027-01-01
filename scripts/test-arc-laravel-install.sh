@@ -3,7 +3,7 @@
 #
 #   scripts/test-arc-laravel-install.sh [sqlite|postgres|all]
 #
-# For each backend the script copies the Laravel for Rust 0.4.0 starter, sets it to that
+# For each backend the script copies the Laravel for Rust 0.7.0 starter, sets it to that
 # backend alone, runs the CLI in it, then builds, migrates and serves the result: the
 # install must compile, create Arc's tables and boot, and a second run must change nothing.
 # The Arc crates come from this checkout.
@@ -15,7 +15,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 starter_url="https://github.com/laravel/rust"
-starter_commit="7ea488936809e5f708c9a137fec987337a674cbc" # tag v0.4.0
+starter_commit="6f13e0f7ab4a0382e915c1e3bc6dbfe2dda8f546" # tag v0.7.0
 image="${ARC_LARAVEL_PG_IMAGE:-postgres:17-alpine}"
 mode="${1:-all}"
 case "$mode" in

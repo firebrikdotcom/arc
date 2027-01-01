@@ -272,8 +272,8 @@ impl ArcLaravelEventBus {
         // Boxed, like the after-commit callbacks in `publish`: outside a transaction (a relay
         // in a scheduled task, say) they run inline, nested inside Laravel's own task
         // wrappers, and each wrapper of an unboxed future holds (and, in a debug build, copies
-        // on the stack) the whole delivery. Laravel for Rust 0.4's scheduler leaves a task
-        // little of a 2 MiB worker stack in a debug build.
+        // on the stack) the whole delivery. Laravel's own wrappers box large futures since 0.5;
+        // this keeps the delivery off a 2 MiB worker stack whatever wraps it.
         let started = laravel::task::background(Box::pin(async move {
             match take(&background) {
                 Some(queued) => queued.run().await,

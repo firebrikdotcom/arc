@@ -8,11 +8,16 @@
 #[macro_use]
 mod common;
 
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_core::command_bus::{CommandBusError, CommandContext};
 use arc_core::event_store::{EventStore, EventStoreError, VersionCheck};
+use arc_core::publication::relay_pending_publications;
+use arc_core::snapshot::Snapshot;
 use arc_es_postgres::PostgresEventStore;
 use arc_laravel::{
     ArcLaravelEventBus, LaravelCommandBus, LaravelEventStore, command_bus, is_busy, is_retryable,
@@ -2115,4 +2120,315 @@ async fn the_unique_key_upgrade_scopes_events_by_search_path() {
         );
     }
     admin.close().await.unwrap();
+}
+
+// ── Lost connections ────────────────────────────────────────────────────────────────────────
+
+/// The pid of the other session on `observer`'s database whose `pg_stat_activity` row matches
+/// `filter`, once there is one.
+async fn backend_running(observer: &mut PgConnection, filter: &str) -> i32 {
+    let started = Instant::now();
+    loop {
+        let pid: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+             AND pid <> pg_backend_pid() AND {filter}"
+        )))
+        .fetch_optional(&mut *observer)
+        .await
+        .unwrap();
+        if let Some(pid) = pid {
+            return pid;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no session with {filter}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The connection breaks while an append's INSERT runs. Laravel runs a lost query again only
+/// outside a transaction, so the append fails, once, as neither transient nor a conflict:
+/// nothing of it persists, and the next command appends on a new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_whose_connection_is_lost_fails_once_and_persists_nothing() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let app = db.migrated().await;
+    let store = store(&app).await;
+    let commands: LaravelCommandBus<Account> =
+        command_bus(&store, &ArcLaravelEventBus::default()).unwrap();
+    app.scope(async || publish(&store, "cut").await).await;
+    let deposit = || AccountCommand::Deposit {
+        id: "cut".into(),
+        amount: 1,
+    };
+
+    let mut rival = uncommitted_event(&db.url(), "cut", 2).await;
+    let cut = async {
+        let mut observer = PgConnection::connect(&db.url()).await.unwrap();
+        let pid = backend_running(
+            &mut observer,
+            "wait_event_type = 'Lock' AND query LIKE 'INSERT INTO events %'",
+        )
+        .await;
+        // Returns once the backend is gone, so the rollback can't let its insert through.
+        pg_admin(format!("SELECT pg_terminate_backend({pid}, 30000)"));
+        rival.execute("ROLLBACK").await.unwrap();
+        rival.close().await.unwrap();
+        observer.close().await.unwrap();
+    };
+    app.scope(async || {
+        let (result, ()) = tokio::join!(commands.dispatch(deposit(), ctx()), cut);
+        let error = result.unwrap_err();
+        assert!(!error.is_transient(), "{error:?}");
+        assert!(
+            matches!(
+                &error,
+                CommandBusError::AppendFailed { source, .. }
+                    if !matches!(source, EventStoreError::ConcurrencyConflict { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(handled("cut"), 1);
+        assert_eq!(count("events", "WHERE sequence = 2").await, 0);
+
+        let events = commands.dispatch(deposit(), ctx()).await.unwrap();
+        assert_eq!(events[0].sequence, 2);
+        assert_eq!(count("events", "").await, 2);
+    })
+    .await;
+}
+
+/// The host and port of a PostgreSQL URL.
+fn authority(url: &str) -> &str {
+    let rest = url.split_once("://").expect("a URL scheme").1;
+    let authority = rest.split(['/', '?']).next().expect("a host");
+    authority.rsplit('@').next().expect("a host")
+}
+
+/// A TCP proxy to the test server that can lose a reply: after [`Self::lose`], the next reply
+/// with that command tag is dropped with both its sockets, so the statement ran on the server
+/// but the client only sees its connection end.
+struct LossyProxy {
+    address: SocketAddr,
+    lose: Arc<Mutex<Option<&'static [u8]>>>,
+}
+
+impl LossyProxy {
+    fn start() -> Self {
+        let mut server = authority(&pg_url().unwrap()).to_owned();
+        if !server.contains(':') {
+            server.push_str(":5432");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let lose = Arc::new(Mutex::new(None));
+        let armed = Arc::clone(&lose);
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let server = TcpStream::connect(&server).unwrap();
+                let requests = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let (mut client, mut server) = requests;
+                    let _ = std::io::copy(&mut client, &mut server);
+                    let _ = server.shutdown(Shutdown::Both);
+                });
+                let armed = Arc::clone(&armed);
+                std::thread::spawn(move || forward_replies(server, client, &armed));
+            }
+        });
+        Self { address, lose }
+    }
+
+    /// `url` through this proxy.
+    fn url(&self, url: &str) -> String {
+        url.replacen(authority(url), &self.address.to_string(), 1)
+    }
+
+    /// Lose the next reply whose command tag is `tag` (with its terminating NUL).
+    fn lose(&self, tag: &'static [u8]) {
+        *self.lose.lock().unwrap() = Some(tag);
+    }
+
+    /// Whether the reply [`Self::lose`] asked for was dropped.
+    fn lost(&self) -> bool {
+        self.lose.lock().unwrap().is_none()
+    }
+}
+
+fn forward_replies(
+    mut server: TcpStream,
+    mut client: TcpStream,
+    lose: &Mutex<Option<&'static [u8]>>,
+) {
+    let mut buffer = [0; 16 * 1024];
+    while let Ok(read @ 1..) = server.read(&mut buffer) {
+        let reply = &buffer[..read];
+        let lost = lose
+            .lock()
+            .unwrap()
+            .take_if(|tag| reply.windows(tag.len()).any(|part| part == *tag))
+            .is_some();
+        if lost || client.write_all(reply).is_err() {
+            break;
+        }
+    }
+    let _ = client.shutdown(Shutdown::Both);
+    let _ = server.shutdown(Shutdown::Both);
+}
+
+/// COMMIT applied but its reply never arrived: the outcome is unknown to the application, so
+/// the helper must not run the closure again. The event was not delivered or acknowledged, so
+/// the relay delivers it. The closure's own `after_commit` work is not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_whose_reply_is_lost_is_not_retried_and_the_relay_delivers_its_event() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let proxy = LossyProxy::start();
+    // No background flush, whose COMMIT could be the one that loses its reply.
+    let app = configure(&proxy.url(&db.url()))
+        .with_env("ARC_PUBLICATION_ACK_FLUSH_MS", "3600000")
+        .create();
+    migrate(&app).await;
+    let store = store(&app).await;
+    let (bus, recorder) = recording_bus().await;
+    let commands: LaravelCommandBus<Account> = command_bus(&store, &bus).unwrap();
+
+    app.scope(async || {
+        let runs = AtomicUsize::new(0);
+        let after_commit = Arc::new(AtomicUsize::new(0));
+        let error = arc_laravel::transaction(async |_| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            let after_commit = Arc::clone(&after_commit);
+            laravel::db::after_commit(async move || {
+                after_commit.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await?;
+            create_widget("committed").await?;
+            commands.dispatch(open("lost-reply"), ctx()).await?;
+            proxy.lose(b"COMMIT\0");
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(proxy.lost(), "{error:?}");
+        assert!(!is_retryable(&error), "{error:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(after_commit.load(Ordering::SeqCst), 0);
+        assert_eq!(count("widgets", "").await, 1);
+        assert_eq!(count("events", "").await, 1);
+        assert_eq!(pending_ids(&store).await, ["lost-reply"]);
+        assert!(recorder.seen.lock().unwrap().is_empty());
+
+        for relayed in [1, 0] {
+            assert_eq!(
+                relay_pending_publications(&store, &bus, "Account", 100)
+                    .await
+                    .unwrap(),
+                relayed
+            );
+            arc_laravel::wait_for_deliveries().await;
+            assert_eq!(*recorder.seen.lock().unwrap(), ["arc AccountOpened 1"]);
+        }
+    })
+    .await;
+}
+
+/// A standalone `save_snapshot` is Arc's one row write outside a transaction, which Laravel
+/// does run again when its reply is lost: the upsert leaves the same single row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_write_replayed_after_a_lost_reply_leaves_one_correct_row() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let proxy = LossyProxy::start();
+    let app = configure(&proxy.url(&db.url())).create();
+    migrate(&app).await;
+    let store = store(&app).await;
+    let snapshot = |version: i64| {
+        Snapshot::new(
+            "replayed",
+            "Account",
+            version,
+            json!({ "balance": version }),
+        )
+    };
+
+    app.scope(async || {
+        store.save_snapshot(&snapshot(1)).await.unwrap();
+        proxy.lose(b"INSERT 0 1\0");
+        // Only a second run can succeed: the first one's connection is gone.
+        store.save_snapshot(&snapshot(2)).await.unwrap();
+        assert!(proxy.lost());
+        assert_eq!(count("snapshots", "").await, 1);
+        let saved = store
+            .load_snapshot_for("Account", "replayed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved.version, saved.state), (2, json!({ "balance": 2 })));
+
+        // Another writer's newer snapshot lands between the two runs: the second leaves it alone.
+        exec(
+            "CREATE FUNCTION overtake() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN UPDATE snapshots SET version = 4, state = '{\"balance\": 4}'; \
+             RETURN NULL; END $$",
+        )
+        .await;
+        exec(
+            "CREATE TRIGGER overtake AFTER UPDATE ON snapshots FOR EACH ROW \
+             WHEN (OLD.version = 2 AND NEW.version = 3) EXECUTE FUNCTION overtake()",
+        )
+        .await;
+        proxy.lose(b"INSERT 0 1\0");
+        store.save_snapshot(&snapshot(3)).await.unwrap();
+        assert!(proxy.lost());
+        let saved = store
+            .load_snapshot_for("Account", "replayed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved.version, saved.state), (4, json!({ "balance": 4 })));
+    })
+    .await;
+}
+
+/// A session waiting for the schema lock that reconnects to another server (a failover name
+/// that moved) must not take the lock there, where it excludes nothing. Another schema stands
+/// in for the other server: both are part of the identity the lock's session is checked by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_lock_session_that_reconnects_elsewhere_fails_the_migration() {
+    if !postgres() {
+        return;
+    }
+    let db = TestDb::new();
+    let mut holder = hold_schema_lock(&db.url()).await;
+    let app = db.app();
+    let move_session = async {
+        let pid = backend_running(&mut holder, "query LIKE '%pg_try_advisory_lock%'").await;
+        holder.execute("CREATE SCHEMA elsewhere").await.unwrap();
+        let database = db.url().rsplit('/').next().unwrap().to_owned();
+        let database = database.split('?').next().unwrap();
+        pg_admin(format!(
+            "ALTER DATABASE {database} SET search_path = elsewhere"
+        ));
+        pg_admin(format!("SELECT pg_terminate_backend({pid}, 30000)"));
+        holder.close().await.unwrap();
+    };
+    let (output, ()) = tokio::join!(
+        std::future::IntoFuture::into_future(app.command("migrate")),
+        move_session
+    );
+    output.assert_failed();
+    let text = format!("{}{}", output.output(), output.error_output());
+    assert!(text.contains("reconnected to"), "{text}");
+    assert!(text.contains("elsewhere"), "{text}");
 }

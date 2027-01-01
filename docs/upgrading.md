@@ -56,9 +56,10 @@ source:
    ```bash
    cargo update -p arc-web -p arc-stack -p arc-ffi -p arc-core -p arc-es-sqlite
    ```
-   Name only the crates your application uses. A Laravel for Rust application runs
-   `cargo update -p arc-core -p arc-laravel` instead and skips the steps below; its own are in
-   the [Laravel guide](laravel.md#moving-from-laravel-for-rust-02).
+   Name only the crates your application uses. A Laravel for Rust application skips the steps
+   below. For a compatible release it runs `cargo update -p arc-core -p arc-laravel`; for a breaking
+   one it follows the Laravel guide, [from 0.4](laravel.md#moving-from-laravel-for-rust-04) or
+   [from 0.2](laravel.md#moving-from-laravel-for-rust-02).
 2. **Run migrations** — framework-shipped Diesel migrations are forward-only.
    ```bash
    make migrate
@@ -355,6 +356,14 @@ old unique constraint `events_aggregate_id_sequence_key` replaced once, under an
 ACCESS EXCLUSIVE lock that blocks reads and writes while the new unique index
 builds, so appends keep going only on databases already at 0.6 or later; see
 [Postgres setup](postgres-setup.md#locks-and-index-builds-during-initialize_schema).
+
+### arc-laravel 0.13 → 0.14 (Laravel for Rust 0.7.0): breaking changes
+
+**Only applications that use `arc-laravel` are affected.** `arc-laravel` 0.14 requires Laravel for
+Rust 0.7.0 (`laravel-rust = "=0.7.0"`) and no longer runs on 0.4.0. Move `arc-core` with it. Laravel
+itself changed: your own writes outside a transaction can now run twice after a lost connection.
+Follow the steps in [Moving from Laravel for Rust 0.4](laravel.md#moving-from-laravel-for-rust-04),
+and see [To the next release](#to-the-next-release) for the changes in Arc's own types.
 
 ### 0.12 → 0.13 (arc-laravel on Laravel for Rust 0.4.0) — breaking changes
 
