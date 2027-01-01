@@ -203,6 +203,7 @@ async fn deposit(
       RequestMatch::Same => { /* accepted earlier */ }
       RequestMatch::Different => { /* the id was used for something else */ }
       RequestMatch::PersonalDataGone => { /* all that is left is the same */ }
+      _ => { /* a later release may add a case */ }
   }
   ```
 

@@ -124,14 +124,14 @@ async fn a_change_records_who_whose_old_new_and_time(url: &str) {
     assert!((before..=after).contains(&last.changed_at_us));
     assert_eq!(
         *last,
-        RoleChange {
-            user_id: bob.id.clone(),
-            changed_by: by(&ada),
-            changed_by_name: Some("Ada".into()),
-            old_roles: list(&["user"]),
-            new_roles: list(&["approver", "user"]),
-            changed_at_us: last.changed_at_us,
-        }
+        RoleChange::new(
+            bob.id.clone(),
+            by(&ada),
+            Some("Ada".into()),
+            list(&["user"]),
+            list(&["approver", "user"]),
+            last.changed_at_us,
+        )
     );
     store.set_roles(&bob.id, &[], &by(&ada)).await.unwrap();
     let changes = history(&store, &bob).await;

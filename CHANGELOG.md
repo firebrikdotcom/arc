@@ -62,6 +62,10 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
 
 ### Added
 
+- **New types can grow too.** The types new in this release that applications match or build are
+  `#[non_exhaustive]` from the start: `RoleActor`, `RequestMatch` and `PersonalLookup` (match them
+  with a `_` arm), and `RoleChange`, `PersonalRecord`, `ErasureReport` and `AccessLogPage` (build
+  them with `new`). `RoleActor::kind` and `RoleActor::user_id` read it without a `match`.
 - **Several aggregates in one transaction.** New `CommandBus::transaction`: several commands, on
   different aggregates and command buses, are saved in one database transaction, or none of them is.
   Works on the SQLite, PostgreSQL and in-memory stores. Projections, handlers and publication run only

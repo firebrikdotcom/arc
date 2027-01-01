@@ -400,11 +400,22 @@ impl AccessLogQuery {
 }
 
 /// One page of [`AccessLogger::search`], newest entry first.
+///
+/// More fields may be added: build it with [`AccessLogPage::new`], and destructure it with `..`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct AccessLogPage {
     pub entries: Vec<AccessLogEntry>,
     /// Where the next page starts; `None` on the last page.
     pub next: Option<AccessLogCursor>,
+}
+
+impl AccessLogPage {
+    /// A page with `entries`, newest first, and where the next page starts (`None` on the last).
+    #[must_use]
+    pub fn new(entries: Vec<AccessLogEntry>, next: Option<AccessLogCursor>) -> Self {
+        Self { entries, next }
+    }
 }
 
 /// Position of an entry in the search order. Send it to clients as text
@@ -587,10 +598,10 @@ mod recording {
             let limit = query.limit as usize;
             let next = (found.len() > limit).then(|| found[limit - 1].0);
             found.truncate(limit);
-            Ok(AccessLogPage {
-                entries: found.into_iter().map(|(_, entry)| entry.clone()).collect(),
+            Ok(AccessLogPage::new(
+                found.into_iter().map(|(_, entry)| entry.clone()).collect(),
                 next,
-            })
+            ))
         }
     }
 }

@@ -221,7 +221,10 @@ async fn role_history(&self, _id: &str, _limit: u32) -> Result<Vec<RoleChange>, 
 }
 ```
 
-and add `RoleActor` and `RoleChange` to the file's `use arc_auth_core::{..}` line. Also check that its
+and add `RoleActor` and `RoleChange` to the file's `use arc_auth_core::{..}` line. A store that
+returns its records builds each one with `RoleChange::new(user_id, changed_by, changed_by_name,
+old_roles, new_roles, changed_at_us)`, and saves who made the change with `changed_by.kind()` and
+`changed_by.user_id()`: both types are `#[non_exhaustive]`. Also check that its
 `set_roles` returns `AuthError::UnknownRoles` for a role that does not exist and then changes nothing
 (see [Role history](upgrading.md#role-history)).
 
@@ -549,6 +552,8 @@ on `arc-laravel`'s store (`EventStoreError::Unsupported`); use `arc_laravel::tra
 | `E0308`: expected `Option<usize>`, found integer, on `.index` | `BatchAppendError::index` is `Option<usize>` | [Step 4](#step-4-build-batchappenderror-with-its-constructors-and-read-index-as-an-option): `Some(i)` |
 | `E0277`: cannot add `Option<usize>` to `usize` | The same | [Step 4](#step-4-build-batchappenderror-with-its-constructors-and-read-index-as-an-option): `error.index.unwrap_or(0)` |
 | `E0046`: not all trait items implemented, missing: `create_user_as`, `role_history` | Both `IdentityStore` methods are required | [Step 5](#step-5-implement-create_user_as-and-role_history-in-your-identitystore) |
+| `E0639` on `RoleChange`, `PersonalRecord`, `ErasureReport` or `AccessLogPage` | These types new in 0.14 are `#[non_exhaustive]` | Build them with `::new(..)` ([Step 5](#step-5-implement-create_user_as-and-role_history-in-your-identitystore) for `RoleChange`) |
+| `E0004` on `RoleActor`, `RequestMatch` or `PersonalLookup` | These enums new in 0.14 are `#[non_exhaustive]` | Add `_ =>`; for `RoleActor`, `kind()` and `user_id()` need no `match` |
 | `E0061`: this method takes 3 arguments but 2 arguments were supplied, on `set_roles` | `set_roles` names who changes the roles | [Role history](upgrading.md#role-history): add `&RoleActor::System` or `&RoleActor::User(id)` |
 | `E0050` or `E0046` on `set_roles` in `impl IdentityStore` | The trait method has a third parameter | Add `actor: &RoleActor` as the third parameter |
 | `E0063`: missing fields `integrity_sign_actor` and `event_integrity_sign_actor`, on `ArcConfig` | `arc-laravel`'s `ArcConfig` has two new fields | [Signing the actor](upgrading.md#signing-the-actor): set both to `None` |

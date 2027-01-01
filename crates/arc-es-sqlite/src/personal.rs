@@ -103,12 +103,9 @@ fn look_up(conn: &mut SqliteConnection, ids: &[Uuid]) -> EventStoreResult<Vec<Pe
                 (Some(subject_id), Some(fields), Some(salt)) => {
                     found
                         .entry(event_id)
-                        .or_insert(PersonalLookup::Stored(PersonalRecord {
-                            event_id,
-                            subject_id,
-                            fields,
-                            salt,
-                        }));
+                        .or_insert(PersonalLookup::Stored(PersonalRecord::new(
+                            event_id, subject_id, fields, salt,
+                        )));
                 }
                 // An erasure wins over a row that somebody put back.
                 _ => {
@@ -187,7 +184,7 @@ impl SqliteEventStore {
         let events = self
             .write_personal(move |conn| erase(conn, &subject_id))
             .await?;
-        Ok(ErasureReport { events })
+        Ok(ErasureReport::new(events))
     }
 
     async fn read_personal<T: Send + 'static>(

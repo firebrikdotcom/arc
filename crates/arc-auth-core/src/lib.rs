@@ -21,7 +21,11 @@ impl Identity {
 /// Who changes a user's roles.
 ///
 /// In a request handler, build `User` from the signed-in identity, never from a form field.
+///
+/// More kinds may be added: match it with a `_` arm, or use [`RoleActor::kind`] and
+/// [`RoleActor::user_id`].
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RoleActor {
     /// The id of the signed-in user who makes the change.
     User(String),
@@ -29,8 +33,31 @@ pub enum RoleActor {
     System,
 }
 
+impl RoleActor {
+    /// A short name of the kind, for storage: `"user"` or `"system"`.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::User(_) => "user",
+            Self::System => "system",
+        }
+    }
+
+    /// The id of the signed-in user, if a user made the change.
+    #[must_use]
+    pub fn user_id(&self) -> Option<&str> {
+        match self {
+            Self::User(id) => Some(id),
+            Self::System => None,
+        }
+    }
+}
+
 /// One recorded change of a user's roles.
+///
+/// More fields may be added: build it with [`RoleChange::new`], and destructure it with `..`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RoleChange {
     /// Whose roles changed. That user may have been deleted since.
     pub user_id: String,
@@ -44,6 +71,29 @@ pub struct RoleChange {
     pub new_roles: Vec<String>,
     /// When, in microseconds since 1970 (UTC).
     pub changed_at_us: i64,
+}
+
+impl RoleChange {
+    /// A change of `user_id`'s roles from `old_roles` to `new_roles`, made by `changed_by` at
+    /// `changed_at_us`. `changed_by_name` is today's name of that user, `None` for the system.
+    #[must_use]
+    pub fn new(
+        user_id: impl Into<String>,
+        changed_by: RoleActor,
+        changed_by_name: Option<String>,
+        old_roles: Vec<String>,
+        new_roles: Vec<String>,
+        changed_at_us: i64,
+    ) -> Self {
+        Self {
+            user_id: user_id.into(),
+            changed_by,
+            changed_by_name,
+            old_roles,
+            new_roles,
+            changed_at_us,
+        }
+    }
 }
 
 /// Why an [`IdentityStore`] operation failed.

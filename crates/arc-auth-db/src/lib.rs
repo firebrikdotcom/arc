@@ -530,10 +530,7 @@ macro_rules! identity_ops {
                         return Err(AuthError::UnknownRoles(vec![role.clone()]));
                     }
                 }
-                let (kind, actor) = match changed_by {
-                    RoleActor::User(id) => ("user", Some(id.as_str())),
-                    RoleActor::System => ("system", None),
-                };
+                let (kind, actor) = (changed_by.kind(), changed_by.user_id());
                 sql_query(same::<C>("INSERT INTO role_changes (user_id,changed_by_kind,changed_by,old_roles,new_roles,changed_at) VALUES (?,?,?,?,?,?)"))
                     .bind::<diesel::sql_types::Text, _>(id)
                     .bind::<diesel::sql_types::Text, _>(kind)
@@ -829,14 +826,14 @@ macro_rules! identity_ops {
                     .map_err(store_error)?
                     .into_iter()
                     .map(|row| {
-                        Ok(RoleChange {
-                            user_id: row.user_id,
-                            changed_by: row.changed_by.map_or(RoleActor::System, RoleActor::User),
-                            changed_by_name: row.changed_by_name,
-                            old_roles: roles_from_json(&row.old_roles)?,
-                            new_roles: roles_from_json(&row.new_roles)?,
-                            changed_at_us: row.changed_at,
-                        })
+                        Ok(RoleChange::new(
+                            row.user_id,
+                            row.changed_by.map_or(RoleActor::System, RoleActor::User),
+                            row.changed_by_name,
+                            roles_from_json(&row.old_roles)?,
+                            roles_from_json(&row.new_roles)?,
+                            row.changed_at,
+                        ))
                     })
                     .collect()
             }

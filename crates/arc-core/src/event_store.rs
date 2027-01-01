@@ -987,9 +987,7 @@ mod in_memory {
                 personal.records.remove(id);
                 personal.erased.insert(*id);
             }
-            Ok(ErasureReport {
-                events: ids.len() as u64,
-            })
+            Ok(ErasureReport::new(ids.len() as u64))
         }
 
         async fn append_batch(

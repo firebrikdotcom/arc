@@ -531,10 +531,10 @@ impl AccessLogger for PostgresAccessLogger {
             entries.push(entry);
             last = Some(cursor);
         }
-        Ok(AccessLogPage {
+        Ok(AccessLogPage::new(
             entries,
-            next: last.filter(|_| rows.len() > limit),
-        })
+            last.filter(|_| rows.len() > limit),
+        ))
     }
 }
 

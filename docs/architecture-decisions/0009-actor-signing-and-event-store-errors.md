@@ -78,6 +78,12 @@ breaking applications:
   `AppendRequest::new` and `with_*` setters, and destructures it with `..`;
 - `BatchAppendError` is `#[non_exhaustive]`, built with `BatchAppendError::at` or `::whole`, and its
   `index` is an `Option<usize>`: `None` when the transaction failed as a whole;
+- the types new in this release that applications match or build are `#[non_exhaustive]` from the
+  start: the enums `RoleActor`, `RequestMatch` and `PersonalLookup`, and the structs `RoleChange`,
+  `PersonalRecord`, `ErasureReport` and `AccessLogPage`, each built with `new`. `RoleActor` also has
+  `kind()` and `user_id()`, so a store can save it without a `match`. `AccessLogQuery` stays open
+  to struct expressions with `..AccessLogQuery::default()`, so a new field with a default does not
+  break them;
 - `IdentityStore::create_user_as` and `IdentityStore::role_history` are required, instead of defaults
   that failed at run time;
 - `CommandBus::transaction` reports a saved transaction whose delivery failed as the new
@@ -85,7 +91,8 @@ breaking applications:
   ([ADR 0007](0007-multi-aggregate-transactions.md#after-the-commit)).
 
 `VersionCheck` and `ProjectionRead` stay exhaustive: they are closed sets that every store must
-handle, so a new variant there should break the build. [Migrating to 0.14](../migrating-to-0.14.md)
+handle, so a new variant there should break the build. So does `SignatureFormat`: a new signature
+format is a change of the stored protocol. [Migrating to 0.14](../migrating-to-0.14.md)
 gives the steps to move an existing application.
 
 A new variant or field in a later release is then a compatible change under

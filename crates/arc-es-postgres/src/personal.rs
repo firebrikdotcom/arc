@@ -131,12 +131,12 @@ impl PostgresEventStore {
                 let Some(subject_id) = subject_id else {
                     return Ok(PersonalLookup::Missing);
                 };
-                Ok(PersonalLookup::Stored(PersonalRecord {
-                    event_id: *id,
+                Ok(PersonalLookup::Stored(PersonalRecord::new(
+                    *id,
                     subject_id,
-                    fields: row.try_get("fields").map_err(sqlx_error)?,
-                    salt: row.try_get("salt").map_err(sqlx_error)?,
-                }))
+                    row.try_get::<String, _>("fields").map_err(sqlx_error)?,
+                    row.try_get::<String, _>("salt").map_err(sqlx_error)?,
+                )))
             })
             .collect()
     }
@@ -167,8 +167,6 @@ impl PostgresEventStore {
                 "the erasure may not be saved, call it again: {error}"
             ))
         })?;
-        Ok(ErasureReport {
-            events: events as u64,
-        })
+        Ok(ErasureReport::new(events as u64))
     }
 }
