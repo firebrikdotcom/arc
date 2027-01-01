@@ -156,7 +156,7 @@ async fn racing_appends_at_one_version_yield_one_winner_and_one_conflict() {
 }
 
 #[tokio::test]
-async fn a_duplicate_event_id_is_not_a_concurrency_conflict() {
+async fn a_duplicate_event_inside_an_app_transaction_leaves_the_transaction_usable() {
     if !postgres() {
         return;
     }
@@ -165,20 +165,35 @@ async fn a_duplicate_event_id_is_not_a_concurrency_conflict() {
     let store = store(&app).await;
     app.scope(async || {
         let event = stamped_event("Account", "one", 1, "AccountOpened", json!({}));
+        let taken = event.event_id;
         store
             .append_to("Account", "one", VersionCheck::New, vec![event.clone()])
             .await
             .unwrap();
-        let mut copy = event;
-        copy.aggregate_id = "two".into();
-        let error = store
-            .append_to("Account", "two", VersionCheck::New, vec![copy])
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, EventStoreError::DatabaseError { .. }),
-            "{error:?}"
-        );
+        db::transaction(async |_| {
+            // The insert's unique violation, then the lookup after a version conflict.
+            let mut copy = event.clone();
+            copy.aggregate_id = "two".into();
+            for (stream, event) in [("two", copy), ("one", event.clone())] {
+                let error = store
+                    .append_to("Account", stream, VersionCheck::New, vec![event])
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, EventStoreError::DuplicateEvent { event_id } if event_id == taken),
+                    "{error:?}"
+                );
+            }
+            let event = stamped_event("Account", "three", 1, "AccountOpened", json!({}));
+            store
+                .append_to("Account", "three", VersionCheck::New, vec![event])
+                .await
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(count("events", "").await, 2);
     })
     .await;
 }

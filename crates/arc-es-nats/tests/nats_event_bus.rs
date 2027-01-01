@@ -1,6 +1,11 @@
+use arc_core::aggregate::{Aggregate, Command};
 use arc_core::audit::AuditMetadata;
+use arc_core::command_bus::{CommandBus, CommandContext};
 use arc_core::event::{Event, NewEvent};
 use arc_core::event_bus::EventBus;
+use arc_core::event_store::InMemoryEventStore;
+use arc_core::personal::{self, Forgettable};
+use arc_core::{Deserialize, Serialize};
 use arc_es_nats::{NatsEventBus, DLQ_STREAM};
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, ReplayPolicy};
@@ -9,7 +14,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 use std::error::Error;
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -18,6 +23,7 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 struct NatsServer {
     url: String,
+    store_dir: std::path::PathBuf,
     child: Child,
 }
 
@@ -29,7 +35,7 @@ impl Drop for NatsServer {
 }
 
 async fn start_nats() -> Result<Option<NatsServer>, Box<dyn Error + Send + Sync>> {
-    if Command::new("nats-server")
+    if std::process::Command::new("nats-server")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -42,7 +48,7 @@ async fn start_nats() -> Result<Option<NatsServer>, Box<dyn Error + Send + Sync>
 
     let port = free_port()?;
     let store_dir = std::env::temp_dir().join(format!("arc-nats-test-{}", Uuid::new_v4()));
-    let mut child = Command::new("nats-server")
+    let mut child = std::process::Command::new("nats-server")
         .args(["-js", "-p", &port.to_string(), "-sd"])
         .arg(&store_dir)
         .stdout(Stdio::null())
@@ -54,7 +60,11 @@ async fn start_nats() -> Result<Option<NatsServer>, Box<dyn Error + Send + Sync>
         match async_nats::connect(&url).await {
             Ok(client) => {
                 drop(client);
-                return Ok(Some(NatsServer { url, child }));
+                return Ok(Some(NatsServer {
+                    url,
+                    store_dir,
+                    child,
+                }));
             }
             Err(_) => sleep(Duration::from_millis(50)).await,
         }
@@ -92,6 +102,113 @@ fn user_registered(id: &str) -> Event {
         }),
     })
     .with_audit(AuditMetadata::test_default())
+}
+
+#[derive(Clone)]
+struct Register {
+    name: String,
+}
+
+impl Command for Register {
+    fn aggregate_id(&self) -> &str {
+        "c1"
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Customer {
+    version: i64,
+}
+
+#[async_trait::async_trait]
+impl Aggregate for Customer {
+    type Command = Register;
+    type Event = ();
+    type Error = std::io::Error;
+    fn aggregate_type() -> &'static str {
+        "Customer"
+    }
+    fn version(&self) -> i64 {
+        self.version
+    }
+    async fn handle(&self, command: Register) -> Result<Vec<Event>, std::io::Error> {
+        Ok(vec![Event::new(NewEvent {
+            aggregate_type: "Customer",
+            aggregate_id: "c1",
+            sequence: self.version + 1,
+            event_type: "Registered",
+            payload: json!({ "plan": "basic", "name": command.name }),
+        })])
+    }
+    fn apply(&mut self, event: &Event) {
+        self.version = event.sequence;
+    }
+    fn forgettable(_: &Event) -> Option<Forgettable> {
+        Some(Forgettable::new("p1", ["name"]))
+    }
+}
+
+/// JetStream gets the markers only, in every part of the message and in every file it writes. A
+/// consumer asks the application for the values, and gets "erased" once the person was erased.
+#[tokio::test]
+async fn published_payload_has_only_markers() -> TestResult {
+    let Some(server) = start_nats().await? else {
+        return Ok(());
+    };
+    let stream = stream_name();
+    let store = InMemoryEventStore::new().with_forgettable_payloads(true);
+    let bus = CommandBus::<Customer>::new(
+        Box::new(store.clone()),
+        Box::new(NatsEventBus::new(&server.url, &stream).await?),
+    );
+    let secret = "Zyxgard-the-recognizable";
+    let command = Register {
+        name: secret.to_string(),
+    };
+    bus.dispatch(command, CommandContext::system()).await?;
+
+    let consumer = pull_consumer(&server.url, &stream, &durable_name()).await?;
+    let message = next_message(&consumer).await?;
+    message.ack().await?;
+    let text = format!(
+        "{} {:?} {}",
+        message.subject,
+        message.headers,
+        String::from_utf8(message.payload.to_vec())?
+    );
+    assert!(!text.contains(secret), "{text}");
+    let delivered: Event = serde_json::from_slice(&message.payload)?;
+    assert_eq!(
+        delivered.payload["name"],
+        json!({ "$arc_personal": "stored" })
+    );
+    assert_eq!(delivered.payload["plan"], "basic");
+
+    let mut read = [delivered.clone()];
+    personal::load(&store, &mut read).await?;
+    assert_eq!(read[0].payload, json!({ "plan": "basic", "name": secret }));
+    bus.erase_subject("p1").await?;
+    let mut read = [delivered];
+    personal::load(&store, &mut read).await?;
+    assert_eq!(
+        read[0].payload["name"],
+        json!({ "$arc_personal": "erased" })
+    );
+
+    let files = std::process::Command::new("grep")
+        .args(["-r", "-l", "-a", secret])
+        .arg(&server.store_dir)
+        .output()?;
+    assert!(files.stdout.is_empty(), "{files:?}");
+    let files = std::process::Command::new("grep")
+        .args(["-r", "-l", "-a", "arc_personal"])
+        .arg(&server.store_dir)
+        .output()?;
+    assert!(
+        !files.stdout.is_empty(),
+        "the search looks in the right place"
+    );
+    Ok(())
 }
 
 async fn pull_consumer(

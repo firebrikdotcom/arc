@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_core::command_bus::{CommandBusError, CommandContext};
-use arc_core::event_store::EventStore;
+use arc_core::event_store::{EventStore, EventStoreError};
 use arc_laravel::{
     ArcEventCommitted, ArcLaravelEventBus, GroupCommit, LaravelCommandBus, LaravelEventStore,
     command_bus, wait_for_deliveries,
@@ -186,6 +186,44 @@ backend_tests! {
                 count("events", "WHERE aggregate_id = 'never-opened'").await,
                 0
             );
+        })
+        .await;
+    }
+}
+
+backend_tests! {
+    /// The caller of a grouped command gets the typed error, and the batch commits.
+    #[tokio::test]
+    async fn a_duplicate_event_in_a_group_reports_duplicate_event() {
+        let db = TestDb::new();
+        let (app, commands, statements) = setup(&db, "8", "100").await;
+        let request_id = uuid::Uuid::new_v4();
+        let once = || AccountCommand::DepositOnce {
+            id: "warm-up".into(),
+            amount: 5,
+            request_id,
+        };
+
+        app.scope(async || {
+            let (first, again, other) = tokio::join!(
+                commands.dispatch(once(), ctx()),
+                commands.dispatch(once(), ctx()),
+                commands.dispatch(open("other"), ctx()),
+            );
+            assert_eq!(first.unwrap()[0].event_id, request_id);
+            assert!(
+                matches!(
+                    again,
+                    Err(CommandBusError::AppendFailed {
+                        source: EventStoreError::DuplicateEvent { event_id },
+                        ..
+                    }) if event_id == request_id
+                ),
+                "{again:?}"
+            );
+            other.unwrap();
+            assert_eq!(statements.commits(), 1);
+            assert_eq!(count("events", "").await, 3);
         })
         .await;
     }

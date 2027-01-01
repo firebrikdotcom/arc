@@ -1,0 +1,1 @@
+../../../arc-core/tests/support/actor_signing_scenarios.rs

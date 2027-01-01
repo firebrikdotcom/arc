@@ -192,7 +192,7 @@ Every place in `crates/` that still assumes SQLite, and its disposition.
 | 8 | `arc-web/src/commands/serve.rs` + `helpers/config.rs` (`SqliteSessionStore`, `sessions.sqlite`) | Yes: second SQLite DB in every Postgres app | In scope (`PostgresSessionStore`) |
 | 9 | `arc-web/src/lib.rs` `check_database_health` | No once it uses the resolver | In scope (use resolver) |
 | 10 | `arc-auth-db/src/lib.rs` (`check_driver`, URL scheme rule) | No; already URL-driven | In scope only to delegate to the shared resolver |
-| 11 | `arc-web/src/helpers/access_log_config.rs` (`ACCESS_LOG_DRIVER=sqlite` journal) | Only if an operator opts in; default `noop` | Deferred: deployment audit policy is an open owner decision (AGENTS.md feedback 2026-10-23). A Postgres-pinned app logs a startup warning when it is enabled. |
+| 11 | `arc-web/src/helpers/access_log_config.rs` (`ACCESS_LOG_DRIVER=sqlite` journal) | Only if an operator opts in; default `noop` | Deferred: deployment audit policy is an open owner decision (AGENTS.md feedback 2026-10-23). A Postgres-pinned app logs a startup warning when it is enabled. Later: `ACCESS_LOG_DRIVER=postgres` keeps the entries in the application's database; still off by default. |
 | 12 | `arc-web/Cargo.toml` (`arc-es-sqlite` and `arc-stack/sqlite` non-optional), workspace diesel `sqlite` feature, `libsqlite3-sys` bundled | Compile-time only: SQLite code is linked into Postgres binaries but never opened | Deferred: making SQLite optional in `arc-web` touches the access logger, session store and public `helpers::database`; a separate refactor |
 | 13 | `arc-web/src/helpers/database.rs` (`SqliteConnection` r2d2 pool) | No: used only by the `arc-app` reference app, not by generated apps | Deferred |
 | 14 | `arc-app` (`default = ["sqlite"]`, diesel SQLite migrations, `commands/migrate.rs`, tests) | No: reference app, not generated | Deferred |
@@ -212,7 +212,8 @@ Not achieved in this pass, stated plainly:
 
 1. Postgres binaries still link SQLite code (audit 12). It is dead at runtime,
    not removed from the build.
-2. The opt-in durable access-log journal (audit 11) stays SQLite only until the
+2. (Superseded: `ACCESS_LOG_DRIVER=postgres` now exists.)
+   The opt-in durable access-log journal (audit 11) stays SQLite only until the
    owner decides the deployment audit policy. It is off by default.
 3. Every Postgres app needs the libpq client library to build: the generated
    `migrate` uses diesel's `PgConnection`, and `arc-auth-db` uses diesel

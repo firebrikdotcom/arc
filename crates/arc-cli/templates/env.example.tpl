@@ -17,10 +17,26 @@ EVENT_BUS=inprocess
 # ARC_BUSY_RETRY_ATTEMPTS=5
 # ARC_BUSY_RETRY_MAX_MS=500
 # ARC_BUSY_RETRY_BUDGET_MS=15000
+# true makes the database refuse UPDATE and DELETE on the events table (off by default). To
+# turn it off again, set false: deleting the line leaves it on. Use the same value for every
+# process. See Arc append-only-events.md.
+# ARC_EVENTS_APPEND_ONLY=true
+# Keep the payload fields that an aggregate chooses in a separate table, so that a person's
+# data can be erased (off by default). Use the same value for every process. See Arc
+# forgettable-payloads.md.
+# ARC_FORGETTABLE_PAYLOADS=false
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
-RUST_LOG={{crate-name}}=info,arc_web=info,actix_web=info
+# With arc-auth-db: true refuses an administrator's change to their own roles.
+# AUTH_BLOCK_OWN_ROLE_CHANGE=false
+# A name also covers longer ones: arc_es is every arc-es-* crate, arc_auth every arc-auth-* crate.
+# Errors of a crate that is not listed are not shown.
+RUST_LOG={{crate-name}}=info,arc_web=info,arc_core=info,arc_es=info,arc_auth=info,actix_web=info
+
+# Optional log of who read sensitive data, for handlers that call the access logger:
+# off (noop) by default. See Arc access-logging.md for the drivers and their limits.
+# ACCESS_LOG_DRIVER=noop
 
 # Shared arc-web security headers apply automatically. See Arc security-headers.md.
 # Optional complete policy overrides (unset by default; do not use empty values):

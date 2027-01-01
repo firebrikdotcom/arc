@@ -114,7 +114,7 @@ apply the generated migrations. No SQLite file is created.
 Open:
 
 - Minimal and UI health check: <http://127.0.0.1:8080/health>
-- UI home page: <http://127.0.0.1:8080/home>
+- UI home page: <http://127.0.0.1:8080/>
 
 Stop the server with `Ctrl+C`.
 

@@ -48,7 +48,15 @@ again: it reloads the aggregate, calls `handle` again, and appends again.
 `CommandBusError::is_transient()` tells whether an error is of this kind.
 
 - A `ConcurrencyConflict` is never retried (the command was decided on a stale
-  version), nor are handler, audit or delivery errors.
+  version), nor are a `DuplicateEvent` (see [Safe retries](#safe-retries)) and
+  handler, audit or delivery errors.
+- **A commit whose answer was lost is never retried.** When the connection breaks, or the
+  database stops, while PostgreSQL commits, the store returns
+  `EventStoreError::CommitUnknown`: the events are all stored, or none are, and nobody
+  knows which. `CommandBusError::is_commit_unknown()` recognises it. Do not report it as a
+  failure, and do not send the command again unless its events have fixed ids (see
+  [Safe retries](#safe-retries)). SQLite runs inside your process, so no answer can get lost;
+  it returns this error only when the disk reports an I/O error during the commit.
 - Events are delivered once: a transient error only happens before the append
   commits, and delivery runs after it.
 - `handle` can run more than once for one dispatch, so keep it free of side
@@ -93,6 +101,267 @@ pause panics: build the runtime with timers or use `RetryPolicy::disabled()`.
 `false` inside an open Laravel transaction, so even a plain `CommandBus` on it
 never retries there) and an optional `CommandBus::with_retry_guard(fn() -> bool)`
 that lets a wrapper veto a retry.
+
+## Safe retries
+
+A client that gets no answer (a timeout, a lost connection) cannot tell whether its
+request was saved, so it sends the request again. To make that safe, let the client
+name the event:
+
+1. The client creates a random UUID for the request once, and sends the same one with
+   every retry of that request.
+2. `handle` uses it as the event's `event_id`.
+3. The store keeps each `event_id` once, across all streams. When it is already stored,
+   the append stores nothing and returns `EventStoreError::DuplicateEvent { event_id }`,
+   also when the resent request carries an old expected version.
+4. The app loads the stored event and compares it with the request.
+
+```rust
+async fn handle(&self, command: Deposit) -> Result<Vec<Event>, AccountError> {
+    // ...the business rules...
+    let mut event = Event::new(NewEvent {
+        aggregate_type: "Account",
+        aggregate_id: &command.account_id,
+        sequence: self.version + 1,
+        event_type: "Deposited",
+        payload: json!({ "amount": command.amount }),
+    });
+    event.event_id = command.request_id; // sent by the client
+    Ok(vec![event])
+}
+```
+
+```rust
+use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
+use arc_core::event_store::EventStoreError;
+
+// `Deposit` derives `Clone`.
+enum Outcome {
+    /// Saved, now or by an earlier try of the same request.
+    Accepted,
+    /// The request id was used for something else: a bug in the client.
+    RequestIdReused,
+}
+
+async fn deposit(
+    bus: &CommandBus<Account>,
+    command: Deposit,
+    context: CommandContext,
+    actor_id: &str,
+) -> Result<Outcome, CommandBusError> {
+    let error = match bus.dispatch(command.clone(), context).await {
+        Ok(_) => return Ok(Outcome::Accepted),
+        Err(error) => error,
+    };
+    let duplicate = matches!(
+        error,
+        CommandBusError::AppendFailed { source: EventStoreError::DuplicateEvent { .. }, .. }
+    );
+    // A rule can refuse the second try because of what the first one changed.
+    let refused = matches!(error, CommandBusError::HandleFailed { .. });
+    if !duplicate && !refused {
+        return Err(error);
+    }
+
+    let stream = bus
+        .event_store()
+        .load_stream("Account", &command.account_id)
+        .await
+        .map_err(|source| CommandBusError::LoadFailed {
+            aggregate_id: command.account_id.clone(),
+            source,
+        })?;
+    match stream.iter().find(|event| event.event_id == command.request_id) {
+        Some(stored)
+            if stored.event_type == "Deposited"
+                && stored.payload == json!({ "amount": command.amount })
+                && stored.audit.actor_id == actor_id =>
+        {
+            Ok(Outcome::Accepted)
+        }
+        // Another content or actor, or (`None`) an event of another stream.
+        Some(_) => Ok(Outcome::RequestIdReused),
+        None if duplicate => Ok(Outcome::RequestIdReused),
+        // Refused, and never saved: a genuine rejection.
+        None => Err(error),
+    }
+}
+```
+
+- **Always compare.** `DuplicateEvent` says that the id is taken, not that this request
+  was saved. The same content means "already accepted": answer as for the first try. Other
+  content means that the client used one id for two requests: reject it.
+- **[Forgettable fields](forgettable-payloads.md) need `personal::compare_request`.** The stored event
+  holds markers in their place, so `==` is always false. Pass the payload with the plain values, as
+  `handle` builds it:
+
+  ```rust
+  use arc_core::personal::{compare_request, RequestMatch};
+
+  let request = json!({ "customer_id": command.id, "plan": command.plan, "name": command.name });
+  match compare_request(bus.event_store(), stored, &request).await? {
+      RequestMatch::Same => { /* accepted earlier */ }
+      RequestMatch::Different => { /* the id was used for something else */ }
+      RequestMatch::PersonalDataGone => { /* all that is left is the same */ }
+  }
+  ```
+
+  `PersonalDataGone` means that the person was erased (or the row was lost), so nobody can compare the
+  personal fields any more. Usually "already accepted" is the right answer. The resend saved nothing,
+  so it did not bring the data back.
+- **A rule can answer first.** The second try is decided on the state that the first one
+  changed, so `handle` may refuse it ("the account is already open") before anything is
+  appended. That is why the example also looks for the event after a `HandleFailed`.
+- **Several events from one command** each need an id that is the same on every try. Derive
+  them from the request id, for example `Uuid::new_v5(&request_id, b"1")` for the second
+  event (the `v5` feature of `uuid`). An append is all or nothing, so finding the first event
+  is enough. The same id twice in one append is a `DuplicateEvent` too, although nothing is
+  stored under it.
+- **`ConcurrencyConflict` is another answer:** none of the request's ids are stored, another
+  change came first, and the client can load the new state and decide again. If it still
+  sends the same request, it keeps the same id.
+- **After `CommitUnknown`** nobody knows whether the events are saved. Sending the same
+  request again, with the same ids, answers it: either it is saved now, or the answer is
+  `DuplicateEvent` and you compare as above. With new ids it could be saved twice. Loading the
+  stream does not settle it: finding the events proves that they are saved, but not finding them
+  proves nothing, because the database can still be finishing the commit.
+  A timeout or a cancelled request around `dispatch` or `transaction` leaves the same doubt,
+  without an error that says so.
+  Events saved this way were not delivered. With [durable publication](#durable-publication) the
+  relay delivers them. Without it, other event handlers never see them, and read models miss them
+  until the next catch-up: `arc serve` runs one
+  [every 60 seconds](configuration.md#periodic-projection-catch-up), other hosts call
+  `ProjectionEngine::sync_all`. A resend that answers `DuplicateEvent` delivers nothing.
+- **After `PublishFailed`** the events are saved and only their delivery failed. Do not send
+  the command again with a new id.
+
+Arc does not store request ids or first answers of its own; the event is the record.
+For work done offline on a device and sent later, see [Sending offline work](offline-queue.md).
+`arc-web`'s `AppError` answers a `DuplicateEvent` with 409 and
+`{"error":"DuplicateEvent","message":"This event id is already used.","event_id":"..."}`,
+and a `CommitUnknown` with 500 and `"error":"CommitUnknown"`. Its message tells the client to check
+whether the request was saved, and to send it again only with an id of its own that stays the same.
+That is safe only if your application makes its event ids from that id, as above.
+
+## Several aggregates in one transaction
+
+`dispatch` saves one aggregate. **That is enough for most work**, and it is the default to keep: an
+aggregate is the boundary inside which a rule must always hold, and other parts of the application
+can follow its events a moment later, through a projection or an event handler.
+
+Use `bus.transaction` when two histories would be wrong without each other even for a moment, such as
+a withdrawal from one account and the deposit to another. If you need it for most commands, the
+aggregates are probably split in the wrong place.
+
+```rust
+use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
+
+async fn transfer(
+    accounts: &CommandBus<Account>,
+    ledger: &CommandBus<Ledger>,
+    order: &Transfer,
+    context: &CommandContext,
+) -> Result<(), CommandBusError> {
+    accounts
+        .transaction(|tx| async move {
+            tx.dispatch(accounts, order.withdrawal(), context.clone()).await?;
+            tx.dispatch(accounts, order.deposit(), context.clone()).await?;
+            tx.dispatch(ledger, order.record(), context.clone()).await?;
+            Ok(())
+        })
+        .await
+}
+```
+
+**Give the events fixed ids, a different one for each command.** Here `withdrawal()`, `deposit()` and
+`record()` each derive their own from the id of the transfer, so that it is the same on every try:
+
+```rust
+let withdrawal_id = Uuid::new_v5(&transfer_id, b"withdrawal");
+let deposit_id = Uuid::new_v5(&transfer_id, b"deposit");
+let record_id = Uuid::new_v5(&transfer_id, b"record");
+```
+
+One id for all three is a `DuplicateEvent` on the first try already, and nothing is saved.
+With fixed ids, a client that got no answer can send the transfer again without moving the money
+twice. The answer is then `DuplicateEvent`, or `HandleFailed` when a rule refuses the second try
+first, for example because the first one emptied the account. See [Safe retries](#safe-retries) for
+how to tell both from a real refusal.
+
+Each command names the command bus of its own aggregate. The closure uses references (`accounts`,
+`order`), because it can run more than once; with an owned `Arc`, take `let accounts = &accounts;`
+first. The closure can return any value, and any error type that implements `From<CommandBusError>`.
+
+Commands run one at a time. Await each `tx.dispatch` before you start the next: two at once, with
+`join!` for example, are refused.
+
+**What it guarantees**
+
+- All events are saved, or none are. Nothing is saved when a command is refused, when the closure
+  returns an error, or on a `ConcurrencyConflict` or a `DuplicateEvent` of any of the aggregates.
+- One error does not tell which of the two happened: `CommitUnknown`, when the connection was lost
+  during the commit (`error.is_commit_unknown()`). Never treat it as "nothing was saved". Send the
+  same commands again with the same event ids. Loading the streams is not enough: see
+  [Safe retries](#safe-retries).
+- A failed command stops the transaction even if the closure ignores its error: the first error is
+  returned. A command that the closure cancels (a timeout) or never awaits counts as failed too.
+- The closure must be finished with the transaction when it returns. If a clone of `tx` is still
+  alive, in a spawned task that was not awaited for example, nothing is saved. If a task reports
+  through a channel, await the task too, or drop its `tx` before it sends.
+- A later command on the same aggregate sees the events of the earlier one.
+- Projections, handlers and publication start only after the commit. The events of each command go
+  through its own bus, in the order of the commands, with that bus's
+  [delivery timing](#delivery-timing).
+
+**After the commit, a delivery can still fail.** The events stay saved and the other deliveries still
+run. Without durable publication the first failure is returned as `PublishFailed`. As with `dispatch`,
+that means *saved*: do not send the commands again.
+
+**Use [durable publication](#durable-publication) on every bus that takes part.** The events of a
+transaction are delivered one command after another. If the caller goes away in between (a closed
+request, a timeout around `transaction`, a crash), the later deliveries never run, and one aggregate
+is projected and the other is not. The same goes for events that were saved although the answer was
+`CommitUnknown`. With durable publication those events stay pending and the relay delivers them.
+
+**Retries.** A [transient database error](#retrying-transient-database-errors) runs the whole closure
+again, under the retry policy of the bus that `transaction` was called on. Keep emails, calls to other
+systems and other side effects out of the closure. A `CommitUnknown` is not retried, because the
+events may be saved already. A `ConcurrencyConflict` is not retried either: load the
+new state and decide again. Two transactions that use the same aggregates in opposite orders wait for
+each other in line; the later one then gets a conflict.
+
+**Limits**
+
+- Every bus must save to the same database and schema with the same signing key, the same
+  [actor signing](integrity-chain.md#sign-the-actor) setting and, on PostgreSQL, the same `WriteGuard` (one `Arc`, shared). Another bus is refused before anything is written. Stacks
+  that `arc_stack` built on one database URL fit together. An in-memory SQLite database fits only with
+  clones of the same store.
+- The events that `tx.dispatch` returns are not saved yet, and queries inside the closure do not see
+  them.
+- `bus.dispatch` inside the closure is not part of the transaction: it saves on its own. If you must
+  call it there, do not pass its error on with a plain `?`. Its `PublishFailed` means that *its*
+  events are saved, but coming out of `transaction` it looks as if the whole transaction was. Turn it
+  into an error of your own, or call `bus.dispatch` before or after the transaction.
+- A command that returns no events writes nothing, so nothing checks that its aggregate stayed the
+  same until the commit. For example, a transfer first sends `CheckOpen` to the receiving customer,
+  which answers "yes, open" without an event. Someone closes that customer before the commit: there
+  is no conflict, and the money goes to a closed customer. If the others depend on such a check, let
+  the command record an event (`TransferAccepted`). The commit then checks that aggregate's version
+  too, and the transaction gets a `ConcurrencyConflict`.
+- Keep the closure short. A longer one meets more conflicts. And the
+  [5-second grace](#durable-publication) in which other processes leave new events alone counts from
+  the moment a command is handled, not from the commit. If the closure takes longer than that, the
+  relay of another process can deliver an event at the same time as this one, so its handlers see it
+  twice.
+- The SQLite, PostgreSQL and in-memory stores support it. A custom store must implement
+  `EventStore::append_batch` and `transaction_scope`; until then the first command fails with
+  `EventStoreError::Unsupported`. Laravel for Rust applications use
+  [`arc_laravel::transaction`](laravel.md#one-transaction-retried-arc_laraveltransaction), which also
+  covers model writes.
+- It is not a saga: it cannot include another database, a payment provider or a message broker.
+
+The reasons are in
+[ADR 0007](architecture-decisions/0007-multi-aggregate-transactions.md).
 
 ## Delivery timing
 
@@ -173,7 +442,7 @@ acknowledgements still commit and only the cursor move waits for the next flush,
 so a relay never delivers an acknowledged event again.
 
 `pending_publications` skips events younger than a 5-second grace window
-(`with_publication_grace`) so a relay does not redeliver deliveries still in
+(`with_publication_grace`), counted from the moment the command was handled, so a relay does not redeliver deliveries still in
 flight in another process, and the relay skips events whose delivery is running
 in this process. Several processes can share one database. Acknowledgements lost
 in a crash are only delivered again, never skipped. Call

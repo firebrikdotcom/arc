@@ -81,3 +81,5 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 ## What makes an endpoint “Arc”
 
 A read-only or computed endpoint can remain a normal Actix handler. A state-changing endpoint should dispatch a command through `CommandBus`; it should not write directly to the event or read-model tables. See [Build a Resource](resources.md).
+
+Keep `GET` handlers free of changes. `RequireRoles` treats `GET` as reading, so a `GET` route that changes data is open to everyone who may read. See [Separate roles for reading and changing](auth-plugins.md#separate-roles-for-reading-and-changing).

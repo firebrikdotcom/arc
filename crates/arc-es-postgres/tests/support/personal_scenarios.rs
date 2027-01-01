@@ -1,0 +1,1 @@
+../../../arc-core/tests/support/personal_scenarios.rs

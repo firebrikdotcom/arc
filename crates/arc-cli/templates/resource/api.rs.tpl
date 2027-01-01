@@ -18,7 +18,7 @@ struct Update{{Type}} {
     name: String,
 }
 
-#[post("/{{view}}")]
+#[post("")]
 async fn create_{{module}}(
     body: web::Json<Create{{Type}}>,
     bus: web::Data<CommandBus<{{Type}}Aggregate>>,
@@ -42,7 +42,7 @@ async fn create_{{module}}(
 #[derive(Deserialize)]
 struct CollectionParams { limit: Option<u64>, offset: Option<u64> }
 
-#[get("/{{view}}")]
+#[get("")]
 async fn list_{{view}}(store: web::Data<dyn ReadModelStore>, params: web::Query<CollectionParams>) -> impl Responder {
     let query = match CollectionQuery::new(params.limit.unwrap_or(20), params.offset.unwrap_or(0)) {
         Ok(query) => query,
@@ -56,7 +56,7 @@ async fn list_{{view}}(store: web::Data<dyn ReadModelStore>, params: web::Query<
     }
 }
 
-#[get("/{{view}}/{id}")]
+#[get("/{id}")]
 async fn get_{{module}}(
     id: web::Path<String>,
     store: web::Data<dyn ReadModelStore>,
@@ -70,7 +70,7 @@ async fn get_{{module}}(
     }
 }
 
-#[put("/{{view}}/{id}")]
+#[put("/{id}")]
 async fn update_{{module}}(
     id: web::Path<String>,
     body: web::Json<Update{{Type}}>,
@@ -89,7 +89,7 @@ async fn update_{{module}}(
     }
 }
 
-#[delete("/{{view}}/{id}")]
+#[delete("/{id}")]
 async fn delete_{{module}}(
     id: web::Path<String>,
     bus: web::Data<CommandBus<{{Type}}Aggregate>>,
@@ -110,7 +110,7 @@ async fn delete_{{module}}(
 
 pub fn config(cfg: &mut web::ServiceConfig) {
     cfg.service(
-        web::scope(""){{api-role-wrap}}{{api-auth-wrap}}
+        web::scope("/{{view}}"){{api-role-wrap}}{{api-auth-wrap}}
             .service(create_{{module}})
             .service(list_{{view}})
             .service(get_{{module}})

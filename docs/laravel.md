@@ -128,7 +128,8 @@ pub fn configure() -> ApplicationBuilder {
   | `ARC_PUBLICATION_ACK_FLUSH_MS` | How long a delivery acknowledgement may stay only in memory before a background flush persists it, batched, in a transaction of its own. Default `250`. Must be below a non-zero grace window, or boot fails. |
   | `ARC_EVENT_INTEGRITY_KEY` | HMAC key (at least 32 bytes, raw) that signs events and is verified on every load. Falls back to `EVENT_INTEGRITY_KEY`. Both unset: no signing. Set it before the first event is saved: events saved without a key can't be loaded once a key is set. Create one with `openssl rand -base64 48`. |
   | `ARC_EVENT_INTEGRITY_KEY_ID` | Stored with each signature. Falls back to `EVENT_INTEGRITY_KEY_ID`, then `default`. |
-  | `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID` | The variables Arc's own stack reads. Used only when the `ARC_` variable is unset, so an Arc process and a Laravel app sharing one file sign with the same key. |
+  | `ARC_EVENT_INTEGRITY_SIGN_ACTOR` | `true` makes the signatures of new events also cover `actor_id`, which can then never be changed. Default `false`. Falls back to `EVENT_INTEGRITY_SIGN_ACTOR`. Without a key, or with a value that is not true or false, boot fails. Upgrade every process on the database first: see [Sign the actor](integrity-chain.md#sign-the-actor). |
+  | `EVENT_INTEGRITY_KEY`, `EVENT_INTEGRITY_KEY_ID`, `EVENT_INTEGRITY_SIGN_ACTOR` | The variables Arc's own stack reads. Used only when the `ARC_` variable is unset, so an Arc process and a Laravel app sharing one file sign with the same key. |
 
 - **register** adds Arc's migration (`events`, `snapshots`, `event_publications`,
   `event_publication_cursors`, `event_publication_acks`) to `migrate`, and binds `LaravelEventStore` and
@@ -226,6 +227,10 @@ let widget = arc_laravel::transaction(async |_| {
 })
 .await?;
 ```
+
+Commands on several aggregates in that closure are saved together too. The `bus.transaction` of the
+other stores ([Several aggregates in one transaction](command-bus.md#several-aggregates-in-one-transaction))
+is not available on arc-laravel's store: this one covers model writes as well.
 
 Also `arc_laravel::transaction_with_policy(policy, ..)`, `LaravelEventStore::transaction(..)`
 and `LaravelCommandBus::transaction(..)` (the bus's own policy). The free function resolves the
@@ -353,6 +358,10 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
         Some(CommandBusError::AppendFailed { source: EventStoreError::ConcurrencyConflict { .. }, .. }) => {
             laravel::abort_with(409, "the account changed, try again")
         }
+        // The event id is already stored: a request sent twice.
+        Some(CommandBusError::AppendFailed { source: EventStoreError::DuplicateEvent { .. }, .. }) => {
+            laravel::abort_with(409, "this event id is already used")
+        }
         // Everything else, including a busy database that ran out of retries
         // (`arc_laravel::is_retryable`), stays a 500.
         _ => error,
@@ -363,6 +372,14 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
 Apply it to the result of `arc_laravel::transaction(..)` or of `dispatch(..)`
 (`.map_err(domain_error)`, converting a `CommandBusError` with `.into()` first). A conflict is
 never retried by Arc: whether to retry, and how often, is the client's decision.
+
+`DuplicateEvent` only happens when your commands set `event_id` themselves, so that a client can
+send a request again safely. To answer such a request like the first one, compare the stored event
+first: see [Safe retries](command-bus.md#safe-retries).
+
+When the PostgreSQL connection is lost during the commit, the events may be saved although the command
+failed. This store reports that as a plain `DatabaseError`, not as the `CommitUnknown` of the other
+stores. Do not send such a command again unless its events have fixed ids.
 
 ## Reacting to events
 
@@ -709,8 +726,8 @@ How it differs from SQLite:
 
 - **Appends take no lock.** The `UNIQUE (aggregate_type, aggregate_id, sequence)` constraint
   decides between two appends at one version: the loser waits for the winner's commit and gets
-  `ConcurrencyConflict` with the actual version (a duplicate `event_id` is a database error, not
-  a conflict). The insert uses `ON CONFLICT (aggregate_type, aggregate_id, sequence) DO
+  `ConcurrencyConflict` with the actual version (or `DuplicateEvent` when an `event_id` of the
+  append is already stored). The insert uses `ON CONFLICT (aggregate_type, aggregate_id, sequence) DO
   NOTHING`, so a lost race logs no error on the server. Inside `db::transaction` the append is
   a savepoint; the store rolls it back (with any earlier events of the batch) and reads the
   stream head afterwards, and your transaction goes on. Concurrent commands on one aggregate inside application transactions
@@ -821,6 +838,13 @@ store's tables only, not `projection_checkpoints`, which belongs to the read-mod
 ([ADR 0006](architecture-decisions/0006-projection-checkpoints.md)). Two ways to keep Arc read
 models over events a Laravel app appends:
 
+- **[Forgettable payloads](forgettable-payloads.md) are not supported.** A command whose aggregate
+  chooses forgettable fields is refused, and nothing is saved. If an Arc process on the same database
+  saves such events, run every projection that handles them in the Arc process: a `ProjectionEngine`
+  over `LaravelEventStore` stops there with "operation is not supported by this store".
+- **An append-only `events` table.** `arc-laravel` does not read `ARC_EVENTS_APPEND_ONLY`, but works on
+  a database where an Arc process turned it on. See
+  [Append-only events table](append-only-events.md#rust-code-and-laravel-apps).
 - **An Arc process on the same database** (`arc serve` with `arc-es-sqlite` or
   `arc-es-postgres`): its startup sync and its periodic catch-up
   (`ARC_PROJECTIONS_CATCH_UP_SECS`, default 60 s) read past each aggregate's checkpoint and

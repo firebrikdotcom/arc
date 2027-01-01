@@ -20,5 +20,6 @@ serde_json.workspace = true
 [dev-dependencies]
 arc-core = { path = "../arc-core", version = "0.13.1", features = ["test-utils"] }
 futures-util.workspace = true
+serde.workspace = true
 tokio.workspace = true
 uuid.workspace = true

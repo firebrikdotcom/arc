@@ -8,11 +8,20 @@ and single-node applications.
 
 ## What It Provides
 
-- `SqliteEventStore`: append-only event store with optimistic concurrency.
+- `SqliteEventStore`: append-only event store with optimistic concurrency. An `event_id` that is
+  already stored fails the append with `EventStoreError::DuplicateEvent`. Supports
+  `CommandBus::transaction`: several aggregates in one database transaction, snapshots included.
 - `SqliteReadModelStore`: JSON read-model table storage for projections.
 - `SqliteSessionStore`: server-side JWT/session revocation store.
 - Snapshot persistence through the `EventStore` snapshot methods.
 - Optional HMAC integrity-chain enforcement for persisted events.
+- Optional append-only triggers: `apply_append_only(true)` makes the database refuse `UPDATE` and
+  `DELETE` on `events`; `false` removes them, and `None` leaves them as they are. `arc-stack` calls it
+  with `ARC_EVENTS_APPEND_ONLY` (`None` when not set). See
+  `docs/append-only-events.md`.
+- Optional forgettable payload fields: `with_forgettable_payloads(true).await?` creates the tables for
+  them, and `erase_subject` deletes one person's fields. `arc-stack` calls it with
+  `ARC_FORGETTABLE_PAYLOADS`. See `docs/forgettable-payloads.md`.
 
 ## Example
 
@@ -46,6 +55,10 @@ store
 Use `SqliteEventStore::new_with_integrity_key` or
 `SqliteEventStore::with_pool_and_integrity_key` to sign new events and verify events on load/stream.
 Existing unsigned data must be replayed or migrated before enabling integrity verification.
+
+`with_actor_signing(true)` makes the signatures of new events also cover `actor_id`. Upgrade every
+process on the database first, and read the limits in `docs/integrity-chain.md`: a signed `actor_id`
+can never be changed.
 
 ## Concurrency
 

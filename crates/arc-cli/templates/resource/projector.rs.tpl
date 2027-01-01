@@ -1,6 +1,7 @@
 use super::events::{CREATED, DELETED, RENAMED};
 use arc_core::event::Event;
 use arc_core::event_store::EventStore;
+use arc_core::personal::Personal;
 use arc_core::projection::{ProjectionError, ProjectionResult, Projector};
 use arc_core::read_model_store::{ReadModelStore, Upsert};
 use async_trait::async_trait;
@@ -94,12 +95,17 @@ impl Projector for {{Type}}Projector {
     }
 }
 
-fn payload_name(event: &Event) -> ProjectionResult<&str> {
-    event
-        .payload
-        .get("name")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| ProjectionError::other("event payload missing string field 'name'"))
+/// The name, or a text in its place when it was a forgettable field and is gone
+/// (docs/forgettable-payloads.md in the Arc repository).
+fn payload_name(event: &Event) -> ProjectionResult<String> {
+    match serde_json::from_value(event.payload["name"].clone()) {
+        Ok(Personal::Value(name)) => Ok(name),
+        Ok(Personal::Erased) => Ok("[erased]".to_string()),
+        Ok(Personal::Missing) => Ok("[missing]".to_string()),
+        _ => Err(ProjectionError::other(
+            "event payload missing string field 'name'",
+        )),
+    }
 }
 
 fn projection_error(
@@ -118,6 +124,26 @@ fn projection_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_core::event::NewEvent;
+
+    #[test]
+    fn a_name_that_is_gone_is_shown_as_such() {
+        let name = |name: serde_json::Value| {
+            payload_name(&Event::new(NewEvent {
+                aggregate_type: "{{Type}}",
+                aggregate_id: "resource-1",
+                sequence: 1,
+                event_type: CREATED,
+                payload: json!({ "name": name }),
+            }))
+        };
+        assert_eq!(name(json!("First")).unwrap(), "First");
+        let erased = json!({ "$arc_personal": "erased" });
+        assert_eq!(name(erased).unwrap(), "[erased]");
+        let missing = json!({ "$arc_personal": "missing" });
+        assert_eq!(name(missing).unwrap(), "[missing]");
+        assert!(name(json!(null)).is_err());
+    }
 
     #[test]
     fn handles_every_generated_event() {

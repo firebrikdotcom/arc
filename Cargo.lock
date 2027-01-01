@@ -496,6 +496,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sqlx-core",
+ "sqlx-postgres",
  "tera",
  "thiserror 1.0.69",
  "tokio",
@@ -535,15 +537,21 @@ dependencies = [
 name = "arc-auth-db"
 version = "0.13.1"
 dependencies = [
+ "actix-session 0.10.1",
+ "actix-web",
+ "arc-auth-admin",
  "arc-auth-core",
+ "arc-auth-session",
  "arc-web",
  "argon2",
  "async-trait",
  "diesel",
  "rand 0.8.8",
  "rpassword",
+ "serde_json",
  "serial_test",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -565,6 +573,7 @@ name = "arc-auth-rbac"
 version = "0.13.1"
 dependencies = [
  "actix",
+ "actix-http",
  "actix-session 0.10.1",
  "actix-web",
  "arc-auth-admin",
@@ -574,9 +583,12 @@ dependencies = [
  "arc-core",
  "arc-web",
  "async-trait",
+ "diesel",
  "futures-util",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -599,7 +611,9 @@ name = "arc-core"
 version = "0.13.1"
 dependencies = [
  "async-trait",
+ "diesel",
  "hmac 0.12.1",
+ "libsqlite3-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -618,6 +632,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "futures-util",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

@@ -22,6 +22,9 @@ Durable audit update (2026-09-14): TM-13 now has an opt-in SQLite journal with
 startup validation and commit acknowledgement. Noop remains the default; coverage,
 access control and deployment retention decisions remain open. See the
 [implementation and operations update](access-logging-production-review.md#durable-implementation-update--2026-09-14).
+`ACCESS_LOG_DRIVER=postgres` now saves entries in the application's database instead. Whoever can
+change that database can change or delete them, entries are not signed, and handlers that do not
+call the logger are not recorded.
 
 ## Scope and assets
 
@@ -68,6 +71,15 @@ and [coverage](security-test-coverage.md). TM-01/04 still require HTTPS, cookie 
 object/tenant authorization and review of application routes outside these plugins.
 The source-pinned observations below describe the earlier reviewed snapshot.
 
+## Role history mitigation update (2026-12-23)
+
+For TM-04, `arc-auth-db` records who changed whose roles in the same transaction, refuses roles that
+do not exist, and can refuse a user's change to their own roles (`AUTH_BLOCK_OWN_ROLE_CHANGE`, off by
+default). Role changes and deactivations run one at a time, so two administrators acting on each other
+at the same moment cannot leave the application without one. The history is a normal table: changes made directly in the database are not recorded, and
+anyone who can write to the database can edit it. See
+[Role history](auth-plugins.md#role-history).
+
 ## WebSocket authorization mitigation update (2026-10-24)
 
 The current implementation validates the request origin and resolves an
@@ -105,6 +117,16 @@ replay after physical deletion (TM-08) at that revision. The 0.9.1 authoritative
 follow-up now prevents that replay from restoring built-in users or newly generated resources;
 custom projectors still require equivalent protection.
 
+## Personal data mitigation update (2026-12-23)
+
+For TM-06 and TM-09, an aggregate can keep personal payload fields out of its events
+(`ARC_FORGETTABLE_PAYLOADS`, off by default). Events, snapshots, NATS messages and dead letters then hold
+markers and a salted hash, and `erase_subject` deletes the values without breaking signatures. A changed
+value is detected. The record of an erasure is not signed, so somebody who can write to the database can
+make a value read as erased. The values are not encrypted: anyone who can read the database can read them. Read
+models, backups, logs and copies in other systems must be cleaned by the operator. `erase_subject` does
+no authorization of its own. See [Forgettable payloads](forgettable-payloads.md#limits).
+
 ## Threats, controls and residual risks
 
 The following are source-observed controls and open risks, not completed mitigations. **High**
@@ -117,7 +139,7 @@ means a release decision is required wherever the affected surface is exposed; i
 | TM-03 High | JWT helpers validate signed expiry-bearing claims; registered `jti` values are checked and store errors reject requests. However, missing-store wiring skips revocation, and the no-`jti` branch forwards even with legacy grandfathering disabled. [Middleware](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-web/src/http/middlewares/jwt_middleware.rs#L128), [claims](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-web/src/helpers/jwt.rs#L79) | Framework owner: make missing-store and missing-`jti` paths fail closed and add negative tests before relying on strict revocation. Keep this release blocker open until fixed or the affected API is disabled. |
 | TM-04 High | Privilege escalation: plugins supply identity and explicit role middleware; browser identities/roles are cached. [Session plugin](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-auth-session/src/lib.rs#L20), [RBAC](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-auth-rbac/src/lib.rs#L85) | App owner: enforce object/tenant authorization in addition to roles; test role removal, inactive users, stale cookies and JWT identity resolution. Do not infer per-object isolation from successful authentication. |
 | TM-05 High | Plugin compromise: `ArcPlugin` registers builder state/routes and ordered setup hooks. These are ordinary in-process Rust capabilities. [Interface and registration](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-web/src/lib.rs#L157) | Maintainer: review dependencies, setup/migrations and route precedence. No sandbox or failure isolation is established by this interface. `arc-auth-db` identity/role writes are conventional DB writes, outside the domain event log. |
-| TM-06 High | History tampering: optional HMAC chaining signs event identity/type/payload/sequence/timestamp; audit metadata is explicitly excluded. [Canonical bytes](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-core/src/integrity.rs#L112), [SQLite store](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-es-sqlite/src/lib.rs), [Postgres store](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-es-postgres/src/lib.rs#L357) | Operator: enable and protect the key; test signed reads on the chosen backend. Audit metadata, rollback/truncation and a compromised signing key need separate protection and independently retained checkpoints/backups. Key IDs do not establish a complete rotation procedure. **Snapshot update (automatic snapshots):** with a key, the SQLite and Postgres stores seal each snapshot with an HMAC over aggregate type, ID, version, the key-sorted state, and the stored signature of the event at that version; an unsealed or non-verifying snapshot (including one sealed under a rotated key) is ignored and the stream is replayed. Trade-off: the command path now verifies only the event at the snapshot version and those after it, so tampering with events below the snapshot version is detected by full stream reads and audit passes, not by `dispatch`. Schedule full verification reads. |
+| TM-06 High | History tampering: optional HMAC chaining signs event identity/type/payload/sequence/timestamp; audit metadata is excluded, except `actor_id` for events saved with `EVENT_INTEGRITY_SIGN_ACTOR=true` (off by default; see [Sign the actor](integrity-chain.md#sign-the-actor)). `ARC_EVENTS_APPEND_ONLY=true` (off by default) makes the database refuse `UPDATE` and `DELETE` on `events`; without the setting an installed trigger stays; the table owner or an admin can remove it ([limits](append-only-events.md#what-it-does-not-protect-against)). [Canonical bytes](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-core/src/integrity.rs#L112), [SQLite store](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-es-sqlite/src/lib.rs), [Postgres store](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-es-postgres/src/lib.rs#L357) | Operator: enable and protect the key; test signed reads on the chosen backend. Audit metadata, rollback/truncation and a compromised signing key need separate protection and independently retained checkpoints/backups. Key IDs do not establish a complete rotation procedure. **Snapshot update (automatic snapshots):** with a key, the SQLite and Postgres stores seal each snapshot with an HMAC over aggregate type, ID, version, the key-sorted state, and the stored signature of the event at that version; an unsealed or non-verifying snapshot (including one sealed under a rotated key) is ignored and the stream is replayed. Trade-off: the command path now verifies only the event at the snapshot version and those after it, so tampering with events below the snapshot version is detected by full stream reads and audit passes, not by `dispatch`. Schedule full verification reads. |
 | TM-07 High | **Historical finding at reviewed revision `c6cc0d7`:** the internal endpoint authenticated a bearer token but passed submitted User events to the projection engine without authoritative persisted-event lookup. [Endpoint](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-app/src/http/controllers/internal_projection_controller.rs#L21) | Current exact-event validation is described in the [dated mitigation update](#projection-origin-mitigation-update-2026-10-24). Deployment owners must still restrict the endpoint and token; the 0.9.1 tombstone/reconciliation follow-up addresses replay for built-in users and newly generated resources; custom projectors remain app-owned. |
 | TM-08 High | Lost/stale/duplicate effects: command bus appends before publishing; these are separate operations. Projector idempotency is a contract, not an automatic guarantee. [Dispatch](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-core/src/command_bus.rs#L332), [projector contract](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/crates/arc-core/src/projection.rs#L170) | Operator/app owner: exercise publish failure after append, replay, duplicates and reordered updates. Establish reconciliation; do not claim atomic append/publish or exactly-once side effects. |
 | TM-09 High | Event disclosure and broker injection: publisher sends events to JetStream; generated pipeline validates envelope shape and has an in-memory five-minute dedupe cache. The checked-in generated pipeline currently falls through to stdout and has no projection handler output. [Pipeline](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/config/benthos/generated/events.yaml), [generator](https://github.com/lotharthesavior/arc/blob/c6cc0d7736dfabccb9434890b58983aa545e5a8e/scripts/generate-benthos-config.mjs) | Operator: deploy reviewed manifests, verify actual outputs, use NATS authentication/TLS/subject ACLs and restrict DLQ access. Shape checks and dedupe do not authenticate senders. Restarts/TTL expiry permit duplicates; stdout can disclose complete payloads. |

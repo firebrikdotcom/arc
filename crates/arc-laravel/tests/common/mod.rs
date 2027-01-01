@@ -395,6 +395,12 @@ pub enum AccountCommand {
         id: String,
         amount: i64,
     },
+    /// A deposit whose event id comes from the client's request id.
+    DepositOnce {
+        id: String,
+        amount: i64,
+        request_id: uuid::Uuid,
+    },
     /// Panics in `handle`, to test what a panicking command leaves behind.
     Panic {
         id: String,
@@ -406,6 +412,7 @@ impl Command for AccountCommand {
         match self {
             AccountCommand::Open { id }
             | AccountCommand::Deposit { id, .. }
+            | AccountCommand::DepositOnce { id, .. }
             | AccountCommand::Panic { id } => id,
         }
     }
@@ -456,6 +463,10 @@ impl Aggregate for Account {
             .unwrap()
             .entry(command.aggregate_id().to_owned())
             .or_default() += 1;
+        let request_id = match &command {
+            AccountCommand::DepositOnce { request_id, .. } => Some(*request_id),
+            _ => None,
+        };
         let (id, event_type, payload) = match command {
             AccountCommand::Open { id } => {
                 if self.opened {
@@ -463,7 +474,8 @@ impl Aggregate for Account {
                 }
                 (id, "AccountOpened", serde_json::json!({}))
             }
-            AccountCommand::Deposit { id, amount } => {
+            AccountCommand::Deposit { id, amount }
+            | AccountCommand::DepositOnce { id, amount, .. } => {
                 if !self.opened {
                     return Err(AccountError("account not open"));
                 }
@@ -474,13 +486,17 @@ impl Aggregate for Account {
             }
             AccountCommand::Panic { id } => panic!("injected panic in the handler of {id}"),
         };
-        Ok(vec![ArcEvent::new(NewEvent {
+        let mut event = ArcEvent::new(NewEvent {
             aggregate_type: "Account",
             aggregate_id: &id,
             sequence: self.version + 1,
             event_type,
             payload,
-        })])
+        });
+        if let Some(request_id) = request_id {
+            event.event_id = request_id;
+        }
+        Ok(vec![event])
     }
 
     fn apply(&mut self, event: &ArcEvent) {

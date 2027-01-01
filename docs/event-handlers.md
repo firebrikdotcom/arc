@@ -76,6 +76,10 @@ Field rules:
 embed natural keys or PHI in a subject (`events.patient.12345` leaks). Keep identifiers in the
 opaque `aggregate_id`.
 
+**Forgettable fields:** a field that the aggregate keeps apart arrives as
+`{"$arc_personal": "stored"}`, in the dead-letter stream too. A handler that needs the value asks your
+app for it. See [Who sees the values](forgettable-payloads.md#who-sees-the-values).
+
 ## 2. The handler manifest
 
 A handler manifest is a small YAML file you commit under `config/handlers/<name>.yaml`. Arc's

@@ -18,6 +18,34 @@ impl Identity {
     }
 }
 
+/// Who changes a user's roles.
+///
+/// In a request handler, build `User` from the signed-in identity, never from a form field.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum RoleActor {
+    /// The id of the signed-in user who makes the change.
+    User(String),
+    /// Setup, seed or console code, with no signed-in user.
+    System,
+}
+
+/// One recorded change of a user's roles.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RoleChange {
+    /// Whose roles changed. That user may have been deleted since.
+    pub user_id: String,
+    /// Who made the change.
+    pub changed_by: RoleActor,
+    /// Today's name of the user in `changed_by`; `None` for the system or a deleted user.
+    pub changed_by_name: Option<String>,
+    /// Role names before the change, sorted.
+    pub old_roles: Vec<String>,
+    /// Role names after the change, sorted.
+    pub new_roles: Vec<String>,
+    /// When, in microseconds since 1970 (UTC).
+    pub changed_at_us: i64,
+}
+
 #[derive(Debug, Error)]
 pub enum AuthError {
     #[error("invalid credentials")]
@@ -28,6 +56,12 @@ pub enum AuthError {
     DuplicateEmail,
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// Every requested role that does not exist. Nothing was changed.
+    #[error("roles do not exist: {}", .0.join(", "))]
+    UnknownRoles(Vec<String>),
+    /// The store is set to refuse a user's change to their own roles.
+    #[error("you cannot change your own roles; ask another administrator")]
+    OwnRoleChange,
     #[error("identity store unavailable: {0}")]
     Store(String),
 }
@@ -65,6 +99,7 @@ pub trait IdentityStore: Send + Sync {
         query: &CollectionQuery,
     ) -> Result<CollectionPage<Identity>, AuthError>;
     async fn has_users(&self) -> Result<bool, AuthError>;
+    /// Create a user. Roles given here are recorded as assigned by [`RoleActor::System`].
     async fn create_user(
         &self,
         name: &str,
@@ -72,6 +107,22 @@ pub trait IdentityStore: Send + Sync {
         password: &str,
         roles: &[String],
     ) -> Result<Identity, AuthError>;
+    /// [`create_user`](Self::create_user), recording who assigned the roles.
+    ///
+    /// The default refuses, so a store that does not record role changes fails instead of losing
+    /// them silently.
+    async fn create_user_as(
+        &self,
+        _name: &str,
+        _email: &str,
+        _password: &str,
+        _roles: &[String],
+        _created_by: &RoleActor,
+    ) -> Result<Identity, AuthError> {
+        Err(AuthError::Store(
+            "recording who creates a user is not supported by this identity store".into(),
+        ))
+    }
     async fn update_profile(
         &self,
         id: &str,
@@ -79,7 +130,20 @@ pub trait IdentityStore: Send + Sync {
         email: &str,
     ) -> Result<Identity, AuthError>;
     async fn change_password(&self, id: &str, password: &str) -> Result<(), AuthError>;
-    async fn set_roles(&self, id: &str, roles: &[String]) -> Result<Identity, AuthError>;
+    /// Replace a user's roles and record who did it, or change nothing and return an error.
+    /// A role that does not exist is [`AuthError::UnknownRoles`].
+    async fn set_roles(
+        &self,
+        id: &str,
+        roles: &[String],
+        changed_by: &RoleActor,
+    ) -> Result<Identity, AuthError>;
+    /// The last `limit` role changes of a user, newest first. A deleted user keeps their history.
+    async fn role_history(&self, _id: &str, _limit: u32) -> Result<Vec<RoleChange>, AuthError> {
+        Err(AuthError::Store(
+            "role history is not supported by this identity store".into(),
+        ))
+    }
     async fn set_active(&self, id: &str, active: bool) -> Result<Identity, AuthError>;
 }
 
