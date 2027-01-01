@@ -15,8 +15,13 @@ EVENT_BUS=inprocess
 SECRET_KEY=generate-me
 JWT_SECRET=generate-me
 JWT_EXPIRY_HOURS=24
-RUST_LOG=my_app=info,arc_web=info,actix_web=info
+RUST_LOG=my_app=info,arc_web=info,arc_core=info,arc_es=info,arc_auth=info,actix_web=info
 ```
+
+`RUST_LOG` shows only the names that it lists, errors included. A name also covers longer ones:
+`arc_es` is `arc_es_sqlite` and `arc_es_postgres`, and `arc_auth` is every `arc-auth-*` crate. Keep
+the Arc names at `warn` or lower, or Arc's warnings do not appear. Without `RUST_LOG`, everything is
+logged at `info`.
 
 The `generate-me` placeholders appear only in `.env.example`; `make setup` replaces them in `.env`.
 
@@ -58,9 +63,9 @@ See [Troubleshooting](troubleshooting.md#database-backend-errors) for every mess
 
 A PostgreSQL application keeps everything in that one database, including the JWT
 session-revocation registry (`jwt_sessions`). `SESSION_DATABASE_URL` and the separate
-`database/sessions.sqlite` it used to default to have been removed. The opt-in durable access-log
-journal (`ACCESS_LOG_DRIVER=sqlite`, off by default) is still SQLite only; a PostgreSQL application
-logs a startup warning when it is enabled.
+`database/sessions.sqlite` it used to default to have been removed. The optional [access
+log](#access-log) can use the same database (`ACCESS_LOG_DRIVER=postgres`); a PostgreSQL application
+that chooses the SQLite journal instead logs a startup warning.
 
 ## Retrying busy databases
 
@@ -185,6 +190,72 @@ wait a few milliseconds instead of up to the whole pass. The pass still costs th
 adds a short wait to the commits that overlap it, so raise `ARC_PROJECTIONS_CATCH_UP_SECS` when
 the log is large enough that a pass takes a noticeable share of the interval. PostgreSQL reads
 never block writers.
+
+## Sign the actor
+
+Off by default. Event signatures normally do not cover who did it. Read the
+[limits and the upgrade order](integrity-chain.md#sign-the-actor) before you turn this on: a signed
+`actor_id` can never be changed or anonymized, and older Arc versions reject the new signatures.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EVENT_INTEGRITY_KEY` | none | Secret of at least 32 bytes. Signs new events and verifies events when they are read |
+| `EVENT_INTEGRITY_KEY_ID` | `default` | Saved with each signature |
+| `EVENT_INTEGRITY_SIGN_ACTOR` | `false` | `true` makes new signatures also cover `actor_id` |
+
+Another value than `true`, `false`, `1` or `0`, or `true` without a key, stops startup.
+
+## Append-only events table
+
+Off by default. Makes the database refuse to change or delete a saved event. See
+[Append-only events table](append-only-events.md) for the limits and for
+[changing events on purpose](append-only-events.md#change-events-on-purpose).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARC_EVENTS_APPEND_ONLY` | not set | `true` installs a trigger at start that refuses `UPDATE` and `DELETE` on `events` (and `TRUNCATE` on PostgreSQL); `false` removes it at start; not set or empty changes nothing |
+
+Deleting the line does **not** turn it off: the trigger stays until a process starts with `false`. Give
+every process of the application the same value: between `true` and `false`, the last one that starts
+decides. Another value than `true`, `false`, `1` or `0` stops startup.
+
+## Forgettable payloads
+
+Off by default. Keeps the payload fields that an aggregate chooses in a separate table, so that a
+person's data can be erased. See [Forgettable payloads](forgettable-payloads.md) for how to choose
+fields, the steps to erase a person, and the limits.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARC_FORGETTABLE_PAYLOADS` | `false` | `true` creates the tables `event_personal_data` and `event_personal_erasures` and accepts events with forgettable fields; `false` refuses such events, and still reads and erases stored fields |
+
+Give every process of the application the same value. Another value than `true`, `false`, `1` or `0`
+stops startup.
+
+## Access log
+
+Records who read sensitive data, in the handlers that call the logger. Off by default. See
+[Access logging](access-logging.md) for the limits and for searching the entries.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ACCESS_LOG_DRIVER` | `noop` | `noop` saves nothing; `sqlite` uses a file on each server; `postgres` uses one table in the `DATABASE_URL` database, shared by every server |
+| `ACCESS_LOG_REQUIRED` | `false` | `true` refuses to start with `noop` |
+| `ACCESS_LOG_SQLITE_PATH` | none | The file; required for `sqlite` |
+| `ACCESS_LOG_BUSY_TIMEOUT_MS` | `1000` | Longest wait for the database, 1 to 30000 |
+| `ACCESS_LOG_INCLUDE_SOURCE_IP` | `false` | Save the reader's IP address |
+| `ACCESS_LOG_INCLUDE_USER_AGENT` | `false` | Save the reader's User-Agent |
+
+An invalid value, or a `sqlite` or `postgres` log that cannot be opened, stops startup.
+
+## Block changes to your own roles
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUTH_BLOCK_OWN_ROLE_CHANGE` | `false` | `true` refuses an administrator's change to their own roles (with `arc-auth-db`) |
+
+An invalid value counts as `true` and logs an error. See
+[Stop administrators from changing their own roles](auth-plugins.md#stop-administrators-from-changing-their-own-roles).
 
 ## Projection names
 

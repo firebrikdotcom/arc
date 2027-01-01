@@ -225,6 +225,14 @@ pub(crate) const STREAM_VERSION: Sql = Sql {
     postgres: "SELECT MAX(sequence) FROM events WHERE aggregate_type = $1 AND aggregate_id = $2",
 };
 
+/// Which ids of a JSON array of event ids are stored: one bound value on both databases,
+/// whatever the batch's size.
+pub(crate) const STORED_IDS: Sql = Sql {
+    sqlite: "SELECT event_id FROM events WHERE event_id IN (SELECT value FROM json_each(?))",
+    postgres: "SELECT event_id FROM events \
+               WHERE event_id IN (SELECT json_array_elements_text($1::text::json))",
+};
+
 pub(crate) const VERSION: Sql = Sql {
     sqlite: "SELECT MAX(sequence) FROM events WHERE aggregate_id = ?",
     postgres: "SELECT MAX(sequence) FROM events WHERE aggregate_id = $1",
@@ -335,6 +343,7 @@ mod tests {
         ("MOVE_CURSOR", MOVE_CURSOR),
         ("DELETE_PASSED_ACKS", DELETE_PASSED_ACKS),
         ("STREAM_VERSION", STREAM_VERSION),
+        ("STORED_IDS", STORED_IDS),
         ("VERSION", VERSION),
         ("UPSERT_SNAPSHOT", UPSERT_SNAPSHOT),
         ("SNAPSHOT_OF", SNAPSHOT_OF),

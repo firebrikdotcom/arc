@@ -7,7 +7,10 @@ It is intended for production deployments and multi-process Arc applications.
 
 ## What It Provides
 
-- `PostgresEventStore`: append-only event store with optimistic concurrency.
+- `PostgresEventStore`: append-only event store with optimistic concurrency. An `event_id` that is
+  already stored fails the append with `EventStoreError::DuplicateEvent`. Supports
+  `CommandBus::transaction`: several aggregates in one database transaction. A connection lost during
+  the commit is `EventStoreError::CommitUnknown`: the events may or may not be stored.
 - `PostgresReadModelStore`: JSONB read-model storage for projections. Event-log
   payloads use PostgreSQL `JSON` so numeric JSON text round-trips exactly for
   strict persisted-event equality.
@@ -23,8 +26,18 @@ It is intended for production deployments and multi-process Arc applications.
   snapshot that does not verify loads as `None`, so the command bus replays.
   Snapshots are saved after the append (the default `append_request`), not in
   the same transaction.
+- Optional append-only trigger: `with_append_only(true)` makes `initialize_schema()` install a trigger
+  that refuses `UPDATE`, `DELETE` and `TRUNCATE` on `events`; `false` removes it, and
+  `None` leaves it as it is. `arc-stack` sets it from `ARC_EVENTS_APPEND_ONLY` (`None` when not set). See `docs/append-only-events.md`.
+- Optional forgettable payload fields: `with_forgettable_payloads(true)` makes `initialize_schema()`
+  create the tables for them, and `erase_subject` deletes one person's fields. `arc-stack` sets it from
+  `ARC_FORGETTABLE_PAYLOADS`. See `docs/forgettable-payloads.md`.
 - Optional `WriteGuard`: an application check that runs inside every event-store
   write transaction (see [Write Guard](#write-guard)).
+
+- `PostgresAccessLogger`: who read sensitive data, in one `access_log` table shared by every
+  server, with search by record, person and date and `purge_before` for old entries. arc-web
+  selects it with `ACCESS_LOG_DRIVER=postgres`. It has its own pool of at most four connections.
 
 ## Example
 
@@ -61,6 +74,10 @@ Use `PostgresEventStore::new_with_integrity_key` or
 `PostgresEventStore::with_pool_and_integrity_key` to sign new events and verify events on
 load/stream. Existing unsigned data must be replayed or migrated before enabling integrity
 verification.
+
+`with_actor_signing(true)` makes the signatures of new events also cover `actor_id`. Upgrade every
+process on the database first, and read the limits in `docs/integrity-chain.md`: a signed `actor_id`
+can never be changed.
 
 ## Write Guard
 
@@ -114,17 +131,19 @@ drivers out of its `Cargo.lock`.
 Semantics:
 
 - The guard runs once per write transaction: once per `append`, `append_to` or
-  `append_to_with_publication` call regardless of event count, once per publication
+  `append_to_with_publication` call regardless of event count, once per `append_batch` (the
+  commit of a `CommandBus::transaction`, whose stores must all share one guard `Arc`), once per publication
   flush (acknowledgements are buffered and flushed in the background, or by
   `flush_publication_cursor`), and once per `save_snapshot`.
-- It is not called for empty batches or batches rejected by audit validation (no
-  transaction is opened), for reads, or for `initialize_schema`.
+- It is not called for empty batches, or batches rejected by audit validation or for the same
+  `event_id` twice (no transaction is opened), for reads, or for `initialize_schema`.
   `PostgresReadModelStore` is not guarded.
 - It runs right after `BEGIN` and `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` on the write's own connection (every write transaction is READ COMMITTED whatever `default_transaction_isolation` says). Locks it takes are
   held until Arc commits or rolls back, and anything it writes commits or rolls back with
   the write.
 - On `Err` nothing is persisted and the guard's error is returned unchanged. A guard
-  failure takes precedence over `ConcurrencyConflict` and `InvalidSequence`.
+  failure takes precedence over `ConcurrencyConflict` and `InvalidSequence`, and over the
+  `DuplicateEvent` of an id that is already stored.
 - With a guard installed, publication acknowledgements and snapshot saves run in an
   explicit transaction (guard, statement, commit) rather than one auto-commit statement.
 - A guard must not commit, roll back, issue `SET TRANSACTION`, or leave session state

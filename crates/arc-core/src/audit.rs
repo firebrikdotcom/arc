@@ -76,7 +76,7 @@ pub struct AuditMetadata {
 }
 
 /// Validation errors for [`AuditMetadata`].
-#[derive(Debug, Error, PartialEq)]
+#[derive(Debug, Clone, Error, PartialEq)]
 pub enum AuditError {
     #[error("audit.actor_id is empty (set 'system'/'anonymous' explicitly if intended)")]
     EmptyActorId,

@@ -111,6 +111,11 @@ it can be verified only after that crate is on crates.io.
 `make crates-check` checks steps 1 and 3, the version and the version table. The first release needs
 no `bump`: run `publish <crate>`.
 
+The gate also compiles the tests, so a test must not include a file outside its crate, such as a guide or
+a template of another crate: add a symlink to the file inside the crate's `tests/` and include that
+(Cargo packages the content). A test that needs a crate published later is listed under `exclude` in
+the `Cargo.toml`, as in `arc-auth-db`.
+
 Arc is dual licensed under MIT or Apache-2.0, set once in the workspace
 `license` field. Cargo packages only files inside a crate's directory, so each
 published crate carries `LICENSE-MIT` and `LICENSE-APACHE` symlinks to the

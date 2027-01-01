@@ -7,7 +7,7 @@ Generated with Arc.
 make dev
 ```
 
-Open <http://127.0.0.1:8080/health>. UI applications serve the Focused home at `/home` and the
+Open <http://127.0.0.1:8080/health>. UI applications serve the Focused home at `/` and the
 session-protected Dense Workbench at `/admin`. Change `APP_PORT` in `.env` if port 8080 is busy.
 
 On a fresh database, `make setup` prompts for the first administrator's name, email, and password.

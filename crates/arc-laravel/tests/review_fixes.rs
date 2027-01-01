@@ -206,6 +206,8 @@ fn arc_variables_take_precedence_over_arc_stacks() {
         integrity_key_id: None,
         event_integrity_key: Some("stack-key".into()),
         event_integrity_key_id: Some("stack-id".into()),
+        integrity_sign_actor: None,
+        event_integrity_sign_actor: Some("true".into()),
         publication_grace_ms: None,
         publication_ack_flush_ms: None,
         separate_database: false,
@@ -219,22 +221,52 @@ fn arc_variables_take_precedence_over_arc_stacks() {
     };
     assert_eq!(config.key(), Some("stack-key"));
     assert_eq!(config.key_id(), "stack-id");
+    assert!(config.sign_actor().unwrap());
     let config = ArcConfig {
         integrity_key: Some("arc-key".into()),
         integrity_key_id: Some("arc-id".into()),
+        integrity_sign_actor: Some("false".into()),
         ..config
     };
     assert_eq!(config.key(), Some("arc-key"));
     assert_eq!(config.key_id(), "arc-id");
+    assert!(!config.sign_actor().unwrap());
     let config = ArcConfig {
         integrity_key: None,
         integrity_key_id: None,
         event_integrity_key: None,
         event_integrity_key_id: None,
+        integrity_sign_actor: None,
+        event_integrity_sign_actor: None,
         ..config
     };
     assert_eq!(config.key(), None);
     assert_eq!(config.key_id(), "default");
+    assert!(!config.sign_actor().unwrap(), "off by default");
+}
+
+backend_tests! {
+    #[tokio::test]
+    async fn boot_rejects_wrong_actor_signing_settings() {
+        for (settings, expected) in [
+            (
+                vec![("EVENT_INTEGRITY_SIGN_ACTOR", "true")],
+                "EVENT_INTEGRITY_SIGN_ACTOR needs ARC_EVENT_INTEGRITY_KEY",
+            ),
+            (
+                vec![("ARC_EVENT_INTEGRITY_KEY", KEY), ("ARC_EVENT_INTEGRITY_SIGN_ACTOR", "yes")],
+                "invalid ARC_EVENT_INTEGRITY_SIGN_ACTOR `yes`",
+            ),
+        ] {
+            let db = TestDb::new();
+            let mut app = db.configure();
+            for (name, value) in settings {
+                app = app.with_env(name, value);
+            }
+            let error = app.create().boot().await.expect_err(expected);
+            assert!(format!("{error:?}").contains(expected), "{error:?}");
+        }
+    }
 }
 
 backend_tests! {
@@ -305,6 +337,8 @@ fn busy_retry_settings_are_validated() {
         integrity_key_id: None,
         event_integrity_key: None,
         event_integrity_key_id: None,
+        integrity_sign_actor: None,
+        event_integrity_sign_actor: None,
         publication_grace_ms: None,
         publication_ack_flush_ms: None,
         separate_database: false,

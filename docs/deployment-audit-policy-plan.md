@@ -47,11 +47,11 @@ application inventory and explicit instrumentation.
 These are source-backed capabilities and limitations, not policy recommendations.
 
 - The default runtime selects `NoOpAccessLogger`; access records are discarded
-  unless the built-in SQLite selection or an application-provided logger is
+  unless the built-in SQLite or Postgres selection or an application-provided logger is
   configured. The SQLite journal is separate from the event/read-model database
   and independent of `DATABASE_DRIVER` and `EVENT_BUS`.
 - Built-in settings currently default to `ACCESS_LOG_DRIVER=noop`,
-  `ACCESS_LOG_REQUIRED=false`, a 1000 ms SQLite busy timeout, and source-IP and
+  `ACCESS_LOG_REQUIRED=false`, a 1000 ms busy timeout, and source-IP and
   User-Agent capture disabled. These values describe the code; they are not
   approved production settings. Required mode rejects the built-in noop choice
   and startup errors do not fall back to noop, but application registration or

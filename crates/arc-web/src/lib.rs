@@ -50,6 +50,7 @@ pub mod commands;
 pub mod ui;
 pub mod websocket;
 
+pub use commands::serve::ProjectionEngines;
 pub use ui::{UiContribution, UiHost, UiRegistry};
 
 /// Shared application state accessible by request handlers via `web::Data`.

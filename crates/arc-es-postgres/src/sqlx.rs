@@ -18,8 +18,9 @@ pub(crate) use sqlx_core::row::Row;
 pub(crate) use sqlx_core::sql_str::AssertSqlSafe;
 pub(crate) use sqlx_core::transaction::Transaction;
 pub(crate) use sqlx_core::Error;
-pub(crate) use sqlx_postgres::{PgConnection, PgExecutor, Postgres};
+pub(crate) use sqlx_postgres::{PgConnection, PgDatabaseError, PgExecutor, PgSeverity, Postgres};
 
 pub(crate) mod postgres {
+    pub(crate) use sqlx_core::pool::PoolConnection;
     pub(crate) use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 }

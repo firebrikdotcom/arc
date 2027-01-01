@@ -3,7 +3,7 @@
 - Status: **Accepted; implementation in progress**
 - Date: 2026-10-30
 - Deciders: Arc framework architecture
-- Related: [ADR 0002](0002-framework-upgrade-contract.md), `progress.md`, and the shared-stack handoff
+- Related: [ADR 0002](0002-framework-upgrade-contract.md), `progress.md`, and the shared-stack handoff; [Sending offline work](../offline-queue.md) (`arc-ffi` does not sync)
 
 ## Context
 

@@ -15,12 +15,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_core::audit::AuditMetadata;
 use arc_core::event::Event;
 use arc_core::event_store::{
-    AppendRequest, EventStore, EventStoreError, EventStoreResult, VersionCheck,
+    AppendRequest, EventStore, EventStoreError, EventStoreResult, VersionCheck, first_repeated_id,
     validate_audit_batch,
 };
 use arc_core::integrity::{
     EventSignature, HmacSha256Chain, IntegrityChain, IntegrityError, open_sealed_snapshot,
-    seal_snapshot,
+    seal_snapshot, sign_next_event, signing_fingerprint, verify_event,
 };
 use arc_core::retry::RetryPolicy;
 use arc_core::snapshot::Snapshot;
@@ -208,9 +208,33 @@ pub struct LaravelEventStore {
 /// The name this store had while it only ran on SQLite.
 pub type LaravelSqliteEventStore = LaravelEventStore;
 
+#[derive(Clone)]
 struct IntegrityConfig {
     chain: Arc<dyn IntegrityChain>,
     key_id: String,
+    /// New signatures cover `actor_id` too. Reading does not depend on it: every stored
+    /// signature names its own format.
+    sign_actor: bool,
+}
+
+impl IntegrityConfig {
+    fn sign(&self, previous: &EventSignature, event: &Event) -> EventStoreResult<EventSignature> {
+        Ok(sign_next_event(
+            self.chain.as_ref(),
+            self.sign_actor,
+            previous,
+            event,
+        )?)
+    }
+
+    fn verify(
+        &self,
+        previous: &EventSignature,
+        event: &Event,
+        claimed: &EventSignature,
+    ) -> EventStoreResult<()> {
+        Ok(verify_event(self.chain.as_ref(), previous, event, claimed)?)
+    }
 }
 
 impl Default for LaravelEventStore {
@@ -372,7 +396,8 @@ impl LaravelEventStore {
         Ok(self.with_integrity_chain(Arc::new(chain), key_id))
     }
 
-    /// Sign and verify with a custom [`IntegrityChain`].
+    /// Sign and verify with a custom [`IntegrityChain`]. Replaces an earlier key or chain and its
+    /// [actor signing](Self::with_actor_signing).
     #[must_use]
     pub fn with_integrity_chain(
         mut self,
@@ -382,8 +407,41 @@ impl LaravelEventStore {
         self.integrity = Some(Arc::new(IntegrityConfig {
             chain,
             key_id: key_id.into(),
+            sign_actor: false,
         }));
         self
+    }
+
+    /// Whether the signatures of new events also cover their `actor_id` (off by default), so
+    /// that changing it in the database is reported as a broken chain. Call it after the
+    /// integrity key is set. Events stored before keep the signature they have and still
+    /// verify; a store reads both formats whatever this says. An Arc version without this method
+    /// rejects events signed this way: upgrade every process that reads the database first.
+    ///
+    /// # Errors
+    ///
+    /// When it is turned on without an integrity key, or for a custom chain that does not support it.
+    pub fn with_actor_signing(mut self, sign_actor: bool) -> EventStoreResult<Self> {
+        let Some(integrity) = &self.integrity else {
+            return if sign_actor {
+                Err(EventStoreError::other(
+                    "signing the actor needs an integrity key",
+                ))
+            } else {
+                Ok(self)
+            };
+        };
+        let integrity = IntegrityConfig {
+            sign_actor,
+            ..IntegrityConfig::clone(integrity)
+        };
+        signing_fingerprint(
+            integrity.chain.as_ref(),
+            &integrity.key_id,
+            integrity.sign_actor,
+        )?;
+        self.integrity = Some(Arc::new(integrity));
+        Ok(self)
     }
 
     /// The configured connection name, or `None` for the default connection.
@@ -526,13 +584,22 @@ impl LaravelEventStore {
             events: new_events,
             snapshot,
             queue_publication,
+            personal,
         } = request;
+        if !personal.is_empty() {
+            return Err(EventStoreError::other(
+                "arc-laravel cannot store forgettable payload fields (see docs/forgettable-payloads.md); nothing was saved",
+            ));
+        }
         if new_events.is_empty() {
             return Ok(());
         }
 
         // Defense-in-depth: reject any event with invalid audit before touching the DB.
         validate_audit_batch(aggregate_id, &new_events)?;
+        if let Some(event_id) = first_repeated_id(&new_events) {
+            return Err(EventStoreError::DuplicateEvent { event_id });
+        }
 
         let (connection, dialect) = self.db_connection()?;
         let integrity = self.integrity.as_deref();
@@ -576,11 +643,13 @@ impl LaravelEventStore {
                         // A stale expectation reports the conflict, as when the head is read.
                         let actual =
                             stream_version(tx, dialect, aggregate_type, aggregate_id).await?;
-                        return Ok(Err(if actual == expected {
+                        let error = if actual == expected {
                             error
                         } else {
                             conflict(aggregate_id, expected, actual)
-                        }));
+                        };
+                        let stored = stored_ids(tx.query(sql::STORED_IDS.on(dialect)), new_events);
+                        return Ok(Err(duplicate_or(&stored.await?, new_events, error)));
                     }
 
                     // The event at `expected` must exist (the stream may be shorter than the
@@ -597,7 +666,10 @@ impl LaravelEventStore {
                         let Some(row) = row else {
                             let actual =
                                 stream_version(tx, dialect, aggregate_type, aggregate_id).await?;
-                            return Ok(Err(conflict(aggregate_id, expected, actual)));
+                            let error = conflict(aggregate_id, expected, actual);
+                            let stored =
+                                stored_ids(tx.query(sql::STORED_IDS.on(dialect)), new_events);
+                            return Ok(Err(duplicate_or(&stored.await?, new_events, error)));
                         };
                         if integrity.is_some() {
                             match previous_from_row(Some(&row), aggregate_id) {
@@ -616,13 +688,11 @@ impl LaravelEventStore {
                         if let Some(integrity) = integrity {
                             let mut persisted_event = event.clone();
                             persisted_event.timestamp = (record.timestamp as u64) * 1000;
-                            let signature = match integrity
-                                .chain
-                                .sign_event(&previous_signature, &persisted_event)
-                            {
-                                Ok(signature) => signature,
-                                Err(error) => return Ok(Err(error.into())),
-                            };
+                            let signature =
+                                match integrity.sign(&previous_signature, &persisted_event) {
+                                    Ok(signature) => signature,
+                                    Err(error) => return Ok(Err(error)),
+                                };
                             previous_signature = signature.clone();
                             record.integrity_signature = Some(signature.0);
                             record.integrity_key_id = Some(integrity.key_id.clone());
@@ -642,6 +712,11 @@ impl LaravelEventStore {
                             Ok(None) => return Err(RolledBack::conflict(expected)),
                             Err(error) if is_sequence_conflict(&error, dialect) => {
                                 return Err(RolledBack::conflict(expected));
+                            }
+                            Err(error) if is_duplicate_event_id(&error, dialect) => {
+                                return Err(RolledBack::error(EventStoreError::DuplicateEvent {
+                                    event_id: event.event_id,
+                                }));
                             }
                             Err(error) => return Err(error),
                         }
@@ -732,7 +807,14 @@ impl LaravelEventStore {
                         .await
                         .map_err(database_error)?
                         .flatten();
-                    Err(conflict(aggregate_id, expected, actual.unwrap_or(0)))
+                    let error = conflict(aggregate_id, expected, actual.unwrap_or(0));
+                    // The winner may be the same request, sent twice. Asked after the rollback:
+                    // before it, this append's own earlier rows would look stored.
+                    let stored =
+                        stored_ids(read(&connection, sql::STORED_IDS, dialect), new_events)
+                            .await
+                            .map_err(database_error)?;
+                    Err(duplicate_or(&stored, new_events, error))
                 }
                 None => Err(database_error(error)),
             },
@@ -1494,7 +1576,7 @@ const STREAM_SEQUENCE_KEY: &str = "events_aggregate_type_aggregate_id_sequence_k
 
 /// Whether an insert into `events` hit the UNIQUE (aggregate_type, aggregate_id, sequence)
 /// index: another writer appended at that version first. Any other unique violation (a
-/// duplicate `event_id`) is not a conflict.
+/// [duplicate `event_id`](is_duplicate_event_id)) is not a conflict.
 fn is_sequence_conflict(error: &laravel::Error, dialect: Dialect) -> bool {
     server_error_of(error).is_some_and(|error| {
         error.kind == ErrorKind::UniqueViolation
@@ -1503,6 +1585,45 @@ fn is_sequence_conflict(error: &laravel::Error, dialect: Dialect) -> bool {
                 Dialect::Postgres => error.constraint.as_deref() == Some(STREAM_SEQUENCE_KEY),
             }
     })
+}
+
+/// The name PostgreSQL gives the `event_id` column's inline UNIQUE constraint.
+const EVENT_ID_KEY: &str = "events_event_id_key";
+
+/// Whether an insert into `events` hit the UNIQUE `event_id` column: the event is already
+/// stored, in this stream or another.
+fn is_duplicate_event_id(error: &laravel::Error, dialect: Dialect) -> bool {
+    server_error_of(error).is_some_and(|error| {
+        error.kind == ErrorKind::UniqueViolation
+            && match dialect {
+                Dialect::Sqlite => error.message.contains("events.event_id"),
+                Dialect::Postgres => error.constraint.as_deref() == Some(EVENT_ID_KEY),
+            }
+    })
+}
+
+/// The ids of `events` that are stored. `query` runs [`sql::STORED_IDS`], in the append's
+/// transaction or after it rolled back.
+async fn stored_ids(query: Query<'_>, events: &[Event]) -> laravel::Result<Vec<String>> {
+    let ids: Vec<Uuid> = events.iter().map(|event| event.event_id).collect();
+    let rows = query
+        .bind(serde_json::json!(ids).to_string())
+        .select()
+        .await?;
+    rows.iter().map(|row| row.try_get("event_id")).collect()
+}
+
+/// [`EventStoreError::DuplicateEvent`] for the first of `events` whose id is in `stored`, else
+/// `error`: a duplicate wins over a version conflict, because a client that resends a request
+/// usually resends its old expected version too.
+fn duplicate_or(stored: &[String], events: &[Event], error: EventStoreError) -> EventStoreError {
+    events
+        .iter()
+        .map(|event| event.event_id)
+        .find(|id| stored.contains(&id.to_string()))
+        .map_or(error, |event_id| EventStoreError::DuplicateEvent {
+            event_id,
+        })
 }
 
 /// The database server's (or SQLite engine's) own error inside `error`, if it is one.
@@ -1697,11 +1818,8 @@ fn verify_integrity_records(
     let mut events = Vec::with_capacity(records.len());
     for record in records {
         let event = record.to_event()?;
-        let expected = integrity.chain.sign_event(&previous, &event)?;
         let claimed = record.claimed_signature(&event)?;
-        if expected != claimed {
-            return Err(broken(&event.aggregate_id, event.sequence));
-        }
+        integrity.verify(&previous, &event, &claimed)?;
         previous = claimed;
         events.push(event);
     }
@@ -1913,6 +2031,7 @@ impl EventStore for LaravelEventStore {
             events,
             snapshot: None,
             queue_publication: true,
+            personal: Vec::new(),
         })
         .await
     }
@@ -2036,6 +2155,7 @@ impl EventStore for LaravelEventStore {
             events,
             snapshot: None,
             queue_publication: false,
+            personal: Vec::new(),
         })
         .await
     }
@@ -2168,11 +2288,8 @@ impl EventStore for LaravelEventStore {
                     .await?
                 }
             };
-            let expected = integrity.chain.sign_event(&previous, &event)?;
             let claimed = record.claimed_signature(&event)?;
-            if expected != claimed {
-                return Err(broken(&event.aggregate_id, event.sequence));
-            }
+            integrity.verify(&previous, &event, &claimed)?;
             previous_by_stream.insert(stream, claimed);
             events.push(event);
         }

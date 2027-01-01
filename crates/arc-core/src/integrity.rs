@@ -33,7 +33,8 @@ use crate::event::Event;
 use crate::event::NewEvent;
 use crate::snapshot::Snapshot;
 
-/// 32-byte HMAC-SHA256 output, hex-encoded for storage.
+/// A stored event signature: the hex of an HMAC-SHA256, after `v2:` when it also covers the
+/// actor (see [`SignatureFormat`]).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSignature(pub String);
 
@@ -50,7 +51,33 @@ impl EventSignature {
     pub fn is_genesis(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Which fields this signature covers, as its text says. The text is not trusted: the two
+    /// formats sign different bytes, so a signature whose marker was added, removed or changed
+    /// does not verify. A marker this version does not know is read as [`SignatureFormat::V1`]
+    /// and does not verify either.
+    pub fn format(&self) -> SignatureFormat {
+        if self.0.starts_with(ACTOR_FORMAT_MARKER) {
+            SignatureFormat::V2
+        } else {
+            SignatureFormat::V1
+        }
+    }
 }
+
+/// What an event signature covers. The format is stored with every event, in the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureFormat {
+    /// `<hex>`: the event without its audit metadata.
+    V1,
+    /// `v2:<hex>`: as `V1`, and the event's `actor_id`.
+    V2,
+}
+
+/// Start of a [`SignatureFormat::V2`] signature.
+const ACTOR_FORMAT_MARKER: &str = "v2:";
+/// First bytes of every message signed in [`SignatureFormat::V2`].
+const ACTOR_FORMAT_DOMAIN: &[u8] = b"arc.event.v2\0";
 
 impl fmt::Debug for EventSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,6 +104,9 @@ pub enum IntegrityError {
 
     #[error("snapshot state must be a JSON object to carry an integrity MAC (aggregate_id: {aggregate_id})")]
     SnapshotStateNotObject { aggregate_id: String },
+
+    #[error("this integrity chain cannot sign or verify signatures that cover the actor")]
+    ActorSigningUnsupported,
 }
 
 /// Result reported by [`IntegrityChain::verify_chain`].
@@ -88,12 +118,25 @@ pub enum IntegrityResult {
 
 /// Tamper-evident chaining sink for events.
 pub trait IntegrityChain: Send + Sync {
-    /// Compute the signature over `prev_signature || canonical_event_bytes`.
+    /// Compute the signature over `prev_signature || canonical_event_bytes`. It does not cover
+    /// the actor, and must not start with `v2:`.
     fn sign_event(
         &self,
         prev_signature: &EventSignature,
         event: &Event,
     ) -> Result<EventSignature, IntegrityError>;
+
+    /// As [`sign_event`](Self::sign_event), covering `event.audit.actor_id` too. The result
+    /// starts with `v2:`, and what is signed must differ from what `sign_event` signs for any
+    /// event. The default refuses, so a chain without it cannot turn actor signing on and
+    /// rejects events signed that way.
+    fn sign_event_with_actor(
+        &self,
+        _prev_signature: &EventSignature,
+        _event: &Event,
+    ) -> Result<EventSignature, IntegrityError> {
+        Err(IntegrityError::ActorSigningUnsupported)
+    }
 
     /// Verify a contiguous in-order event stream. Returns `Valid` if every
     /// event's signature matches the chained recomputation, else `Broken`
@@ -128,6 +171,66 @@ pub trait IntegrityChain: Send + Sync {
             timestamp: 0,
         };
         self.sign_event(event_signature, &material)
+    }
+}
+
+/// Sign the event that follows `prev_signature`, covering its actor when `sign_actor` is set.
+/// `event` must hold exactly the values that are stored.
+pub fn sign_next_event(
+    chain: &dyn IntegrityChain,
+    sign_actor: bool,
+    prev_signature: &EventSignature,
+    event: &Event,
+) -> Result<EventSignature, IntegrityError> {
+    if !sign_actor {
+        return chain.sign_event(prev_signature, event);
+    }
+    let signature = chain.sign_event_with_actor(prev_signature, event)?;
+    // Without the marker the event would be stored but could never be read again.
+    match signature.format() {
+        SignatureFormat::V2 => Ok(signature),
+        SignatureFormat::V1 => Err(IntegrityError::ActorSigningUnsupported),
+    }
+}
+
+/// Check the stored signature of `event` in the format that signature names, whatever the
+/// application signs new events with. `prev_signature` is the stored signature of the event
+/// before it, or [`EventSignature::genesis`].
+///
+/// # Errors
+///
+/// [`IntegrityError::BrokenAt`] when the event, the signature or its format marker was changed.
+pub fn verify_event(
+    chain: &dyn IntegrityChain,
+    prev_signature: &EventSignature,
+    event: &Event,
+    claimed: &EventSignature,
+) -> Result<(), IntegrityError> {
+    let expected = match claimed.format() {
+        SignatureFormat::V1 => chain.sign_event(prev_signature, event)?,
+        SignatureFormat::V2 => chain.sign_event_with_actor(prev_signature, event)?,
+    };
+    if constant_time_eq(expected.as_str().as_bytes(), claimed.as_str().as_bytes()) {
+        Ok(())
+    } else {
+        Err(IntegrityError::BrokenAt {
+            aggregate_id: event.aggregate_id.clone(),
+            sequence: event.sequence,
+        })
+    }
+}
+
+/// Parse the value of the setting `name` that turns actor signing on: `true` or `1`, `false` or
+/// `0`. Unset or blank is off.
+///
+/// # Errors
+///
+/// A message naming the setting, for any other value.
+pub fn parse_sign_actor(name: &str, value: Option<&str>) -> Result<bool, String> {
+    match value.unwrap_or_default().trim().to_lowercase().as_str() {
+        "" | "false" | "0" => Ok(false),
+        "true" | "1" => Ok(true),
+        other => Err(format!("invalid {name} `{other}`; expected true or false")),
     }
 }
 
@@ -229,7 +332,7 @@ fn sorted_keys(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Canonical byte representation of an event for signing. Stable across
+/// Canonical bytes of [`SignatureFormat::V1`]. Stable across
 /// platforms because it serializes to JSON via `serde_json::to_vec`, which
 /// follows the field order declared on the `Event` struct.
 fn canonical_bytes(event: &Event) -> Vec<u8> {
@@ -246,6 +349,46 @@ fn canonical_bytes(event: &Event) -> Vec<u8> {
         event.timestamp,
     );
     serde_json::to_vec(&signable).expect("serde always succeeds for tuple of primitive refs")
+}
+
+/// Canonical bytes of [`SignatureFormat::V2`]: the tuple of [`canonical_bytes`] and the actor.
+/// The actor stays last: a `V1` tuple ends with a number and this one with a string, so the two
+/// messages differ even if someone chose the previous signature's text in the database.
+fn canonical_bytes_with_actor(event: &Event) -> Vec<u8> {
+    let signable = (
+        event.event_id,
+        event.aggregate_type.as_str(),
+        event.aggregate_id.as_str(),
+        event.sequence,
+        event.event_type.as_str(),
+        &event.payload,
+        event.timestamp,
+        event.audit.actor_id.as_str(),
+    );
+    serde_json::to_vec(&signable).expect("serde always succeeds for tuple of primitive refs")
+}
+
+/// A value that is equal for two chains only when they sign events the same way: the signature
+/// of a fixed event that is never stored, in the format `sign_actor` selects, together with
+/// `key_id`. Stores put it in their [`TransactionScope`](crate::event_store::TransactionScope).
+/// It reveals nothing about the key that a stored signature does not, but keep it out of logs.
+pub fn signing_fingerprint(
+    chain: &dyn IntegrityChain,
+    key_id: &str,
+    sign_actor: bool,
+) -> Result<String, IntegrityError> {
+    let probe = Event {
+        event_id: uuid::Uuid::nil(),
+        aggregate_type: String::new(),
+        aggregate_id: String::new(),
+        sequence: 0,
+        event_type: "arc.signing-fingerprint.v1".to_string(),
+        payload: serde_json::Value::Null,
+        audit: AuditMetadata::pending(),
+        timestamp: 0,
+    };
+    let signature = sign_next_event(chain, sign_actor, &EventSignature::genesis(), &probe)?;
+    Ok(format!("{}:{key_id}", signature.as_str()))
 }
 
 /// HMAC-SHA256-keyed [`IntegrityChain`].
@@ -269,6 +412,17 @@ impl HmacSha256Chain {
             .map_err(|e| IntegrityError::KeyTooShort(format!("invalid hex: {e}").len()))?;
         Self::new(bytes)
     }
+
+    /// Hex HMAC of `parts`, one after the other.
+    fn hmac_hex(&self, parts: &[&[u8]]) -> Result<String, IntegrityError> {
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(&self.key)
+            .map_err(|_| IntegrityError::KeyTooShort(self.key.len()))?;
+        for part in parts {
+            mac.update(part);
+        }
+        Ok(encode_hex(&mac.finalize().into_bytes()))
+    }
 }
 
 impl IntegrityChain for HmacSha256Chain {
@@ -277,12 +431,22 @@ impl IntegrityChain for HmacSha256Chain {
         prev_signature: &EventSignature,
         event: &Event,
     ) -> Result<EventSignature, IntegrityError> {
-        type HmacSha256 = Hmac<Sha256>;
-        let mut mac = HmacSha256::new_from_slice(&self.key)
-            .map_err(|_| IntegrityError::KeyTooShort(self.key.len()))?;
-        mac.update(prev_signature.as_str().as_bytes());
-        mac.update(&canonical_bytes(event));
-        Ok(EventSignature(encode_hex(&mac.finalize().into_bytes())))
+        let previous = prev_signature.as_str().as_bytes();
+        self.hmac_hex(&[previous, &canonical_bytes(event)])
+            .map(EventSignature)
+    }
+
+    fn sign_event_with_actor(
+        &self,
+        prev_signature: &EventSignature,
+        event: &Event,
+    ) -> Result<EventSignature, IntegrityError> {
+        let hex = self.hmac_hex(&[
+            ACTOR_FORMAT_DOMAIN,
+            prev_signature.as_str().as_bytes(),
+            &canonical_bytes_with_actor(event),
+        ])?;
+        Ok(EventSignature(format!("{ACTOR_FORMAT_MARKER}{hex}")))
     }
 
     fn verify_chain(&self, events: &[(Event, EventSignature)]) -> IntegrityResult {
@@ -302,15 +466,8 @@ impl IntegrityChain for HmacSha256Chain {
                 }
             }
 
-            let computed = match self.sign_event(&prev, event) {
-                Ok(s) => s,
-                Err(e) => return IntegrityResult::Broken(e),
-            };
-            if &computed != claimed {
-                return IntegrityResult::Broken(IntegrityError::BrokenAt {
-                    aggregate_id: event.aggregate_id.clone(),
-                    sequence: event.sequence,
-                });
+            if let Err(error) = verify_event(self, &prev, event, claimed) {
+                return IntegrityResult::Broken(error);
             }
             prev = claimed.clone();
             expected_sequence = Some(event.sequence + 1);
@@ -581,6 +738,222 @@ mod tests {
              update the pinned hash above by running this test with --nocapture and \
              copying the actual signature."
         );
+    }
+
+    /// The pinned vector's event, by `actor`.
+    fn vector_event(actor: &str) -> Event {
+        let mut event = event(1, "VectorEvent", json!({"n": 1}));
+        event.event_id = uuid::Uuid::nil();
+        event.aggregate_type = "Vector".into();
+        event.aggregate_id = "vec-1".into();
+        event.timestamp = 1700000000000;
+        event.audit.actor_id = actor.into();
+        event
+    }
+
+    /// Pinned; computed outside Rust too, from the format in docs/integrity-chain.md.
+    #[test]
+    fn test_known_actor_test_vector() {
+        let chain = HmacSha256Chain::new(b"thirty-two-byte-known-test-key!!".to_vec()).unwrap();
+        let sig = chain
+            .sign_event_with_actor(&EventSignature::genesis(), &vector_event("user-1"))
+            .unwrap();
+        assert_eq!(
+            sig.as_str(),
+            "v2:124f3c6439af36a2ae1bf825b8779b2da5b7db03054207d701fc42d22c1e5963"
+        );
+        assert_eq!(sig.format(), SignatureFormat::V2);
+        // The same event in the first format, whoever the actor is.
+        let v1 = chain
+            .sign_event(&EventSignature::genesis(), &vector_event("user-1"))
+            .unwrap();
+        assert_eq!(
+            v1.as_str(),
+            "7f519ff1222f551b490282cd220dda12f707a3979300b05d6f89f7a564749a9f"
+        );
+        assert_eq!(v1.format(), SignatureFormat::V1);
+    }
+
+    /// `events` signed one after the other, each in the format given with it.
+    fn signed(chain: &HmacSha256Chain, events: Vec<(Event, bool)>) -> Vec<(Event, EventSignature)> {
+        let mut previous = EventSignature::genesis();
+        events
+            .into_iter()
+            .map(|(event, sign_actor)| {
+                previous = sign_next_event(chain, sign_actor, &previous, &event).unwrap();
+                (event, previous.clone())
+            })
+            .collect()
+    }
+
+    fn broken_at(result: IntegrityResult, at: i64) -> bool {
+        matches!(result, IntegrityResult::Broken(IntegrityError::BrokenAt { sequence, .. }) if sequence == at)
+    }
+
+    #[test]
+    fn a_changed_actor_breaks_only_the_format_that_covers_it() {
+        let chain = HmacSha256Chain::new(key()).unwrap();
+        for sign_actor in [true, false] {
+            let mut stream = signed(&chain, vec![(event(1, "Created", json!({})), sign_actor)]);
+            assert_eq!(chain.verify_chain(&stream), IntegrityResult::Valid);
+            stream[0].0.audit.actor_id = "someone-else".into();
+            assert_eq!(broken_at(chain.verify_chain(&stream), 1), sign_actor);
+        }
+    }
+
+    #[test]
+    fn mixed_formats_verify_and_every_marker_change_fails() {
+        let chain = HmacSha256Chain::new(key()).unwrap();
+        let stream = signed(
+            &chain,
+            (1..=4)
+                .map(|n| (event(n, "E", json!({ "n": n })), n == 2 || n == 3))
+                .collect(),
+        );
+        assert_eq!(chain.verify_chain(&stream), IntegrityResult::Valid);
+
+        for index in 0..stream.len() {
+            let text = stream[index].1.as_str();
+            let hex = text.strip_prefix("v2:").unwrap_or(text);
+            for marker in ["", "v1:", "v2:", "V2:", " v2:", "v2:v2:", "v3:", "v22:"] {
+                let claimed = format!("{marker}{hex}");
+                if claimed == text {
+                    continue;
+                }
+                for actor in ["test", "someone-else"] {
+                    let mut changed = stream.clone();
+                    changed[index].1 = EventSignature(claimed.clone());
+                    changed[index].0.audit.actor_id = actor.into();
+                    assert!(
+                        broken_at(chain.verify_chain(&changed), index as i64 + 1),
+                        "event {} with marker {marker:?}",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whoever writes to the database also chooses the text of the previous signature, which
+    /// the next append signs. That must never give a valid signature in the other format.
+    #[test]
+    fn a_chosen_previous_signature_cannot_turn_one_format_into_the_other() {
+        let chain = HmacSha256Chain::new(key()).unwrap();
+        let event = event(1, "Created", json!({}));
+        // The first format signs the domain text too, if someone stored it as `previous`.
+        let chosen = EventSignature("arc.event.v2\0".into());
+        let v1 = chain.sign_event(&chosen, &event).unwrap();
+        let forged = EventSignature(format!("v2:{}", v1.as_str()));
+        assert!(verify_event(&chain, &EventSignature::genesis(), &event, &forged).is_err());
+        // Only the end of the message tells them apart then.
+        assert!(!canonical_bytes(&event).ends_with(b"\"]"));
+        assert!(canonical_bytes_with_actor(&event).ends_with(b"\"]"));
+    }
+
+    #[test]
+    fn a_stream_signed_again_with_another_key_keeps_its_formats() {
+        let old = HmacSha256Chain::new(key()).unwrap();
+        let new = HmacSha256Chain::new(vec![9; 32]).unwrap();
+        let events = || (1..=3).map(|n| (event_fixed(n), n == 2)).collect();
+        let before = signed(&old, events());
+        assert!(broken_at(new.verify_chain(&before), 1));
+        let after = signed(&new, events());
+        assert_eq!(new.verify_chain(&after), IntegrityResult::Valid);
+        assert!(broken_at(old.verify_chain(&after), 1));
+    }
+
+    fn event_fixed(sequence: i64) -> Event {
+        let mut event = event(sequence, "E", json!({}));
+        event.event_id = uuid::Uuid::from_u128(sequence as u128);
+        event
+    }
+
+    #[test]
+    fn a_snapshot_over_an_actor_signature_opens_and_is_bound_to_its_marker() {
+        let chain = HmacSha256Chain::new(key()).unwrap();
+        let sig = signed(&chain, vec![(event(1, "Created", json!({})), true)])
+            .remove(0)
+            .1;
+        let snap = Snapshot::new("agg-1", "User", 1, json!({"state": {}}));
+        let sealed = seal_snapshot(&chain, "k1", &snap, &sig).unwrap();
+        assert!(open_sealed_snapshot(&chain, sealed.clone(), &sig).is_some());
+        let bare = EventSignature(sig.as_str().trim_start_matches("v2:").into());
+        assert!(open_sealed_snapshot(&chain, sealed, &bare).is_none());
+    }
+
+    #[test]
+    fn a_chain_without_actor_support_refuses_instead_of_ignoring_it() {
+        /// Without actor support: says so, or (`true`) returns the first format by mistake.
+        struct Custom(HmacSha256Chain, bool);
+        impl IntegrityChain for Custom {
+            fn sign_event(
+                &self,
+                prev: &EventSignature,
+                event: &Event,
+            ) -> Result<EventSignature, IntegrityError> {
+                self.0.sign_event(prev, event)
+            }
+            fn sign_event_with_actor(
+                &self,
+                prev: &EventSignature,
+                event: &Event,
+            ) -> Result<EventSignature, IntegrityError> {
+                if self.1 {
+                    return self.0.sign_event(prev, event);
+                }
+                Err(IntegrityError::ActorSigningUnsupported)
+            }
+            fn verify_chain(&self, events: &[(Event, EventSignature)]) -> IntegrityResult {
+                self.0.verify_chain(events)
+            }
+        }
+        let genesis = EventSignature::genesis();
+        let created = event(1, "Created", json!({}));
+        for unmarked in [false, true] {
+            let chain = Custom(HmacSha256Chain::new(key()).unwrap(), unmarked);
+            assert_eq!(
+                sign_next_event(&chain, true, &genesis, &created),
+                Err(IntegrityError::ActorSigningUnsupported)
+            );
+            assert!(signing_fingerprint(&chain, "k", true).is_err());
+            assert!(signing_fingerprint(&chain, "k", false).is_ok());
+            let v2 = signed(&chain.0, vec![(created.clone(), true)]).remove(0).1;
+            assert!(verify_event(&chain, &genesis, &created, &v2).is_err());
+        }
+    }
+
+    #[test]
+    fn fingerprints_differ_by_key_id_and_actor_signing() {
+        let chain = HmacSha256Chain::new(key()).unwrap();
+        let off = signing_fingerprint(&chain, "k", false).unwrap();
+        let on = signing_fingerprint(&chain, "k", true).unwrap();
+        assert_ne!(off, on);
+        assert_eq!(on, signing_fingerprint(&chain, "k", true).unwrap());
+        assert_ne!(on, signing_fingerprint(&chain, "k2", true).unwrap());
+    }
+
+    #[test]
+    fn sign_actor_setting_is_off_by_default_and_refuses_other_words() {
+        for off in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("false"),
+            Some("0"),
+            Some("False"),
+        ] {
+            assert_eq!(parse_sign_actor("S", off), Ok(false), "{off:?}");
+        }
+        for on in ["true", "1", " TRUE "] {
+            assert_eq!(parse_sign_actor("S", Some(on)), Ok(true), "{on}");
+        }
+        for wrong in ["yes", "on", "2", "tru"] {
+            let error = parse_sign_actor("S", Some(wrong)).unwrap_err();
+            assert!(
+                error.contains("invalid S") && error.contains(wrong),
+                "{error}"
+            );
+        }
     }
 
     #[test]

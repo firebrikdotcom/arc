@@ -195,6 +195,7 @@ backend_tests! {
                     events: vec![stale],
                     snapshot: Some(Snapshot::new("c", "Account", 1, json!({ "state": 1 }))),
                     queue_publication: true,
+                    personal: Vec::new(),
                 })
                 .await;
             assert!(matches!(
@@ -227,6 +228,7 @@ backend_tests! {
                     events: batch,
                     snapshot: Some(Snapshot::new("c", "Account", 3, json!({ "state": 3 }))),
                     queue_publication: false,
+                    personal: Vec::new(),
                 })
                 .await;
             assert!(matches!(
@@ -406,6 +408,77 @@ backend_tests! {
                 .unwrap()
                 .unwrap();
             assert_eq!((stored.version, stored.state), (10, json!({ "n": 3 })));
+        })
+        .await;
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Person {
+    version: i64,
+}
+
+#[async_trait::async_trait]
+impl arc_core::aggregate::Aggregate for Person {
+    type Command = AccountCommand;
+    type Event = ();
+    type Error = AccountError;
+    fn aggregate_type() -> &'static str {
+        "Person"
+    }
+    fn version(&self) -> i64 {
+        self.version
+    }
+    async fn handle(&self, _: AccountCommand) -> Result<Vec<arc_core::event::Event>, AccountError> {
+        Ok(vec![stamped_event(
+            "Person",
+            "p",
+            self.version + 1,
+            "Registered",
+            json!({ "name": "Zyxgard" }),
+        )])
+    }
+    fn apply(&mut self, event: &arc_core::event::Event) {
+        self.version = event.sequence;
+    }
+    fn forgettable(_: &arc_core::event::Event) -> Option<arc_core::personal::Forgettable> {
+        Some(arc_core::personal::Forgettable::new("p", ["name"]))
+    }
+}
+
+backend_tests! {
+    /// This store has no place for forgettable fields: it refuses them, and never saves them in
+    /// plain text or without their values.
+    #[tokio::test]
+    async fn forgettable_fields_are_refused() {
+        let db = TestDb::new();
+        let app = db.migrated().await;
+        let store = store(&app).await;
+        app.scope(async || {
+            let bus: LaravelCommandBus<Person> =
+                command_bus(&store, &ArcLaravelEventBus::default()).unwrap();
+            let error = bus.dispatch(deposit("p", 1), ctx()).await.unwrap_err().to_string();
+            assert!(error.contains("arc-laravel"), "{error}");
+            assert!(!error.contains("Zyxgard"), "{error}");
+
+            let event = stamped_event("Person", "p", 1, "Registered", json!({ "name": "Zyxgard" }));
+            let (events, personal) =
+                arc_core::personal::split::<Person>(vec![event]).unwrap();
+            let error = store
+                .append_request(AppendRequest {
+                    aggregate_type: "Person",
+                    aggregate_id: "p",
+                    version_check: VersionCheck::New,
+                    events,
+                    snapshot: None,
+                    queue_publication: false,
+                    personal,
+                })
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("arc-laravel cannot store"), "{error}");
+            assert_eq!(count("events", "").await, 0);
         })
         .await;
     }

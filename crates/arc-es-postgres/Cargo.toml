@@ -27,11 +27,12 @@ async-trait.workspace = true
 thiserror.workspace = true
 
 # Async runtime
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync"] }
 
 # Logging
 tracing.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
 serial_test.workspace = true
 arc-core = { path = "../arc-core", version = "0.13.1", features = ["test-utils"] }

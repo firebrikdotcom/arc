@@ -2,6 +2,10 @@
 
 An FFI-only Arc/Compose app. An empty project opens a resource chooser without creating a database.
 
+Arc on Android stores events only in a database on the device. Arc does not sync them
+with a server or another device.
+To send offline work to a server, see [Sending offline work](https://github.com/firebrikdotcom/arc/blob/master/docs/offline-queue.md).
+
 {{arc-dependency-note}} Generation does not download tools.
 
 Install Rust, cargo-ndk, the aarch64-linux-android and x86_64-linux-android Rust targets,

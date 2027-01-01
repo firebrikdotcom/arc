@@ -8,10 +8,15 @@ storage adapters. It has no web framework or database dependency.
 ## What It Provides
 
 - `Event`: immutable domain event envelope with audit metadata.
-- `EventStore`: append/load/stream/snapshot persistence trait.
+- `EventStore`: append/load/stream/snapshot persistence trait. An append with an `event_id` that is
+  already stored fails with `EventStoreError::DuplicateEvent`, so a client can resend safely.
 - `EventBus`: publish/subscribe trait plus in-process implementations.
 - `Aggregate`: command handling and state reconstruction contract.
 - `CommandBus`: load aggregate, handle command, append events, publish events.
+  `CommandBus::transaction` saves the commands of several aggregates together or not at all. See
+  ADR 0007.
+- `personal`: payload fields that can be erased later (`Aggregate::forgettable`,
+  `EventStore::erase_subject`), while the events and their signatures stay valid. See ADR 0008.
 - `ReadModelStore`: backend-neutral read-model persistence trait.
 - `Projector` and `ProjectionEngine`: rebuildable projections with per-aggregate checkpoints.
   `ProjectionEngine::sync_all()` is the startup entry point: it rebuilds a projection only when
@@ -23,7 +28,8 @@ storage adapters. It has no web framework or database dependency.
   read-model change commits with its checkpoint through the staged `ReadModelTransaction` and
   `ReadModelStore::commit_batch`, so readers never see an empty or half-built table. A custom
   `Projection`, or a store without checkpoint support, keeps clear-and-replay. See ADR 0006.
-- Audit, access-log, session, snapshot, and integrity-chain primitives.
+- Audit, access-log, session, snapshot, and integrity-chain primitives. `AccessLogger::search`
+  finds access log entries by record, person and date where the logger supports it.
 
 ## Minimal Example
 

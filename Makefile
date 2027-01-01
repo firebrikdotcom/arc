@@ -165,6 +165,7 @@ crates-check: ## Check that crate versions, requirements, the CLI and the docs a
 scaffold-check: ## Generate and compile clean-room minimal and UI Arc applications
 	@echo "$(GREEN)Checking arc new outside the workspace...$(NC)"
 	bash scripts/check-arc-scaffold.sh
+	bash scripts/check-forgettable-scaffold.sh
 
 benthos-config: ## Generate Benthos pipeline config from handler manifests
 	@echo "$(GREEN)Generating Benthos config...$(NC)"

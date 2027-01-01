@@ -116,6 +116,10 @@ fn every_command_help_is_specific_and_read_only() {
             "arc generate resource <name>",
         ),
         (
+            &["generate", "resource", "Product", "--write-roles"],
+            "arc generate resource <name>",
+        ),
+        (
             &["generate", "resource", "Product", "--api-auth"],
             "arc generate resource <name>",
         ),
@@ -171,6 +175,7 @@ fn every_command_help_is_specific_and_read_only() {
                 "--api-auth",
                 "--ui-auth",
                 "--roles",
+                "--write-roles",
                 "incompatible",
             ],
         ),
@@ -183,6 +188,7 @@ fn every_command_help_is_specific_and_read_only() {
                 "--api-auth",
                 "--ui-auth",
                 "--roles",
+                "--write-roles",
                 "Incompatible",
             ],
         ),
@@ -307,6 +313,7 @@ fn invalid_commands_and_extra_plugin_arguments_do_not_write() {
             "--api-auth",
             "--ui-auth",
             "--roles",
+            "--write-roles",
         ] {
             assert!(
                 stderr.contains(option),
@@ -349,6 +356,17 @@ fn android_option_errors_leave_tree_unchanged() {
         (
             &["generate", "resource", "Note", "--ffi", "--roles"],
             "--ffi",
+        ),
+        (
+            &[
+                "generate",
+                "resource",
+                "Note",
+                "--ffi",
+                "--write-roles",
+                "editor",
+            ],
+            "--write-roles",
         ),
         (
             &["generate", "resource", "Note", "--ffi", "--api-auth"],

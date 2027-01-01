@@ -37,6 +37,18 @@ impl ResponseError for AppError {
                             "message": "Resource was modified by another request. Please try again."
                         }))
                     }
+                    EventStoreError::DuplicateEvent { event_id } => {
+                        HttpResponse::Conflict().json(serde_json::json!({
+                            "error": "DuplicateEvent",
+                            "message": "This event id is already used.",
+                            "event_id": event_id
+                        }))
+                    }
+                    EventStoreError::CommitUnknown { .. } => HttpResponse::InternalServerError()
+                        .json(serde_json::json!({
+                            "error": "CommitUnknown",
+                            "message": "The request may or may not have been saved. Check whether it was saved before you try again. Send it again only if it carries its own id, and use the same id: otherwise it can be saved twice."
+                        })),
                     _ => HttpResponse::InternalServerError().json(serde_json::json!({
                         "error": "InternalServerError",
                         "message": "Storage error."
@@ -99,5 +111,45 @@ mod tests {
             },
         });
         assert_eq!(err.error_response().status(), StatusCode::CONFLICT);
+    }
+
+    #[actix_web::test]
+    async fn duplicate_event_maps_to_conflict() {
+        let event_id = uuid::Uuid::new_v4();
+        let err = AppError::CommandFailed(CommandBusError::AppendFailed {
+            aggregate_id: "u-1".to_string(),
+            source: EventStoreError::DuplicateEvent { event_id },
+        });
+        let resp = err.error_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "DuplicateEvent",
+                "message": "This event id is already used.",
+                "event_id": event_id
+            })
+        );
+    }
+
+    #[actix_web::test]
+    async fn an_unknown_commit_does_not_claim_a_failure() {
+        let err = AppError::CommandFailed(CommandBusError::AppendFailed {
+            aggregate_id: "u-1".to_string(),
+            source: EventStoreError::commit_unknown("connection reset"),
+        });
+        let resp = err.error_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "CommitUnknown");
+        // Event ids are random by default: a plain resend would save everything twice.
+        assert_eq!(
+            body["message"],
+            "The request may or may not have been saved. Check whether it was saved before you try again. Send it again only if it carries its own id, and use the same id: otherwise it can be saved twice."
+        );
+        assert!(!body.to_string().contains("connection reset"));
     }
 }

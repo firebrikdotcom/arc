@@ -10,6 +10,7 @@ const HOST_TEMPLATES: &[TemplateDef] = &[
     TemplateDef{name:TemplateName("layouts/public.html"),source:include_str!("../resources/views/layouts/public.html")},
     TemplateDef{name:TemplateName("layouts/admin.html"),source:include_str!("../resources/views/layouts/admin.html")},
     TemplateDef{name:TemplateName("components/ui.html"),source:include_str!("../resources/views/components/ui.html")},
+    TemplateDef{name:TemplateName("errors/403.html"),source:include_str!("../resources/views/errors/403.html")},
     TemplateDef{name:TemplateName("admin/dashboard.html"),source:include_str!("../resources/views/admin/dashboard.html")},
 ];
 

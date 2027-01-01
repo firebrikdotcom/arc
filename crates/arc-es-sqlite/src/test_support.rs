@@ -12,6 +12,12 @@ pub(crate) fn migrate(connection: &mut SqliteConnection) {
         .expect("create SQLite test schema");
 }
 
+/// How long these commits wait for the running reads. The stores' own grace is 20 ms, and a read that
+/// the scheduler holds up for longer is overtaken: it then polls for the file inside SQLite, as
+/// designed, for as long as the commits go on. On a busy machine that took seconds and said nothing
+/// about the queue, which is what the tests time.
+const READS_FINISH: Duration = Duration::from_secs(5);
+
 /// Writers of this process committing one after another on the file at
 /// `path`, each holding it exclusively for `hold`, as a commit does while it
 /// syncs to a slow disk. They queue for the file as the stores' writers do.
@@ -40,7 +46,7 @@ impl SlowCommits {
                         // The stores' commit window: the write slot is held
                         // and new reads are held back.
                         let permit = gate.write_on(&mut conn);
-                        permit.exclude_readers();
+                        permit.exclude_readers_within(READS_FINISH);
                         conn.batch_execute("BEGIN EXCLUSIVE; INSERT INTO slow_commits VALUES (1);")
                             .unwrap();
                         std::thread::sleep(hold);
