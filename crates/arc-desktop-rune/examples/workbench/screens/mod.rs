@@ -6,10 +6,10 @@ pub mod profile;
 pub mod settings;
 pub mod signin;
 
-use arc_workbench_rune::components::{brand, button, mono};
-use arc_workbench_rune::data::{Crumb, RailItem};
-use arc_workbench_rune::layout::{rail, rail_toggle, topbar, workbench_shell, workspace};
-use arc_workbench_rune::{Ui, Variant};
+use arc_desktop_rune::components::{brand, button, mono};
+use arc_desktop_rune::data::{Crumb, RailItem};
+use arc_desktop_rune::layout::{rail, rail_toggle, topbar, workbench_shell, workspace};
+use arc_desktop_rune::{Ui, Variant};
 use rune::El;
 
 use crate::keys;

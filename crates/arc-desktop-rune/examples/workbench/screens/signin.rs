@@ -1,12 +1,12 @@
 //! Sign in (`crates/arc-app/src/resources/views/signin.html`).
 
-use arc_workbench_rune::components::{
+use arc_desktop_rune::components::{
     alert, brand, build_mark, button, eyebrow, field_submit, flow, h1, lede, margins,
     password_field_submit,
 };
-use arc_workbench_rune::data::{FieldKind, FieldSpec, PasswordKind};
-use arc_workbench_rune::layout::focused_shell;
-use arc_workbench_rune::{Tone, Ui, Variant};
+use arc_desktop_rune::data::{FieldKind, FieldSpec, PasswordKind};
+use arc_desktop_rune::layout::focused_shell;
+use arc_desktop_rune::{Tone, Ui, Variant};
 use rune::El;
 
 use crate::keys;

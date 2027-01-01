@@ -112,16 +112,16 @@ jobs:
       - name: Check workspace on the MSRV with the committed lockfile
         run: cargo check --locked --workspace --all-targets --all-features
 
-  # arc-workbench-rune is excluded from the workspace (Rune needs edition 2024 and
+  # arc-desktop-rune is excluded from the workspace (Rune needs edition 2024 and
   # Rust 1.99, above the workspace MSRV), so it has its own job and lockfile. Its
   # token parity test reads crates/arc-cli/templates/public/styles.css, so a design
   # change that is not mirrored in the Rust tokens fails here.
-  arc-workbench-rune:
-    name: arc-workbench-rune (Rune design system)
+  arc-desktop-rune:
+    name: arc-desktop-rune (Rune design system)
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: crates/arc-workbench-rune
+        working-directory: crates/arc-desktop-rune
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -131,7 +131,7 @@ jobs:
         with:
           toolchain: "1.99"
           components: rustfmt, clippy
-          cache-workspaces: crates/arc-workbench-rune
+          cache-workspaces: crates/arc-desktop-rune
 
       - name: Check formatting
         run: cargo fmt -- --check
@@ -547,7 +547,7 @@ jobs:
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [quality, build, msrv, test, coverage, frontend, benthos, docs, integration, bounded-collections, durable-audit, security-session, android-host, arc-laravel, arc-workbench-rune]
+    needs: [quality, build, msrv, test, coverage, frontend, benthos, docs, integration, bounded-collections, durable-audit, security-session, android-host, arc-laravel, arc-desktop-rune]
     if: always()
     steps:
       - uses: actions/checkout@v4
