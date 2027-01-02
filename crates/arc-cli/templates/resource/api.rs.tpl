@@ -128,3 +128,18 @@ pub fn config(cfg: &mut web::ServiceConfig) {
             .service(delete_{{module}}),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_write_is_503() {
+        assert_eq!(refused(&CommandBusError::WritesRefused).status(), 503);
+        let rejected = CommandBusError::HandleFailed {
+            aggregate_id: "1".into(),
+            message: "no".into(),
+        };
+        assert_eq!(refused(&rejected).status(), 400);
+    }
+}

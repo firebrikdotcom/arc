@@ -1868,6 +1868,21 @@ mod tests {
         }
     }
 
+    /// The generated tests and `scripts/check-arc-scaffold.sh` check the answers themselves.
+    #[test]
+    fn every_command_error_of_a_generated_handler_goes_through_refused() {
+        let names = parse_name("Customer").unwrap();
+        let files = generated_files(&names, "1".into(), true, true, None, None, &[], &[]);
+        for (name, handlers) in [("api.rs", 3), ("ui.rs", 2)] {
+            let file = files.iter().find(|file| file.relative.ends_with(name));
+            let contents = &file.expect(name).contents;
+            let dispatched = contents.matches(".dispatch(").count();
+            let answered = contents.matches("Err(error) => refused(").count();
+            assert_eq!((dispatched, answered), (handlers, handlers), "{name}");
+            assert!(contents.contains("error.is_writes_refused()"), "{name}");
+        }
+    }
+
     #[test]
     fn role_names_with_whitespace_are_refused_with_the_corrected_input() {
         for (invalid, suggestion) in [

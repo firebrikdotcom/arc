@@ -3,7 +3,7 @@ use super::commands::{{Type}}Command;
 use super::projector::{{CONSTANT}}_VIEW;
 use actix_session::Session;
 use actix_web::{web, HttpRequest, HttpResponse};
-use arc_core::command_bus::{CommandBus, CommandContext};
+use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
 use arc_core::read_model_store::{CollectionOrder, CollectionQuery, ReadModelStore};
 use arc_web::helpers::csrf;
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ async fn create(
         Ok(_) => HttpResponse::SeeOther()
             .insert_header(("Location", format!("/admin/{{view}}/{id}")))
             .finish(),
-        Err(error) => invalid_form(&registry, &req, &session, &form, &error.to_string(), "create"),
+        Err(error) => refused(&registry, &req, &session, &form, &error, "create"),
     }
 }
 
@@ -245,8 +245,24 @@ async fn update(
                 format!("/admin/{{view}}/{}", form.id.as_deref().unwrap_or("")),
             ))
             .finish(),
-        Err(error) => invalid_form(&registry, &req, &session, &form, &error.to_string(), "edit"),
+        Err(error) => refused(&registry, &req, &session, &form, &error, "edit"),
     }
+}
+
+/// 503 while this server accepts no changes (`ArcAppBuilder::refuse_writes_when`, or standby).
+fn refused_status(error: &CommandBusError) -> actix_web::http::StatusCode {
+    if error.is_writes_refused() {
+        actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        actix_web::http::StatusCode::UNPROCESSABLE_ENTITY
+    }
+}
+
+/// The form again, with what the user typed and the error of the command.
+fn refused(registry:&UiRegistry, req:&HttpRequest, session: &Session, form: &ResourceForm, error: &CommandBusError, mode: &str) -> HttpResponse {
+    let mut response = invalid_form(registry, req, session, form, &error.to_string(), mode);
+    *response.status_mut() = refused_status(error);
+    response
 }
 
 fn invalid_form(registry:&UiRegistry, req:&HttpRequest, session: &Session, form: &ResourceForm, error: &str, mode: &str) -> HttpResponse {
@@ -298,5 +314,15 @@ mod input_security_tests {
         for page in [u64::MAX, u64::MAX / 20 + 2, 50_002] {
             assert!(CollectionQuery::for_page(page, 20).is_err());
         }
+    }
+
+    #[test]
+    fn only_a_refused_write_is_503() {
+        assert_eq!(refused_status(&CommandBusError::WritesRefused), 503);
+        let rejected = CommandBusError::HandleFailed {
+            aggregate_id: "1".into(),
+            message: "no".into(),
+        };
+        assert_eq!(refused_status(&rejected), 422);
     }
 }

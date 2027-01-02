@@ -74,6 +74,13 @@ grep -q 'register_projector(ProductProjector, PRODUCTS_VIEW)' \
 grep -q 'crate::domain::product::api::config(_cfg);' \
     "$consumer_root/arc-scaffold-ui/src/routes.rs"
 
+# Each server refuses writes while the file `refuse-writes` exists in its directory.
+for name in arc-scaffold-minimal arc-scaffold-ui; do
+    sed -i 's/builder()\.serve(/builder().refuse_writes_when(|| std::path::Path::new("refuse-writes").exists()).serve(/' \
+        "$consumer_root/$name/src/main.rs"
+    grep -q 'refuse_writes_when' "$consumer_root/$name/src/main.rs"
+done
+
 pushd "$consumer_root/arc-scaffold-minimal" >/dev/null
 port="$(free_port)"
 start_server arc-scaffold-minimal "$port"
@@ -87,6 +94,15 @@ curl --silent --fail \
     http://127.0.0.1:$port/api/products | grep -q 'Notebook'
 curl --silent --fail http://127.0.0.1:$port/api/products/product-1 | grep -q 'Notebook'
 curl --silent --fail http://127.0.0.1:$port/api/products | grep -q 'product-1'
+touch refuse-writes
+for request in "POST products" "PUT products/product-1" "DELETE products/product-1"; do
+    test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+        --request "${request% *}" --header 'content-type: application/json' \
+        --data '{"id":"product-2","name":"Refused"}' \
+        "http://127.0.0.1:$port/api/${request#* }")" = "503"
+done
+rm refuse-writes
+curl --silent --fail http://127.0.0.1:$port/api/products/product-1 | grep -q 'Notebook'
 curl --silent --fail \
     --request PUT \
     --header 'content-type: application/json' \
@@ -154,6 +170,22 @@ test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
     http://127.0.0.1:$port/admin/products/new)" = "303"
 curl --silent --fail --cookie "$cookie_jar" \
     http://127.0.0.1:$port/admin/products/browser-product | grep -q 'Browser Notebook'
+# A refused write answers 503 with the form and what the user typed.
+touch refuse-writes
+for page in new browser-product/edit; do
+    form_html="$(curl --silent --fail --cookie "$cookie_jar" --cookie-jar "$cookie_jar" \
+        "http://127.0.0.1:$port/admin/products/$page")"
+    csrf_token="$(sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' <<<"$form_html")"
+    test -n "$csrf_token"
+    refused="$(curl --silent --write-out 'status=%{http_code}' \
+        --cookie "$cookie_jar" --cookie-jar "$cookie_jar" \
+        --request POST --data-urlencode "csrf_token=$csrf_token" --data-urlencode 'version=1' \
+        --data-urlencode 'id=browser-product' --data-urlencode 'name=Typed Notebook' \
+        "http://127.0.0.1:$port/admin/products/$page")"
+    grep -q 'status=503' <<<"$refused"
+    grep -q 'Typed Notebook' <<<"$refused"
+done
+rm refuse-writes
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
     http://127.0.0.1:$port/admin/settings)" = "404"
 # A role that may only read: the list opens, saving gets the 403 page, and the log says why.
