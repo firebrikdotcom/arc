@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 use actix_web::{web, HttpResponse};
 use arc_core::{
+    access_log::{AccessLogger, AccessedResource, PurposeOfUse, Sensitivity},
     aggregate::{Aggregate, Command},
     audit::AuditMetadata,
     command_bus::{CommandBus, CommandContext},
@@ -11,6 +12,7 @@ use arc_core::{
     projection::{ProjectionError, ProjectionResult, Projector},
     read_model_store::{ReadModelStore, Upsert},
 };
+use arc_web::helpers::access_log::{record_read, Sensitive};
 use arc_web::{http::errors::AppError, ArcApp, ArcAppBuilder, Ready};
 use async_trait::async_trait;
 use diesel::{connection::SimpleConnection, Connection, SqliteConnection};
@@ -173,6 +175,22 @@ pub fn app(projector: Items) -> ArcAppBuilder {
         .register_aggregate::<Item>()
         .register_projector(projector, "items")
         .register_routes(routes)
+}
+
+/// `GET /audited/{id}`: a read of regulated data, which needs its access log entry.
+pub fn audited_route(cfg: &mut web::ServiceConfig) {
+    async fn audited(
+        id: web::Path<String>,
+        request: actix_web::HttpRequest,
+        log: web::Data<dyn AccessLogger>,
+    ) -> Result<HttpResponse, AppError> {
+        let resource = AccessedResource::new("item", id.as_str(), Sensitivity::Phi);
+        let data = Sensitive::phi(json!({"id": id.as_str()}));
+        let purpose = PurposeOfUse::Operations;
+        let read = record_read(log.get_ref(), &request, "test", resource, purpose, data).await?;
+        Ok(HttpResponse::Ok().json(read.into_inner()))
+    }
+    cfg.route("/audited/{id}", web::get().to(audited));
 }
 
 /// `GET /slow` waits at `gate`, then answers.

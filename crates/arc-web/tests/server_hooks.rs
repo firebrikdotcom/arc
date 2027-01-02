@@ -1,4 +1,5 @@
 //! The server hooks of `ArcAppBuilder` (ADR 0011), on SQLite.
+use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::web;
 use arc_core::command_bus::SnapshotPolicy;
 use arc_web::helpers::config::DatabaseDriver;
@@ -336,6 +337,92 @@ async fn shutdown_hook_runs_after_stop() {
 #[actix_web::test]
 async fn shutdown_hook_runs_after_sigterm() {
     runs_the_shutdown_hook(|_| signal("TERM")).await;
+}
+
+/// Stops a start that waits at `gate`, which nobody opens.
+async fn stops_a_start_at(gate: &Gate, app: ArcAppBuilder) {
+    let journal = Journal::default();
+    let app = journaled(app, &journal).on_ready(must_not_be_ready);
+    let handle = app.server_handle();
+    let port = free_port();
+    let serving = actix_web::rt::spawn(app.serve("127.0.0.1".into(), port));
+    gate.entered().await;
+    assert_eq!(handle.state(), ServerState::Starting);
+    handle.stop();
+    end(serving).await.unwrap();
+    // A statement of the start can still be running.
+    assert_eq!(journal.entries(), ["startup", "shutdown, clean: false"]);
+    assert_eq!(handle.state(), ServerState::Stopped);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[actix_web::test]
+async fn stop_cancels_a_start_that_builds_its_stores() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let gate = Gate::new();
+    let waiting = gate.clone();
+    let app = ArcApp::builder()
+        .register_aggregate_with_stores::<Item>(move |_| {
+            let gate = waiting.clone();
+            Box::pin(async move {
+                gate.pass().await;
+                panic!("the start goes on");
+            })
+        })
+        .register_routes(routes);
+    stops_a_start_at(&gate, app).await;
+}
+
+#[actix_web::test]
+async fn stop_cancels_a_start_that_syncs_its_projections() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    database.append("1").await;
+    let _env = settings(database.url(), &[]);
+    let gate = Gate::new();
+    let app = app(Items {
+        gate: Some(gate.clone()),
+        ..Items::default()
+    });
+    stops_a_start_at(&gate, app).await;
+    assert!(!database.has_row("1").await);
+}
+
+/// Middleware that cannot be set up: no worker of the HTTP server starts, after the port is bound.
+struct Broken;
+impl<S> Transform<S, ServiceRequest> for Broken
+where
+    S: Service<ServiceRequest, Response = ServiceResponse, Error = actix_web::Error>,
+{
+    type Response = ServiceResponse;
+    type Error = actix_web::Error;
+    type Transform = S;
+    type InitError = ();
+    type Future = std::future::Ready<Result<S, ()>>;
+    fn new_transform(&self, _: S) -> Self::Future {
+        std::future::ready(Err(()))
+    }
+}
+
+#[actix_web::test]
+async fn an_error_of_the_http_server_ends_serve_and_runs_the_shutdown_hook() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let app = app(Items::default())
+        .register_routes(|cfg| {
+            cfg.service(web::resource("/broken").wrap(Broken));
+        })
+        .on_ready(must_not_be_ready);
+    let handle = app.server_handle();
+    let error = fails_after_the_startup_hook(app, 0).await;
+    assert!(
+        error.to_string().contains("can not start server"),
+        "{error}"
+    );
+    assert_eq!(handle.state(), ServerState::Stopped);
 }
 
 /// A start that fails with `app` after its startup hook; returns the error.

@@ -591,6 +591,31 @@ async fn standby_refuses_an_access_journal_in_the_application_database() {
 
 /// A rolling deploy with one writer: the new copy starts next to the old one.
 #[actix_web::test]
+async fn a_read_in_standby_is_written_to_the_access_journal() {
+    let _lock = ENV_LOCK.lock().await;
+    let (database, journal) = (Database::new(), Database::missing());
+    let _env = settings(
+        database.url(),
+        &[
+            ("ACCESS_LOG_DRIVER", "sqlite"),
+            ("ACCESS_LOG_SQLITE_PATH", journal.url()),
+        ],
+    );
+    let before = database.contents();
+    let app = app(Items::default())
+        .register_routes(audited_route)
+        .start_in_standby();
+    let (serving, ready) = start(app).await;
+    assert_eq!(journal.count("access_log"), 0);
+    let address = ready.addresses()[0];
+    assert_eq!(status(address, "GET", "/audited/1").await, 200);
+    assert_eq!(journal.count("access_log"), 1);
+    assert_eq!(database.contents(), before);
+    ready.handle().stop();
+    end(serving).await.unwrap();
+}
+
+#[actix_web::test]
 async fn handover_keeps_reads_succeeding() {
     let _lock = ENV_LOCK.lock().await;
     let database = Database::new();

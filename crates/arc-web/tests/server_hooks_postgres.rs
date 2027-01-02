@@ -2,10 +2,13 @@
 //! `ARC_POSTGRES_TEST_DATABASE_URL` is set; otherwise the tests return early.
 #![cfg(feature = "postgres")]
 use actix_web::web;
+use arc_core::aggregate::{Aggregate, Command};
 use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext, SnapshotPolicy};
+use arc_core::event::{Event, NewEvent};
 use arc_core::event_store::{EventStoreError, EventStoreResult, VersionCheck};
 use arc_web::helpers::config::DatabaseDriver;
 use arc_web::helpers::es_stack::{build_stores_with, StoreOptions, WriteGuard};
+use arc_web::http::errors::AppError;
 use arc_web::{ArcApp, ArcAppBuilder};
 use sqlx_core::{connection::Connection as _, query_scalar::query_scalar};
 use sqlx_postgres::PgConnection;
@@ -186,6 +189,95 @@ async fn a_transaction_over_two_aggregates_shares_one_guard() {
     assert_eq!(schema.count("events").await, 2);
 }
 
+/// An aggregate of another type than [`Item`].
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Label(i64);
+#[derive(Clone)]
+struct Attach(String);
+impl Command for Attach {
+    fn aggregate_id(&self) -> &str {
+        &self.0
+    }
+}
+#[async_trait::async_trait]
+impl Aggregate for Label {
+    type Command = Attach;
+    type Event = ();
+    type Error = ItemError;
+    fn aggregate_type() -> &'static str {
+        "Label"
+    }
+    fn version(&self) -> i64 {
+        self.0
+    }
+    async fn handle(&self, command: Attach) -> Result<Vec<Event>, ItemError> {
+        Ok(vec![Event::new(NewEvent {
+            aggregate_type: "Label",
+            aggregate_id: &command.0,
+            sequence: self.0 + 1,
+            event_type: "Attached",
+            payload: serde_json::json!({}),
+        })])
+    }
+    fn apply(&mut self, event: &Event) {
+        self.0 = event.sequence;
+    }
+}
+
+#[actix_web::test]
+async fn a_server_saves_two_aggregate_types_under_one_guard_or_neither() {
+    let _lock = ENV_LOCK.lock().await;
+    let Some(schema) = Schema::with_view().await else {
+        return;
+    };
+    let _env = settings(&schema.url, &[]);
+    let refuse = Arc::new(AtomicBool::new(false));
+    let guard: Arc<dyn WriteGuard> = Arc::new(Refuse(refuse.clone()));
+    async fn both(
+        id: web::Path<String>,
+        items: web::Data<CommandBus<Item>>,
+        labels: web::Data<CommandBus<Label>>,
+    ) -> Result<&'static str, AppError> {
+        let (id, items, labels) = (&id, &items, &labels);
+        items
+            .transaction(|tx| async move {
+                tx.dispatch(items, Create(id.to_string()), ctx()).await?;
+                tx.dispatch(labels, Attach(id.to_string()), ctx()).await?;
+                Ok::<_, CommandBusError>(())
+            })
+            .await?;
+        Ok("saved")
+    }
+    let url = schema.url.clone();
+    let app = guarded(&schema, guard.clone())
+        .register_aggregate_with_stores::<Label>(move |setup| {
+            let options = StoreOptions::new()
+                .with_schema(setup)
+                .with_write_guard(guard.clone());
+            let url = url.clone();
+            Box::pin(
+                async move { build_stores_with(DatabaseDriver::Postgres, &url, options).await },
+            )
+        })
+        .register_routes(|cfg| {
+            cfg.route("/both/{id}", web::post().to(both));
+        });
+    let (serving, ready) = start(app).await;
+    let address = ready.addresses()[0];
+    let saved = |kind: &str| format!("SELECT COUNT(*) FROM events WHERE aggregate_type = '{kind}'");
+
+    assert_eq!(status(address, "POST", "/both/1").await, 200);
+    assert_eq!(schema.number(&saved("Item")).await, 1);
+    assert_eq!(schema.number(&saved("Label")).await, 1);
+
+    refuse.store(true, Ordering::SeqCst);
+    assert_eq!(status(address, "POST", "/both/2").await, 503);
+    assert_eq!(schema.count("events").await, 2);
+    assert_eq!(status(address, "GET", "/items/2").await, 404);
+    ready.handle().stop();
+    end(serving).await.unwrap();
+}
+
 // ---- standby (#62)
 
 /// A schema that a normal start has set up, with one event that is not projected yet.
@@ -219,13 +311,21 @@ async fn standby_changes_nothing_in_the_database() {
         ],
     );
     let before = schema.contents().await;
-    let (serving, ready) = start(app(Items::default()).start_in_standby()).await;
+    let standby = app(Items::default())
+        .register_routes(audited_route)
+        .start_in_standby();
+    let (serving, ready) = start(standby).await;
     let address = ready.addresses()[0];
     // Longer than the interval of the catch-up: this test is about something that must not come.
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(status(address, "GET", "/items/unprojected").await, 404);
     assert_eq!(status(address, "POST", "/items/1").await, 503);
     assert_eq!(schema.contents().await, before);
+    // The one thing that standby writes: who read regulated data.
+    assert_eq!(schema.count("access_log").await, 0);
+    assert_eq!(status(address, "GET", "/audited/1").await, 200);
+    assert_eq!(schema.count("access_log").await, 1);
+    schema.execute("DELETE FROM access_log").await;
     ready.handle().stop();
     end(serving).await.unwrap();
     assert_eq!(schema.contents().await, before);
