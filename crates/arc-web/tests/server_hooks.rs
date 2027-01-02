@@ -296,6 +296,51 @@ async fn sigterm_cancels_a_waiting_startup_hook() {
     cancels_a_waiting_startup_hook(|_| signal("TERM")).await;
 }
 
+/// A process that spawned `serve` and waits in `System::run` ends with a signal during the start.
+#[cfg(unix)]
+#[actix_web::test]
+async fn sigterm_during_the_start_ends_the_actix_system() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let (waiting, hook_waits) = oneshot::channel();
+    let (ended, system_ended) = oneshot::channel();
+    let app = app(Items::default()).on_startup(move || async move {
+        let _ = waiting.send(());
+        std::future::pending().await
+    });
+    std::thread::spawn(move || {
+        let system = actix_web::rt::System::new();
+        system
+            .runtime()
+            .spawn(app.serve("127.0.0.1".into(), free_port()));
+        let _ = ended.send(system.run().map_err(|error| error.to_string()));
+    });
+    soon("the hook", hook_waits).await.unwrap();
+    signal("TERM");
+    soon("the system", system_ended).await.unwrap().unwrap();
+}
+
+/// Actix serves on threads of its own, which do not end with the future.
+#[actix_web::test]
+async fn dropping_the_serve_future_closes_the_port() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let (serving, ready) = start(app(Items::default())).await;
+    let (address, handle) = (ready.addresses()[0], ready.handle());
+    assert_eq!(status(address, "GET", "/items/1").await, 404);
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    soon("the server to stop", async {
+        while handle.state() != ServerState::Stopped {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(std::net::TcpStream::connect(address).is_err());
+}
+
 // ---- the shutdown hook (#57)
 
 /// Adds "startup" and "shutdown", with the state of the report, to `journal`.
@@ -455,6 +500,48 @@ async fn shutdown_hook_runs_when_a_plugin_check_fails() {
     let app = app(Items::default()).register_plugin(Refuses);
     let error = fails_after_the_startup_hook(app, 0).await;
     assert_eq!(error.to_string(), "plugin refuses cannot start: no table");
+}
+
+/// What the step was doing can still be running, for example a statement of it.
+#[actix_web::test]
+async fn a_cancelled_startup_hook_or_plugin_check_is_in_the_report() {
+    struct Waits(Arc<Gate>);
+    #[async_trait::async_trait]
+    impl ArcPlugin for Waits {
+        fn name(&self) -> &'static str {
+            "waits"
+        }
+        fn register(&self, builder: ArcAppBuilder) -> ArcAppBuilder {
+            builder
+        }
+        async fn check(&self) -> io::Result<()> {
+            self.0.pass().await;
+            Ok(())
+        }
+    }
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    for in_plugin in [false, true] {
+        let gate = Gate::new();
+        let waiting = gate.clone();
+        let journal = Journal::default();
+        let app = journaled(app(Items::default()), &journal).on_ready(must_not_be_ready);
+        let app = if in_plugin {
+            app.register_plugin(Waits(waiting))
+        } else {
+            app.on_startup(move || async move {
+                waiting.pass().await;
+                Ok(())
+            })
+        };
+        let handle = app.server_handle();
+        let serving = actix_web::rt::spawn(app.serve("127.0.0.1".into(), 0));
+        gate.entered().await;
+        handle.stop();
+        end(serving).await.unwrap();
+        assert_eq!(journal.entries(), ["startup", "shutdown, clean: false"]);
+    }
 }
 
 #[actix_web::test]

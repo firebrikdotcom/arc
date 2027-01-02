@@ -28,7 +28,7 @@ pub enum ServerState {
     Active,
     /// It no longer takes requests.
     Stopping,
-    /// `serve` has returned, or its future was dropped.
+    /// `serve` has returned, or its future was dropped and the port is closed.
     Stopped,
 }
 
@@ -85,7 +85,7 @@ impl ServerHandle {
                 "activate needs a server that was built with start_in_standby",
             ));
         }
-        let (answer, answered) = oneshot::channel();
+        let (answer, mut answered) = oneshot::channel();
         // Whoever holds the receiving end is gone, or went before it answered.
         let stopped = || {
             io::Error::new(
@@ -94,7 +94,14 @@ impl ServerHandle {
             )
         };
         self.control.activate.send(answer).map_err(|_| stopped())?;
-        answered.await.unwrap_or_else(|_| Err(stopped()))
+        let answer = tokio::select! {
+            biased;
+            answer = &mut answered => answer.ok(),
+            // A request that arrives while the receiving end goes away stays in the channel, and
+            // nobody drops it: wait for the end of the channel too.
+            () = self.control.activate.closed() => answered.try_recv().ok(),
+        };
+        answer.unwrap_or_else(|| Err(stopped()))
     }
 
     /// Where the server is now. A readiness route of a server with a standby phase answers by it.
@@ -323,11 +330,12 @@ impl SignalListener {
             }
         };
         #[cfg(not(unix))]
-        let received = async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
+        let received = {
+            let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+            async move {
+                ctrl_c.recv().await;
+                ("Ctrl-C", StopKind::Forced)
             }
-            ("Ctrl-C", StopKind::Forced)
         };
         Ok(Self(tokio::spawn(async move {
             let (signal, kind) = received.await;
@@ -405,7 +413,8 @@ impl Ready {
 pub struct ShutdownReport {
     /// The aggregate types whose after-response deliveries were still running after ten seconds.
     pub deliveries_timed_out: Vec<String>,
-    /// The publication acknowledgements that could not be stored. Their events are delivered again.
+    /// The publication acknowledgements that could not be stored, or not within ten seconds. Their
+    /// events are delivered again.
     pub flush_failures: Vec<FlushFailure>,
     /// The publication relay or the projection catch-up did not finish its pass within ten
     /// seconds and was aborted.
@@ -445,5 +454,24 @@ impl FlushFailure {
             aggregate_type: aggregate_type.into(),
             error: error.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The request gets into the channel after the server looked at it for the last time.
+    #[tokio::test]
+    async fn activation_that_nobody_receives_ends_with_the_server() {
+        let (control, mut activations) = Control::new();
+        control.start_in_standby();
+        let handle = ServerHandle::taken(&control);
+        let mut waiting = Box::pin(handle.activate());
+        assert!((&mut waiting).now_or_never().is_none());
+        activations.close();
+        let error = waiting.await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(activations.try_recv().is_ok(), "the request was never read");
     }
 }

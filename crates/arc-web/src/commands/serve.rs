@@ -1,11 +1,12 @@
 use crate::commands::standby;
 use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
 use crate::helpers::es_stack::{self, EsStores};
-use crate::server::{FlushFailure, ShutdownReport};
+use crate::server::{panic_text, FlushFailure, ShutdownReport};
 use crate::{build_stores_with, AggregateRegistration, ProjectorReg, SchemaSetup, StoreOptions};
 use actix_web::web;
 use actix_web::web::ServiceConfig;
 use futures::future::BoxFuture;
+use futures::FutureExt;
 use std::env;
 use std::future::Future;
 use std::io;
@@ -18,6 +19,7 @@ use arc_core::delivery::Delivery;
 #[cfg(feature = "nats")]
 use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
+use arc_core::event_store::EventStoreError;
 use arc_core::projection::{
     ForcedRebuild, ProjectionEngine, ProjectionEngineHandler, ProjectionError, ProjectionResult,
     SyncFailure, SyncReport,
@@ -56,6 +58,10 @@ struct AggregateDrain {
 
 /// How long graceful shutdown waits for after-response deliveries.
 const DELIVERY_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
+/// How long shutdown waits for the publication acknowledgements of one aggregate to be saved: a
+/// connection that is dead without an error never answers.
+const FLUSH_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
 /// How long shutdown waits for the relay and the catch-up loops to finish the pass they are in.
 const BACKGROUND_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(10);
@@ -121,7 +127,8 @@ async fn stop_background(mut tasks: Vec<BackgroundTask>) -> bool {
 }
 
 /// The end of serving, after the HTTP server stopped: first the loops, then the deliveries and
-/// acknowledgements of every aggregate. What did not end in time goes into `report`.
+/// acknowledgements of every aggregate. What did not end in time goes into `report`, and so does a
+/// panic, for example in a store of the application: the shutdown hooks still have to run.
 pub(crate) async fn drain(
     background: Vec<BackgroundTask>,
     runtimes: &[BuiltAggregateRuntime],
@@ -129,7 +136,17 @@ pub(crate) async fn drain(
 ) {
     report.background_timed_out |= stop_background(background).await;
     for runtime in runtimes {
-        let drained = (runtime.drain)().await;
+        let drained = std::panic::AssertUnwindSafe(async { (runtime.drain)().await })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| {
+                let error = format!("the drain panicked: {}", panic_text(panic.as_ref()));
+                warn!(aggregate_type = runtime.aggregate_type, "{error}");
+                AggregateDrain {
+                    deliveries_timed_out: false,
+                    flush_error: Some(error),
+                }
+            });
         let aggregate_type = runtime.aggregate_type.to_string();
         if let Some(error) = drained.flush_error {
             let failure = FlushFailure::new(aggregate_type.clone(), error);
@@ -217,7 +234,15 @@ impl BuiltAggregateRuntime {
                             "after-response deliveries still running at shutdown"
                         );
                     }
-                    let flushed = bus.flush_publications().await;
+                    let flushed =
+                        tokio::time::timeout(FLUSH_SHUTDOWN_TIMEOUT, bus.flush_publications())
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(EventStoreError::database(format!(
+                                    "not saved within {} seconds",
+                                    FLUSH_SHUTDOWN_TIMEOUT.as_secs()
+                                )))
+                            });
                     if let Err(error) = &flushed {
                         warn!(aggregate_type = A::aggregate_type(), %error,
                             "publication acknowledgements not flushed at shutdown; they will be redelivered");
@@ -287,7 +312,8 @@ pub(crate) async fn sync_projections(
     engine: &ProjectionEngine,
     forced: &ForcedRebuild,
 ) -> io::Result<Vec<SyncFailure>> {
-    let report = engine.sync_all_with(forced).await.map_err(|error| {
+    // Also in an activation, which accepts writes only after it.
+    let report = engine.sync_while_refusing(forced).await.map_err(|error| {
         io::Error::other(format!(
             "projection sync failed at startup for aggregate {aggregate_type}: {error}"
         ))
@@ -428,7 +454,6 @@ pub(crate) fn start_projection_catch_up(
     engine: Arc<ProjectionEngine>,
     every: StdDuration,
 ) -> BackgroundTask {
-    use futures::FutureExt;
     info!(
         aggregate_type,
         every_secs = every.as_secs_f64(),

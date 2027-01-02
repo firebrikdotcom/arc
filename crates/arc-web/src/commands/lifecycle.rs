@@ -263,15 +263,28 @@ struct Lifecycle {
     shutdown_hooks: Vec<ShutdownHook>,
     /// Whether the shutdown hooks run: a startup hook may have taken something, or there is none.
     shutdown_due: bool,
-    /// Whether a signal ended the serving phase.
-    stopped_by_signal: bool,
+    /// The HTTP server while it runs.
+    server: Option<Server>,
     report: ShutdownReport,
 }
 
 impl Drop for Lifecycle {
-    /// Also when the `serve` future is dropped.
+    /// When the `serve` future is dropped while it serves, close the port: Actix would go on
+    /// serving on its own threads, but it stops only while its future is polled.
     fn drop(&mut self) {
-        self.control.enter(ServerState::Stopped);
+        if let (Some(server), Ok(runtime)) =
+            (self.server.take(), tokio::runtime::Handle::try_current())
+        {
+            self.control.enter(ServerState::Stopping);
+            let control = self.control.clone();
+            drop(server.handle().stop(false));
+            runtime.spawn(async move {
+                let _ = server.await;
+                control.enter(ServerState::Stopped);
+            });
+        } else {
+            self.control.enter(ServerState::Stopped);
+        }
     }
 }
 
@@ -288,7 +301,7 @@ impl Lifecycle {
             was_active: false,
             shutdown_hooks: Vec::new(),
             shutdown_due: hooks.startup.is_empty(),
-            stopped_by_signal: false,
+            server: None,
             report: ShutdownReport::new(),
         }
     }
@@ -305,13 +318,13 @@ impl Lifecycle {
         for hook in std::mem::take(&mut app.hooks.startup) {
             match control.unless_stopped(run_hook("startup", hook)).await {
                 Some(done) => done?,
-                None => return Ok(()),
+                None => return self.cancelled(),
             }
             self.shutdown_due = true;
         }
         match control.unless_stopped(check_plugins(&app.plugins)).await {
             Some(checked) => checked?,
-            None => return Ok(()),
+            None => return self.cancelled(),
         }
         if self.hooked {
             crate::check_database_file(&settings.aggregates.database)?;
@@ -324,8 +337,7 @@ impl Lifecycle {
         let built = control.unless_stopped(self.build(&mut app, settings)).await;
         // A stop that came while the last step finished counts too: no port is opened then.
         let (Some(built), None) = (built, control.stop_requested()) else {
-            self.report.work_cut_off = true;
-            return Ok(());
+            return self.cancelled();
         };
         let (server, addresses) = self.bind(&app, http, built?, address)?;
         if self.activator.is_some() {
@@ -336,7 +348,14 @@ impl Lifecycle {
         let failures = std::mem::take(&mut self.sync_failures);
         let ready = Ready::new(addresses, &control, failures);
         let ready = run_ready_hooks(app.hooks.ready, ready);
-        self.serve(server, ready, app.activations).await
+        self.server = Some(server);
+        self.serve(ready, app.activations).await
+    }
+
+    /// The end of a start that a stop cut off.
+    fn cancelled(&mut self) -> io::Result<()> {
+        self.report.work_cut_off = true;
+        Ok(())
     }
 
     /// Start the background loops and accept writes: in one go, so that nothing is half done.
@@ -354,7 +373,6 @@ impl Lifecycle {
     /// activate it when somebody asks for that.
     async fn serve(
         &mut self,
-        mut server: Server,
         ready: impl Future<Output = io::Result<()>>,
         mut activations: Activations,
     ) -> io::Result<()> {
@@ -368,7 +386,8 @@ impl Lifecycle {
                 biased;
                 stop = self.control.stopped() => break stop,
                 // The first poll starts the workers, before the ready hook runs.
-                ended = &mut server => {
+                ended = self.server.as_mut().expect("serving") => {
+                    self.server = None;
                     self.report.work_cut_off |= activating.is_some();
                     return ended;
                 }
@@ -413,11 +432,12 @@ impl Lifecycle {
         self.report.work_cut_off |= activating.is_some();
         drop((ready, activating, waiting, activations));
         self.control.enter(ServerState::Stopping);
-        self.stopped_by_signal = stop != StopKind::Handle;
         let asked = std::time::Instant::now();
         let graceful = stop != StopKind::Forced;
+        let server = self.server.as_mut().expect("serving");
         drop(server.handle().stop(graceful));
         let ended = server.await;
+        self.server = None;
         // Actix does not say whether it cut a request off.
         self.report.work_cut_off |= !graceful || asked.elapsed() >= REQUEST_SHUTDOWN_TIMEOUT;
         outcome.and(ended)
@@ -485,6 +505,13 @@ impl Lifecycle {
     /// drain, then run the shutdown hooks. Returns the error that stopped the server, or else the
     /// first one of a hook.
     async fn finish(mut self, served: std::thread::Result<io::Result<()>>) -> io::Result<()> {
+        // Only after a panic while it served.
+        if let Some(server) = self.server.take() {
+            self.report.work_cut_off = true;
+            drop(server.handle().stop(false));
+            // It can be what panicked, and then it does so again.
+            let _ = AssertUnwindSafe(server).catch_unwind().await;
+        }
         self.drain().await;
         let mut hooks = Ok(());
         if self.shutdown_due {
@@ -495,7 +522,12 @@ impl Lifecycle {
         }
         self.control.enter(ServerState::Stopped);
         // Last, because this can end the process: Actix does the same when it handles the signals.
-        if self.stopped_by_signal {
+        // Also for a signal during the start: later ones do nothing any more, so a process that
+        // waits in `System::run` would never end.
+        if matches!(
+            self.control.stop_requested(),
+            Some(StopKind::Graceful | StopKind::Forced)
+        ) {
             if let Some(system) = System::try_current() {
                 system.stop();
             }
@@ -683,7 +715,14 @@ mod tests {
     struct Store {
         inner: InMemoryEventStore,
         journal: Journal,
-        flush_fails: bool,
+        flush: Flush,
+    }
+    #[derive(Clone, Copy)]
+    enum Flush {
+        Succeeds,
+        Fails,
+        Hangs,
+        Panics,
     }
     #[async_trait]
     impl EventStore for Store {
@@ -716,10 +755,12 @@ mod tests {
         }
         async fn flush_publications(&self) -> EventStoreResult<()> {
             self.journal.add("flush");
-            if self.flush_fails {
-                return Err(EventStoreError::database("the disk is full"));
+            match self.flush {
+                Flush::Succeeds => Ok(()),
+                Flush::Fails => Err(EventStoreError::database("the disk is full")),
+                Flush::Hangs => std::future::pending().await,
+                Flush::Panics => panic!("a bug in the store"),
             }
-            Ok(())
         }
     }
 
@@ -754,7 +795,7 @@ mod tests {
     fn serving(
         journal: &Journal,
         bus: impl EventBus + 'static,
-        flush_fails: bool,
+        flush: Flush,
     ) -> (
         Lifecycle,
         Arc<CommandBus<Item>>,
@@ -763,7 +804,7 @@ mod tests {
         let store = Store {
             inner: InMemoryEventStore::new(),
             journal: journal.clone(),
-            flush_fails,
+            flush,
         };
         let bus = Arc::new(
             CommandBus::<Item>::new(Box::new(store), Box::new(bus))
@@ -793,7 +834,7 @@ mod tests {
     async fn drain_waits_for_a_running_relay_pass_before_the_flush() {
         let journal = Journal::default();
         let bus = HeldBus::new();
-        let (mut server, _, report) = serving(&journal, bus.clone(), false);
+        let (mut server, _, report) = serving(&journal, bus.clone(), Flush::Succeeds);
         server.background = server.runtimes[0].start_background(None);
         bus.entered.acquire().await.unwrap().forget();
         let mut finish = Box::pin(server.finish(Ok(Ok(()))));
@@ -812,7 +853,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn drain_reports_a_pass_that_does_not_end() {
         let journal = Journal::default();
-        let (mut server, _, report) = serving(&journal, InProcessEventBus::new(), false);
+        let (mut server, _, report) = serving(&journal, InProcessEventBus::new(), Flush::Succeeds);
         let started = Arc::new(Semaphore::new(0));
         let pass = started.clone();
         let interval = tokio::time::interval(StdDuration::from_secs(1));
@@ -836,7 +877,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn report_names_timed_out_deliveries_and_failed_flushes() {
         let journal = Journal::default();
-        let (server, bus, report) = serving(&journal, HeldBus::new(), true);
+        let (server, bus, report) = serving(&journal, HeldBus::new(), Flush::Fails);
         bus.dispatch(Create, CommandContext::for_actor("test"))
             .await
             .unwrap();
@@ -854,10 +895,36 @@ mod tests {
         assert!(!report.is_clean());
     }
 
+    /// A store that hangs, or has a bug, keeps neither the other aggregates nor the hooks from
+    /// their turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_hangs_or_panics_is_reported_and_the_hook_runs() {
+        for (flush, seconds, text) in [
+            (Flush::Hangs, 10, "not saved within 10 seconds"),
+            (Flush::Panics, 0, "panicked: a bug in the store"),
+        ] {
+            let journal = Journal::default();
+            let (mut server, _, report) = serving(&journal, InProcessEventBus::new(), flush);
+            let (mut other, _, _) = serving(&journal, InProcessEventBus::new(), Flush::Succeeds);
+            server.runtimes.append(&mut other.runtimes);
+            let asked = tokio::time::Instant::now();
+            server.finish(Ok(Ok(()))).await.unwrap();
+            assert_eq!(asked.elapsed().as_secs(), seconds);
+            assert_eq!(journal.entries(), ["flush", "flush", "hook"]);
+            let report = report.recv().unwrap();
+            let [failure] = &report.flush_failures[..] else {
+                panic!("{report:?}");
+            };
+            assert_eq!(failure.aggregate_type, "Item");
+            assert!(failure.error.contains(text), "{failure:?}");
+            assert!(!report.is_clean());
+        }
+    }
+
     #[tokio::test]
     async fn shutdown_hook_runs_after_a_server_error() {
         let journal = Journal::default();
-        let (server, _, _report) = serving(&journal, InProcessEventBus::new(), false);
+        let (server, _, _report) = serving(&journal, InProcessEventBus::new(), Flush::Succeeds);
         let control = server.control.clone();
         let error = server
             .finish(Ok(Err(io::Error::other("accept failed"))))
@@ -874,7 +941,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_hook_runs_after_a_panic_which_goes_on() {
         let journal = Journal::default();
-        let (server, _, _report) = serving(&journal, InProcessEventBus::new(), false);
+        let (server, _, _report) = serving(&journal, InProcessEventBus::new(), Flush::Succeeds);
         let finished = AssertUnwindSafe(server.finish(Err(Box::new("a bug"))))
             .catch_unwind()
             .await;
