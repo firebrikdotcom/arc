@@ -1,6 +1,6 @@
 //! Plain data the components render: fields, metrics, breadcrumbs and rail items.
 
-use rune::{Autofill, SecretInput, TextEdit};
+use rune::{Autofill, EnterKeyHint, SecretInput, TextEdit};
 
 /// Input type of a plain [`FieldSpec`] (`type="text"`, `"email"`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +52,9 @@ pub struct FieldSpec<'a> {
     pub help: Option<&'a str>,
     pub disabled: bool,
     pub required: bool,
+    /// The label of a virtual keyboard's Enter key (`enterkeyhint`), such as `Next` or `Go`.
+    /// `None` leaves the platform default. Hardware keyboards ignore it.
+    pub enter_key: Option<EnterKeyHint>,
 }
 
 impl<'a> FieldSpec<'a> {
@@ -80,6 +83,7 @@ impl<'a> FieldSpec<'a> {
             help: None,
             disabled: false,
             required: true,
+            enter_key: None,
         }
     }
 
@@ -105,6 +109,11 @@ impl<'a> FieldSpec<'a> {
 
     pub fn required(mut self, required: bool) -> Self {
         self.required = required;
+        self
+    }
+
+    pub fn enter_key(mut self, hint: EnterKeyHint) -> Self {
+        self.enter_key = Some(hint);
         self
     }
 }

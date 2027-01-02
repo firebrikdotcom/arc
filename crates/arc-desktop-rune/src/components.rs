@@ -14,8 +14,8 @@
 //!   states, tables, grids, page heads, brands) take an explicit element key.
 
 use rune::{
-    Align, Autofill, Current, El, GridTrack, LiveRegion, SecretInput, TextDecoration, TextEdit, Tx,
-    col, el, row, secret_input, text, text_input,
+    Align, Autofill, Current, El, GridTrack, InputMode, LiveRegion, SecretInput, TextDecoration,
+    TextEdit, Tx, col, el, row, secret_input, text, text_input,
 };
 
 use crate::data::{Crumb, FieldKind, FieldSpec, FieldValue, Metric};
@@ -174,6 +174,8 @@ pub fn button_state<S: 'static>(
         .items_center()
         .px(pad::BUTTON_X + stroke::BORDER)
         .py(pad::BUTTON_Y + stroke::BORDER)
+        .min_h(ui.min_target)
+        .min_w(ui.min_target)
         .border(stroke::BORDER, p.border);
     if disabled {
         return b
@@ -223,13 +225,14 @@ pub fn text_link<S: 'static>(
     label: &str,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    hit_target(
+    hit_target_min(
         text(label.to_string())
             .font(type_::TEXT_LINKS)
             .color(ui.p.ink)
             .text_decoration(TextDecoration::underline(0..label.len()))
             .a11y_hidden(),
         type_::TEXT_LINKS.line_height,
+        ui.min_target,
     )
     .key(key.into())
     .role("link")
@@ -238,16 +241,23 @@ pub fn text_link<S: 'static>(
     .on_press(on_press)
 }
 
-/// The minimum pointer target (WCAG 2.5.8): 24 x 24 pt.
+/// The desktop floor for a pointer target (WCAG 2.5.8): 24 x 24 pt, used by [`hit_target`].
+/// The builders read the frame's value, [`Ui::min_target`], which touch apps raise (see
+/// `arc_mobile_rune::touch::MIN_TARGET`: 48 pt on Android, 44 pt on iOS).
 pub const MIN_TARGET: f32 = size::MIN_TARGET;
 
 /// Wraps inline text of line height `line` in a box at least [`MIN_TARGET`] tall and wide,
 /// centred, with negative vertical margins so the text keeps its place in the flow.
 pub fn hit_target(content: El, line: f32) -> El {
-    let bleed = ((MIN_TARGET - line) / 2.0).max(0.0);
+    hit_target_min(content, line, MIN_TARGET)
+}
+
+/// [`hit_target`] with an explicit minimum side (the builders pass [`Ui::min_target`]).
+pub fn hit_target_min(content: El, line: f32, min: f32) -> El {
+    let bleed = ((min - line) / 2.0).max(0.0);
     row()
-        .min_h(MIN_TARGET)
-        .min_w(MIN_TARGET)
+        .min_h(min)
+        .min_w(min)
         .my(-bleed)
         .items_center()
         .justify_center()
@@ -266,7 +276,8 @@ fn field_input(ui: &Ui, spec: &FieldSpec<'_>) -> El {
         FieldValue::Text(edit, kind) => {
             let input = text_input(edit, type_::BODY).single_line();
             match kind {
-                FieldKind::Email => input.autofill(Autofill::Email),
+                // `inputmode="email"`: the email keyboard, no autocapitalize or autocorrect.
+                FieldKind::Email => input.autofill(Autofill::Email).input_mode(InputMode::Email),
                 FieldKind::Text => input,
             }
         }
@@ -283,8 +294,12 @@ fn field_input(ui: &Ui, spec: &FieldSpec<'_>) -> El {
         .border(stroke::BORDER, if invalid { p.error } else { p.border })
         .color(if spec.disabled { p.ink_muted } else { p.ink })
         .caret_color(p.ink)
+        .min_h(ui.min_target)
         .invalid(invalid)
         .required(spec.required);
+    if let Some(hint) = spec.enter_key {
+        input = input.enter_key_hint(hint);
+    }
     if !spec.placeholder.is_empty() {
         input = input.placeholder(spec.placeholder.to_string(), p.ink_muted);
     }
@@ -517,9 +532,10 @@ pub fn toast<S: 'static>(
                 .a11y_hidden(),
         )
         .child(press(
-            hit_target(
+            hit_target_min(
                 upper("Dismiss", type_::BUTTON, p.ink).a11y_hidden(),
                 type_::BUTTON.line_height,
+                ui.min_target,
             )
             .key(dismiss_key)
             .role("button")
@@ -714,17 +730,26 @@ pub fn breadcrumbs<S: 'static, R: Clone + 'static>(
             Some(route) => {
                 let route = route.clone();
                 let go = go.clone();
-                hit_target(
+                let target = hit_target_min(
                     upper(c.label.clone(), type_::CRUMB, p.ink_muted)
                         .text_decoration(TextDecoration::underline(0..c.label.len()))
                         .a11y_hidden(),
                     type_::CRUMB.line_height,
-                )
-                .key(c.key.clone())
-                .role("link")
-                .label(c.label.clone())
-                .focusable(true)
-                .on_press(move |s: &mut S| go(s, route.clone()))
+                    ui.min_target,
+                );
+                // The first crumb starts at the content edge even when its target is wider than
+                // its text (touch screens); on desktop the text is wider than 24 pt anyway.
+                let target = if i == 0 {
+                    target.justify_start()
+                } else {
+                    target
+                };
+                target
+                    .key(c.key.clone())
+                    .role("link")
+                    .label(c.label.clone())
+                    .focusable(true)
+                    .on_press(move |s: &mut S| go(s, route.clone()))
             }
             None => upper(c.label.clone(), type_::CRUMB, p.ink)
                 .key(c.key.clone())
@@ -834,12 +859,14 @@ pub fn filter_bar<S: 'static>(
 ) -> El {
     let p = ui.p;
     let stacked = ui.width <= size::FILTER_STACK;
+    // Never below the frame's touch target (equal to `FILTER_H` on desktop).
+    let filter_h = size::FILTER_H.max(ui.min_target);
     let submit = on_apply.clone();
     let mut input = text_input(edit, type_::BODY)
         .single_line()
         .key("filter-input")
         .label(label.to_string())
-        .h(size::FILTER_H)
+        .h(filter_h)
         .px(pad::FILTER_INPUT_X + stroke::BORDER)
         .fill(p.raised)
         .border(stroke::BORDER, p.border)
@@ -853,8 +880,8 @@ pub fn filter_bar<S: 'static>(
         input.w(size::FILTER_INPUT_MAX_W).shrink()
     };
     // `.filter-bar .button { height: 2.7rem }` overrides the button's padding-derived height.
-    let apply = button(ui, "filter-apply", "Apply", Variant::Primary, on_apply).h(size::FILTER_H);
-    let clear = button(ui, "filter-clear", "Clear", Variant::Default, on_clear).h(size::FILTER_H);
+    let apply = button(ui, "filter-apply", "Apply", Variant::Primary, on_apply).h(filter_h);
+    let clear = button(ui, "filter-clear", "Clear", Variant::Default, on_clear).h(filter_h);
     let base = if stacked {
         col().items_stretch()
     } else {

@@ -46,6 +46,7 @@ pub fn rail<S: 'static, R: Clone + PartialEq + 'static>(
             .items_center()
             .gap(gap::RAIL_LINK)
             .padding(pad::RAIL_LINK + stroke::HAIR)
+            .min_h(ui.min_target)
             .border(stroke::HAIR, if active { p.primary } else { p.ink })
             .hover_border(p.primary)
             .hover_group()
@@ -57,6 +58,7 @@ pub fn rail<S: 'static, R: Clone + PartialEq + 'static>(
         if collapsed {
             link.justify_center()
                 .px(pad::RAIL_LINK_COLLAPSED_X + stroke::HAIR)
+                .min_w(ui.min_target)
                 .help(item.label.clone())
         } else {
             link.child(
@@ -90,7 +92,7 @@ pub fn rail<S: 'static, R: Clone + PartialEq + 'static>(
         };
         r = r
             .w(if collapsed {
-                size::RAIL_COLLAPSED_W
+                collapsed_rail_w(ui)
             } else {
                 size::RAIL_W
             })
@@ -111,7 +113,14 @@ pub fn rail<S: 'static, R: Clone + PartialEq + 'static>(
     r
 }
 
-/// `.rail-toggle`: the 36 pt collapse button (wide windows only; `None` otherwise).
+/// The collapsed rail's width: 72 pt, or wider when [`Ui::min_target`] plus the rail's padding
+/// and border would not fit (touch screens). Always 72 pt on desktop.
+pub fn collapsed_rail_w(ui: &Ui) -> f32 {
+    size::RAIL_COLLAPSED_W.max(ui.min_target + 2.0 * pad::RAIL_COLLAPSED_X + stroke::BORDER)
+}
+
+/// `.rail-toggle`: the 36 pt collapse button, or [`Ui::min_target`] if that is larger (wide
+/// windows only; `None` otherwise).
 pub fn rail_toggle<S: 'static>(
     ui: &Ui,
     collapsed: bool,
@@ -131,7 +140,10 @@ pub fn rail_toggle<S: 'static>(
             })
             .expanded(!collapsed)
             .focusable(true)
-            .size(size::RAIL_TOGGLE, size::RAIL_TOGGLE)
+            .size(
+                size::RAIL_TOGGLE.max(ui.min_target),
+                size::RAIL_TOGGLE.max(ui.min_target),
+            )
             .fill(p.raised)
             .hover(p.white)
             .border(stroke::BORDER, p.border)
@@ -188,6 +200,13 @@ pub fn workspace(ui: &Ui, children: Vec<El>) -> El {
     }
 }
 
+/// The compact (850 pt and below) workbench column: the rail stacked above the topbar and the
+/// workspace, without a scroll viewport. [`workbench_shell`] scrolls it; a mobile shell can
+/// wrap it in its own scroll with safe-area padding.
+pub fn stacked_body(rail: El, topbar: El, workspace: El) -> El {
+    col().w_full().child(rail).child(topbar).child(workspace)
+}
+
 /// `.workbench`: the whole signed-in frame.
 pub fn workbench_shell(ui: &Ui, rail: El, topbar: El, workspace: El) -> El {
     let root = col().key("workbench").w_full().h_full().fill(ui.p.canvas);
@@ -212,9 +231,7 @@ pub fn workbench_shell(ui: &Ui, rail: El, topbar: El, workspace: El) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(rail)
-                .child(topbar)
-                .child(workspace),
+                .child(stacked_body(rail, topbar, workspace)),
         )
     }
 }
@@ -231,6 +248,18 @@ pub fn focused_shadow(bp: Breakpoint) -> f32 {
 /// `.focused-shell` + `.focused-panel`: a centred column (at most 608 pt) with the brand, a
 /// bordered panel with the hard 5 pt shadow (3 pt when narrow) and a build mark below.
 pub fn focused_shell(ui: &Ui, brand: El, panel_children: Vec<El>, build_mark: El) -> El {
+    col()
+        .key("focused-scroll")
+        .w_full()
+        .h_full()
+        .fill(ui.p.canvas)
+        .scroll(ScrollSpec::default())
+        .child(focused_body(ui, brand, panel_children, build_mark))
+}
+
+/// The content of [`focused_shell`] without its full-window scroll viewport, for a shell that
+/// scrolls it itself (for example inside a phone's safe area).
+pub fn focused_body(ui: &Ui, brand: El, panel_children: Vec<El>, build_mark: El) -> El {
     let p = ui.p;
     let width = size::FOCUSED_MAX_W.min((ui.width - size::FOCUSED_GUTTER).max(0.0));
     let offset = focused_shadow(ui.bp);
@@ -243,27 +272,19 @@ pub fn focused_shell(ui: &Ui, brand: El, panel_children: Vec<El>, build_mark: El
         .box_shadow(ui.hard_shadow(offset))
         .children(panel_children);
     let pad = focused_shell_pad(ui.height);
-    col()
-        .key("focused-scroll")
-        .w_full()
-        .h_full()
-        .fill(p.canvas)
-        .scroll(ScrollSpec::default())
-        .child(
-            row().w_full().justify_center().child(
-                col()
-                    .key("focused-shell")
-                    .role("main")
-                    .w(width)
-                    .pt(pad)
-                    // Leave room for the hard shadow inside the scroll viewport's clip.
-                    .pb(pad + shadow::HARD)
-                    .items_start()
-                    .child(brand)
-                    .child(panel)
-                    .child(build_mark),
-            ),
-        )
+    row().w_full().justify_center().child(
+        col()
+            .key("focused-shell")
+            .role("main")
+            .w(width)
+            .pt(pad)
+            // Leave room for the hard shadow inside the scroll viewport's clip.
+            .pb(pad + shadow::HARD)
+            .items_start()
+            .child(brand)
+            .child(panel)
+            .child(build_mark),
+    )
 }
 
 #[cfg(test)]
@@ -286,6 +307,15 @@ mod tests {
         .strict_keys(true);
         rt.frame(0.0);
         assert!(rt.duplicate_keys().is_empty());
+    }
+
+    #[test]
+    fn the_collapsed_rail_is_72_on_desktop_and_fits_a_touch_target() {
+        let desktop = Ui::sized(1280.0, 800.0);
+        assert_eq!(collapsed_rail_w(&desktop), size::RAIL_COLLAPSED_W);
+        let touch = desktop.with_min_target(48.0);
+        let inner = collapsed_rail_w(&touch) - 2.0 * pad::RAIL_COLLAPSED_X - stroke::BORDER;
+        assert!(inner >= 48.0, "collapsed rail content {inner} < 48");
     }
 
     #[test]
