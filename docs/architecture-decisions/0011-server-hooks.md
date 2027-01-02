@@ -167,6 +167,8 @@ The four open points of #62:
   - Invalid settings of the stores are `InvalidInput` instead of `Other`, and other store errors keep the
     kind of their cause. When two things are wrong, another one can be reported first.
   - A last flush that hangs is given up after ten seconds.
+  - On PostgreSQL with `EVENT_BUS=nats`, a flush that takes longer than 30 seconds is given up and
+    tried again, with `the publication flush got no answer within 30s` in the log.
   - Dropping the `serve` future closes the port.
 - A stop can take up to ten seconds longer when a relay or catch-up pass hangs.
 - With hooks, a process that ignores cancellation (blocking code in an async hook) also delays signals.

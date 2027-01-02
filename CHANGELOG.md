@@ -215,6 +215,8 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
   before, the relay still ran during that. The relay and the periodic catch-up start when the port is
   open, so a start that fails publishes nothing. An invalid setting of the stores is an `InvalidInput`
   error of `serve` (before: `Other`), and other store errors keep the kind of their cause.
+  On PostgreSQL with `EVENT_BUS=nats`, a save of publication acknowledgements that takes longer than
+  30 seconds is given up and tried again, with `the publication flush got no answer within 30s` in the log.
 - **Breaking, `arc-laravel` 0.14: it requires Laravel for Rust 0.7.0** (`laravel-rust = "=0.7.0"`) and
   no longer runs on 0.4.0. Arc's tables and existing settings do not change. After a lost
   connection Laravel now runs a query outside a transaction once more, writes included: Arc's events

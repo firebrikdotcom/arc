@@ -346,6 +346,9 @@ stay the same:
   acknowledgements are saved. A stop can take up to ten seconds longer when one of them hangs.
 - Saving the last acknowledgements is given up after ten seconds for each aggregate, with a warning. Their
   events may be delivered again.
+- On PostgreSQL with `EVENT_BUS=nats`, a save of acknowledgements that takes longer than 30 seconds, also
+  while the server runs, is given up and tried again. The log then has a warning with
+  `the publication flush got no answer within 30s`.
 - Dropping the future of `serve` closes the port. Before, Actix went on serving.
 - At startup, the relay and the periodic catch-up start when the port is open, no longer while the
   other aggregates are still being prepared. A start that fails publishes nothing.

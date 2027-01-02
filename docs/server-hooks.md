@@ -64,11 +64,19 @@ before, and a signal during the start ends the process at once.
 ## Hold a lock while the server runs
 
 This application takes a PostgreSQL advisory lock before Arc opens anything, stops when it loses the
-lock, and gives it back at the very end. The PostgreSQL examples in this guide need `sqlx` 0.9 in your own
-`Cargo.toml`, with the features `postgres` and `runtime-tokio`:
+lock, and gives it back at the very end. The examples in this guide need `tokio` in the `[dependencies]` of
+your own `Cargo.toml` (a generated application has it only under `[dev-dependencies]`), and the PostgreSQL
+ones also `sqlx` 0.9 and the `postgres` feature of `arc-web`:
+
+```toml
+sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+```
+
+They also use `actix-web`, `arc-core`, `async-trait` and `tracing`, which a generated application has.
 
 ```rust
-use arc_web::ServerHandle;
+use arc_web::{ArcApp, ServerHandle};
 use sqlx::{Connection, PgConnection};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -203,6 +211,12 @@ The same applies to a failed activation in [standby](#hand-over-without-stopping
 your platform waits for the new copy to be ready before it stops the old one, both wait for ever: use
 [standby](#hand-over-without-stopping-reads) then.
 
+**The first deploy with the lock, and a rollback.** A version from before the lock does not take it, so a
+new copy gets the lock at once while the old one still writes. Such a version has no write guard either, so
+the database does not refuse its writes. Stop **every** old copy before you start the first version with the
+lock or the [write guard](#only-one-writer-for-certain), also with standby. Do the same the other way round
+when you go back to a version without them.
+
 ### When `on_shutdown` runs
 
 It runs on every return of `serve` after at least one startup hook succeeded, or after step 1 when
@@ -290,6 +304,10 @@ INSERT INTO writer VALUES (0);
 ```rust
 use arc_core::event_store::{EventStoreError, EventStoreResult};
 use arc_web::{build_stores_with, helpers::config::DatabaseDriver, StoreOptions, WriteGuard};
+use std::sync::{
+    atomic::{AtomicI64, Ordering},
+    Arc,
+};
 
 /// The number that this copy got when it became the writer, and -1 before that.
 struct Epoch(Arc<AtomicI64>);
@@ -396,6 +414,10 @@ and `take_lock`, `hold` and `next_epoch` are the functions above.
 
 The deploy order is now the other way round: start the new copy, wait until it is ready, then stop the
 old one. Between the two, commands are refused for a moment, and reads are not.
+
+This works only when the old copy takes the lock too. For the first deploy with the lock or the guard, and
+for a rollback to a version without them, stop every old copy first: see
+[Deploy order](#hold-a-lock-while-the-server-runs).
 
 ### What standby does not do
 
