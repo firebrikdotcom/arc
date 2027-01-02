@@ -39,7 +39,7 @@ The [CI workflow](https://github.com/firebrikdotcom/arc/actions/workflows/ci.yml
 [Security workflow](https://github.com/firebrikdotcom/arc/actions/workflows/security.yml)
 run these checks:
 
-- Debug/release builds on Linux, macOS and Windows with stable and nightly Rust; tests on Linux with stable Rust.
+- Debug/release builds on Linux and Windows with stable and nightly Rust; tests on Linux with stable Rust.
 - Formatting and Clippy with warnings denied.
 - Browser authentication, CRUD, bounded-collection and durable-audit regressions.
 - Rust and npm dependency audits, secrets scanning, CodeQL and Semgrep.
@@ -177,6 +177,7 @@ Run `make help` for the complete command list.
 - `arc-app`: application-owned domains, routes, templates, validation, and migrations
 - `arc-laravel`: Arc's event store and event bus inside a Laravel for Rust application ([guide](docs/laravel.md))
 - `arc-desktop-rune` (preview, own workspace, not in the main build): the Workbench design system for the Rune native UI framework; see [docs/desktop-rune.md](docs/desktop-rune.md)
+- `arc-mobile-rune` (preview, own workspace, not in the main build): the Workbench on Android and iOS with Rune, over `arc-desktop-rune`; see [docs/mobile-rune.md](docs/mobile-rune.md)
 
 Benthos is the only durable distributed event router. It consumes `events.>` and delivers to HTTP or NATS handlers; it never writes Arc databases directly.
 

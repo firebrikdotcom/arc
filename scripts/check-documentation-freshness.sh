@@ -37,7 +37,7 @@ forbid "NATS publishing and Benthos (Redpanda Connect) event routing are still b
 forbid "The remaining routing integration test should publish" docs "obsolete routing test claim"
 
 # Arc has no device sync: the pages a mobile developer reads first must say so.
-for page in README.md docs/android.md docs/ffi.md crates/arc-ffi/README.md; do
+for page in README.md docs/android.md docs/ffi.md crates/arc-ffi/README.md docs/mobile-rune.md; do
   require "does not sync" "$page" "storage is local to the device"
 done
 
