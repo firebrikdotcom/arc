@@ -15,99 +15,142 @@ fn invalid(message: &str) -> io::Error {
 pub async fn build_access_logger(
     get: impl Fn(&str) -> Option<String>,
 ) -> io::Result<Arc<dyn AccessLogger>> {
-    let boolean = |key: &str| match get(key).as_deref() {
-        None | Some("false") => Ok(false),
-        Some("true") => Ok(true),
-        _ => Err(invalid(&format!("{key} must be true or false"))),
-    };
-    // What the durable drivers have in common.
-    let durable = || {
-        let timeout_ms = get("ACCESS_LOG_BUSY_TIMEOUT_MS")
-            .unwrap_or_else(|| "1000".into())
-            .parse::<u32>()
-            .ok()
-            .filter(|ms| (1..=30_000).contains(ms))
-            .ok_or_else(|| invalid("ACCESS_LOG_BUSY_TIMEOUT_MS must be 1..=30000"))?;
-        let privacy = AccessLogPrivacy {
-            include_source_ip: boolean("ACCESS_LOG_INCLUDE_SOURCE_IP")?,
-            include_user_agent: boolean("ACCESS_LOG_INCLUDE_USER_AGENT")?,
+    AccessLogSettings::read(get)?.open().await
+}
+
+/// The valid `ACCESS_LOG_*` settings. Reading them opens nothing.
+pub(crate) enum AccessLogSettings {
+    Noop,
+    Sqlite {
+        path: PathBuf,
+        privacy: AccessLogPrivacy,
+        timeout_ms: u32,
+    },
+    #[cfg(feature = "postgres")]
+    Postgres {
+        url: String,
+        privacy: AccessLogPrivacy,
+        timeout_ms: u32,
+    },
+}
+
+impl AccessLogSettings {
+    pub(crate) fn read(get: impl Fn(&str) -> Option<String>) -> io::Result<Self> {
+        let boolean = |key: &str| match get(key).as_deref() {
+            None | Some("false") => Ok(false),
+            Some("true") => Ok(true),
+            _ => Err(invalid(&format!("{key} must be true or false"))),
         };
-        Ok::<_, io::Error>((privacy, timeout_ms))
-    };
-    let required = boolean("ACCESS_LOG_REQUIRED")?;
-    match get("ACCESS_LOG_DRIVER").as_deref().unwrap_or("noop") {
-        "noop" if required => Err(invalid(
-            "ACCESS_LOG_REQUIRED=true needs ACCESS_LOG_DRIVER=sqlite or postgres",
-        )),
-        "noop" => {
-            tracing::warn!("access logging disabled: instrumented reads are not persisted");
-            Ok(Arc::new(NoOpAccessLogger))
+        // What the durable drivers have in common.
+        let durable = || {
+            let timeout_ms = get("ACCESS_LOG_BUSY_TIMEOUT_MS")
+                .unwrap_or_else(|| "1000".into())
+                .parse::<u32>()
+                .ok()
+                .filter(|ms| (1..=30_000).contains(ms))
+                .ok_or_else(|| invalid("ACCESS_LOG_BUSY_TIMEOUT_MS must be 1..=30000"))?;
+            let privacy = AccessLogPrivacy {
+                include_source_ip: boolean("ACCESS_LOG_INCLUDE_SOURCE_IP")?,
+                include_user_agent: boolean("ACCESS_LOG_INCLUDE_USER_AGENT")?,
+            };
+            Ok::<_, io::Error>((privacy, timeout_ms))
+        };
+        let required = boolean("ACCESS_LOG_REQUIRED")?;
+        match get("ACCESS_LOG_DRIVER").as_deref().unwrap_or("noop") {
+            "noop" if required => Err(invalid(
+                "ACCESS_LOG_REQUIRED=true needs ACCESS_LOG_DRIVER=sqlite or postgres",
+            )),
+            "noop" => Ok(Self::Noop),
+            "sqlite" => {
+                let path = PathBuf::from(
+                    get("ACCESS_LOG_SQLITE_PATH")
+                        .ok_or_else(|| invalid("ACCESS_LOG_SQLITE_PATH is not set"))?,
+                );
+                let (privacy, timeout_ms) = durable()?;
+                Ok(Self::Sqlite {
+                    path,
+                    privacy,
+                    timeout_ms,
+                })
+            }
+            "postgres" => {
+                let (privacy, timeout_ms) = durable()?;
+                let url = get("DATABASE_URL").unwrap_or_default();
+                Self::postgres(url, privacy, timeout_ms)
+            }
+            _ => Err(invalid(
+                "ACCESS_LOG_DRIVER must be noop, sqlite or postgres",
+            )),
         }
-        "sqlite" => {
-            let path = PathBuf::from(
-                get("ACCESS_LOG_SQLITE_PATH")
-                    .ok_or_else(|| invalid("ACCESS_LOG_SQLITE_PATH is not set"))?,
-            );
-            let (privacy, timeout_ms) = durable()?;
-            let logger = SqliteAccessLogger::open(path, privacy, timeout_ms)
-                .await
-                .map_err(|_| io::Error::other("could not initialize durable access journal"))?;
-            tracing::info!("durable SQLite access logging initialized");
-            Ok(Arc::new(logger))
-        }
-        "postgres" => {
-            let (privacy, timeout_ms) = durable()?;
-            let url = get("DATABASE_URL").unwrap_or_default();
-            postgres_logger(&url, privacy, timeout_ms).await
-        }
-        _ => Err(invalid(
-            "ACCESS_LOG_DRIVER must be noop, sqlite or postgres",
-        )),
     }
-}
 
-/// The logger of `ACCESS_LOG_DRIVER=postgres`, in the application's database.
-#[cfg(feature = "postgres")]
-async fn postgres_logger(
-    url: &str,
-    privacy: AccessLogPrivacy,
-    timeout_ms: u32,
-) -> io::Result<Arc<dyn AccessLogger>> {
-    use crate::helpers::config::{normalize_database_url, DatabaseDriver};
-
-    if !matches!(DatabaseDriver::from_url(url), Ok(DatabaseDriver::Postgres)) {
-        return Err(invalid(
-            "ACCESS_LOG_DRIVER=postgres needs a postgres:// DATABASE_URL",
-        ));
+    /// `ACCESS_LOG_DRIVER=postgres`, in the application's database.
+    #[cfg(feature = "postgres")]
+    fn postgres(url: String, privacy: AccessLogPrivacy, timeout_ms: u32) -> io::Result<Self> {
+        use crate::helpers::config::DatabaseDriver;
+        if !matches!(DatabaseDriver::from_url(&url), Ok(DatabaseDriver::Postgres)) {
+            return Err(invalid(
+                "ACCESS_LOG_DRIVER=postgres needs a postgres:// DATABASE_URL",
+            ));
+        }
+        Ok(Self::Postgres {
+            url,
+            privacy,
+            timeout_ms,
+        })
     }
-    let failed = |error: arc_core::access_log::AccessLogError| {
-        io::Error::other(format!(
-            "could not initialize access logging in the DATABASE_URL database: {error}"
+
+    #[cfg(not(feature = "postgres"))]
+    fn postgres(_url: String, _privacy: AccessLogPrivacy, _timeout_ms: u32) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ACCESS_LOG_DRIVER=postgres, but this binary was built without arc-web's `postgres` \
+             cargo feature",
         ))
-    };
-    let logger = arc_es_postgres::PostgresAccessLogger::open(
-        &normalize_database_url(url),
-        privacy,
-        std::time::Duration::from_millis(u64::from(timeout_ms)),
-    )
-    .await
-    .map_err(failed)?;
-    logger.initialize_schema().await.map_err(failed)?;
-    tracing::info!("PostgreSQL access logging initialized");
-    Ok(Arc::new(logger))
-}
+    }
 
-#[cfg(not(feature = "postgres"))]
-async fn postgres_logger(
-    _url: &str,
-    _privacy: AccessLogPrivacy,
-    _timeout_ms: u32,
-) -> io::Result<Arc<dyn AccessLogger>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "ACCESS_LOG_DRIVER=postgres, but this binary was built without arc-web's `postgres` \
-         cargo feature",
-    ))
+    /// Open the journal, and prepare it where it lives in a database.
+    pub(crate) async fn open(self) -> io::Result<Arc<dyn AccessLogger>> {
+        match self {
+            Self::Noop => {
+                tracing::warn!("access logging disabled: instrumented reads are not persisted");
+                Ok(Arc::new(NoOpAccessLogger))
+            }
+            Self::Sqlite {
+                path,
+                privacy,
+                timeout_ms,
+            } => {
+                let logger = SqliteAccessLogger::open(path, privacy, timeout_ms)
+                    .await
+                    .map_err(|_| io::Error::other("could not initialize durable access journal"))?;
+                tracing::info!("durable SQLite access logging initialized");
+                Ok(Arc::new(logger))
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres {
+                url,
+                privacy,
+                timeout_ms,
+            } => {
+                let failed = |error: arc_core::access_log::AccessLogError| {
+                    io::Error::other(format!(
+                        "could not initialize access logging in the DATABASE_URL database: {error}"
+                    ))
+                };
+                let logger = arc_es_postgres::PostgresAccessLogger::open(
+                    &crate::helpers::config::normalize_database_url(&url),
+                    privacy,
+                    std::time::Duration::from_millis(u64::from(timeout_ms)),
+                )
+                .await
+                .map_err(failed)?;
+                logger.initialize_schema().await.map_err(failed)?;
+                tracing::info!("PostgreSQL access logging initialized");
+                Ok(Arc::new(logger))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

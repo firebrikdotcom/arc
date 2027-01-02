@@ -259,6 +259,8 @@ async fn serve_keeps_running_when_one_aggregate_cannot_be_projected() {
     let _ = std::fs::remove_file(path);
 }
 
+// Without the `nats` feature, `EVENT_BUS=nats` is refused before the database is opened.
+#[cfg(feature = "nats")]
 fn nats_env(url: &str) -> env_guard::EnvGuard {
     env_guard::EnvGuard::new(&[
         ("DATABASE_URL", Some(url)),
@@ -274,6 +276,7 @@ fn nats_env(url: &str) -> env_guard::EnvGuard {
     ])
 }
 
+#[cfg(feature = "nats")]
 async fn serve_until_it_stops(builder: arc_web::ArcAppBuilder) -> std::io::Result<()> {
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -283,6 +286,7 @@ async fn serve_until_it_stops(builder: arc_web::ArcAppBuilder) -> std::io::Resul
     .expect("serve must stop: no NATS server is reachable")
 }
 
+#[cfg(feature = "nats")]
 #[actix_web::test]
 async fn serve_syncs_projections_at_startup_with_the_nats_bus() {
     let _lock = ENV_LOCK.lock().await;
@@ -310,6 +314,7 @@ async fn serve_syncs_projections_at_startup_with_the_nats_bus() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "nats")]
 #[actix_web::test]
 async fn serve_with_the_nats_bus_exits_with_the_missing_migration_named() {
     let _lock = ENV_LOCK.lock().await;

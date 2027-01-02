@@ -1,19 +1,13 @@
 use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
 use crate::helpers::es_stack;
-use crate::helpers::rate_limit;
-use crate::http::middlewares::rate_limit_middleware::GlobalRateLimit;
-use crate::websocket::server::WsServer;
-use crate::{AggregateRegistration, AppState, ProjectorReg, UiRegistry};
-use actix::prelude::*;
-use actix_session::storage::CookieSessionStore;
-use actix_session::{config::PersistentSession, SessionMiddleware};
-use actix_web::cookie::{time::Duration, Key, SameSite};
-use actix_web::middleware::{Compress, DefaultHeaders, NormalizePath};
+use crate::server::{FlushFailure, ShutdownReport};
+use crate::{AggregateRegistration, ProjectorReg};
+use actix_web::web;
 use actix_web::web::ServiceConfig;
-use actix_web::{web, App, HttpServer};
+use futures::future::BoxFuture;
 use std::env;
+use std::future::Future;
 use std::io;
-use std::sync::Mutex;
 use std::time::Duration as StdDuration;
 use tracing::{info, warn};
 
@@ -25,7 +19,7 @@ use arc_core::event_bus::TwoLaneEventBus;
 use arc_core::event_bus::{EventBus, InProcessEventBus};
 use arc_core::projection::{
     ForcedRebuild, ProjectionEngine, ProjectionEngineHandler, ProjectionError, ProjectionResult,
-    SyncReport,
+    SyncFailure, SyncReport,
 };
 use arc_core::retry::RetryPolicy;
 use arc_core::session::SessionStore;
@@ -34,41 +28,118 @@ use arc_es_nats::NatsEventBus;
 use arc_es_sqlite::SqliteSessionStore;
 use std::sync::Arc;
 
-type RoutesFn = dyn Fn(&mut ServiceConfig) + Send + Sync + 'static;
-
 type AppDataFn = dyn Fn(&mut ServiceConfig) + Send + Sync + 'static;
 
-/// Type-erased Actix application data for one registered aggregate. The
-/// captured closure retains the concrete `web::Data<CommandBus<A>>` type so
-/// Actix can later satisfy handlers requesting that exact bus.
+/// Type-erased runtime of one registered aggregate. The captured closures retain the concrete
+/// `CommandBus<A>`; `configure` hands it out as `web::Data<CommandBus<A>>`, so Actix can later
+/// satisfy handlers requesting that exact bus.
+#[derive(Clone)]
 pub(crate) struct BuiltAggregateRuntime {
+    aggregate_type: &'static str,
     configure: Arc<AppDataFn>,
     projection_engine: Arc<ProjectionEngine>,
-    publication_relay: Option<BackgroundTask>,
-    projection_catch_up: Option<BackgroundTask>,
-    shutdown: Arc<ShutdownFn>,
+    /// Starts the publication relay; `None` without durable publication.
+    relay: Option<Arc<dyn Fn() -> BackgroundTask + Send + Sync>>,
+    drain: Arc<DrainFn>,
 }
 
-type ShutdownFn = dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync;
+type DrainFn = dyn Fn() -> BoxFuture<'static, AggregateDrain> + Send + Sync;
+
+/// How the drain of one aggregate ended.
+struct AggregateDrain {
+    deliveries_timed_out: bool,
+    flush_error: Option<String>,
+}
 
 /// How long graceful shutdown waits for after-response deliveries.
-const DELIVERY_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DELIVERY_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
-/// A background loop that is aborted when its handle is dropped. The
-/// publication relay lives exactly as long as its aggregate runtime (pending
-/// entries remain durable if shutdown interrupts a publish before its
-/// acknowledgement); `run` stops the projection catch-up loops when the HTTP
-/// server stops (an interrupted pass commits nothing partial).
-pub(crate) struct BackgroundTask(tokio::task::JoinHandle<()>);
+/// How long shutdown waits for the relay and the catch-up loops to finish the pass they are in.
+const BACKGROUND_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
+/// A background loop: the publication relay or the projection catch-up of one aggregate.
+///
+/// [`stop_background`] lets it finish the pass it is in. Dropping the handle aborts it, for a
+/// `serve` future that is dropped (pending publications stay durable, and an interrupted catch-up
+/// pass commits nothing partial).
+pub(crate) struct BackgroundTask {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BackgroundTask {
+    /// Run `pass` at every tick until stopped. A stop is seen only between passes: a pass that was
+    /// cut off could leave a statement running on a blocking thread, which outlives its future.
+    fn every<F, Fut>(mut interval: tokio::time::Interval, mut pass: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|stop| *stop) => break,
+                    _ = interval.tick() => {}
+                }
+                pass().await;
+            }
+        });
+        Self { stop, task }
+    }
+}
 
 impl Drop for BackgroundTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
+    }
+}
+
+/// Ask every loop to end and wait until all of them have, at most
+/// [`BACKGROUND_SHUTDOWN_TIMEOUT`] together. Returns whether one had to be aborted.
+async fn stop_background(mut tasks: Vec<BackgroundTask>) -> bool {
+    for task in &tasks {
+        task.stop.send_replace(true);
+    }
+    let deadline = tokio::time::Instant::now() + BACKGROUND_SHUTDOWN_TIMEOUT;
+    let mut timed_out = false;
+    for BackgroundTask { task, .. } in &mut tasks {
+        if tokio::time::timeout_at(deadline, &mut *task).await.is_err() {
+            timed_out = true;
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    if timed_out {
+        warn!("the publication relay or the projection catch-up was still running at shutdown; it was aborted");
+    }
+    timed_out
+}
+
+/// The end of serving, after the HTTP server stopped: first the loops, then the deliveries and
+/// acknowledgements of every aggregate. What did not end in time goes into `report`.
+pub(crate) async fn drain(
+    background: Vec<BackgroundTask>,
+    runtimes: &[BuiltAggregateRuntime],
+    report: &mut ShutdownReport,
+) {
+    report.background_timed_out |= stop_background(background).await;
+    for runtime in runtimes {
+        let drained = (runtime.drain)().await;
+        let aggregate_type = runtime.aggregate_type.to_string();
+        if let Some(error) = drained.flush_error {
+            let failure = FlushFailure::new(aggregate_type.clone(), error);
+            report.flush_failures.push(failure);
+        }
+        if drained.deliveries_timed_out {
+            report.deliveries_timed_out.push(aggregate_type);
+        }
     }
 }
 
 /// The application data of all registered aggregates.
-fn configure_aggregates(runtimes: &[BuiltAggregateRuntime], cfg: &mut ServiceConfig) {
+pub(crate) fn configure_aggregates(runtimes: &[BuiltAggregateRuntime], cfg: &mut ServiceConfig) {
     let engines = runtimes.iter().map(|r| r.projection_engine.clone());
     cfg.app_data(web::Data::new(ProjectionEngines(engines.collect())));
     for runtime in runtimes {
@@ -112,49 +183,44 @@ impl ProjectionEngines {
     }
 }
 
-/// How projections are brought up to date at startup and while serving.
-/// Read once by `run`, before any database connection.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ProjectionStartup {
-    /// `ARC_PROJECTIONS_REBUILD`.
-    pub(crate) forced: ForcedRebuild,
-    /// `ARC_PROJECTIONS_CATCH_UP_SECS`; `None` disables the periodic pass.
-    pub(crate) catch_up_every: Option<StdDuration>,
-}
-
 impl BuiltAggregateRuntime {
     pub(crate) fn new<A: Aggregate + 'static>(
         command_bus: Arc<CommandBus<A>>,
         read_model_store: Arc<dyn arc_core::read_model_store::ReadModelStore>,
         projection_engine: Arc<ProjectionEngine>,
     ) -> Self {
-        let shutdown_bus = command_bus.clone();
+        let drained_bus = command_bus.clone();
         let command_bus_data = web::Data::from(command_bus);
         let read_model_store_data = web::Data::from(read_model_store);
         let projection_engine_data = web::Data::from(projection_engine.clone());
 
         Self {
+            aggregate_type: A::aggregate_type(),
             projection_engine,
-            publication_relay: None,
-            projection_catch_up: None,
+            relay: None,
             // Let queued after-response deliveries finish, then persist buffered
             // publication acknowledgements. Whatever is cut off stays pending (durable)
             // or is lost (in-process, after-response).
-            shutdown: Arc::new(move || {
-                let bus = shutdown_bus.clone();
+            drain: Arc::new(move || {
+                let bus = drained_bus.clone();
                 Box::pin(async move {
-                    if tokio::time::timeout(DELIVERY_SHUTDOWN_TIMEOUT, bus.wait_for_deliveries())
-                        .await
-                        .is_err()
-                    {
+                    let deliveries =
+                        tokio::time::timeout(DELIVERY_SHUTDOWN_TIMEOUT, bus.wait_for_deliveries());
+                    let deliveries_timed_out = deliveries.await.is_err();
+                    if deliveries_timed_out {
                         warn!(
                             aggregate_type = A::aggregate_type(),
                             "after-response deliveries still running at shutdown"
                         );
                     }
-                    if let Err(error) = bus.flush_publications().await {
+                    let flushed = bus.flush_publications().await;
+                    if let Err(error) = &flushed {
                         warn!(aggregate_type = A::aggregate_type(), %error,
                             "publication acknowledgements not flushed at shutdown; they will be redelivered");
+                    }
+                    AggregateDrain {
+                        deliveries_timed_out,
+                        flush_error: flushed.err().map(|error| error.to_string()),
                     }
                 })
             }),
@@ -170,22 +236,36 @@ impl BuiltAggregateRuntime {
         (self.configure)(cfg);
     }
 
-    async fn shutdown(&self) {
-        (self.shutdown)().await;
+    /// Start the relay (with durable publication) and the periodic catch-up pass (`None`
+    /// disables it). In both bus modes the pass applies events that live delivery skipped (an
+    /// older instance's VersionAhead skip, a dead-lettered Benthos delivery) without waiting for
+    /// the aggregate's next event or a restart.
+    pub(crate) fn start_background(
+        &self,
+        catch_up_every: Option<StdDuration>,
+    ) -> Vec<BackgroundTask> {
+        let catch_up = catch_up_every.map(|every| {
+            start_projection_catch_up(self.aggregate_type, self.projection_engine.clone(), every)
+        });
+        let relay = self.relay.as_ref().map(|start| start());
+        catch_up.into_iter().chain(relay).collect()
     }
+}
 
-    /// Run the periodic catch-up pass for `engine` while this runtime is
-    /// served (`None` disables it).
-    pub(crate) fn with_projection_catch_up(
-        mut self,
-        aggregate_type: &'static str,
-        engine: Arc<ProjectionEngine>,
-        every: Option<StdDuration>,
-    ) -> Self {
-        self.projection_catch_up =
-            every.map(|every| start_projection_catch_up(aggregate_type, engine, every));
-        self
-    }
+/// Catch the projections of one aggregate up from their checkpoints; rebuild only those never
+/// built or built by another projector version (ADR 0006), and those that `forced` names.
+pub(crate) async fn sync_projections(
+    aggregate_type: &str,
+    engine: &ProjectionEngine,
+    forced: &ForcedRebuild,
+) -> io::Result<Vec<SyncFailure>> {
+    let report = engine.sync_all_with(forced).await.map_err(|error| {
+        io::Error::other(format!(
+            "projection sync failed at startup for aggregate {aggregate_type}: {error}"
+        ))
+    })?;
+    log_sync_report(aggregate_type, &report);
+    Ok(report.failures)
 }
 
 /// One info line for the sync, one error line per projection or aggregate
@@ -326,12 +406,12 @@ pub(crate) fn start_projection_catch_up(
         every_secs = every.as_secs_f64(),
         "Periodic projection catch-up enabled"
     );
-    BackgroundTask(tokio::spawn(async move {
-        // The startup sync just caught up: the first pass waits one interval.
-        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
+    // The startup sync just caught up: the first pass waits one interval.
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    BackgroundTask::every(interval, move || {
+        let engine = engine.clone();
+        async move {
             let pass = std::panic::AssertUnwindSafe(engine.catch_up_all()).catch_unwind();
             match pass.await {
                 Ok(Ok(report)) => log_catch_up_report(aggregate_type, &report),
@@ -346,7 +426,7 @@ pub(crate) fn start_projection_catch_up(
                 ),
             }
         }
-    }))
+    })
 }
 
 fn log_catch_up_report(aggregate_type: &str, report: &SyncReport) {
@@ -398,15 +478,26 @@ pub(crate) async fn force_supplied_rebuilds(
     Ok(())
 }
 
+/// What every registration needs to build its runtime. Parsed by `run` before any connection.
+#[derive(Clone)]
+pub(crate) struct AggregateSetup {
+    pub(crate) database: DatabaseConfig,
+    pub(crate) forced: ForcedRebuild,
+    pub(crate) event_bus: EventBusMode,
+    pub(crate) delivery: Delivery,
+    pub(crate) retry_policy: RetryPolicy,
+}
+
+/// A built runtime, and the projections that its startup sync could not bring up to date.
+pub(crate) type Built = (BuiltAggregateRuntime, Vec<SyncFailure>);
+
 /// Build the typed runtime for one aggregate registration.
 pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     projectors: Vec<ProjectorReg>,
     snapshot_policy: Option<SnapshotPolicy>,
-    startup: ProjectionStartup,
-) -> io::Result<BuiltAggregateRuntime> {
-    // Validated by `ArcAppBuilder::serve` before any registration is built.
-    let database = DatabaseConfig::from_env()?;
-    let stores = es_stack::build_stores(database.driver, &database.url)
+    setup: AggregateSetup,
+) -> io::Result<Built> {
+    let stores = es_stack::build_stores(setup.database.driver, &setup.database.url)
         .await
         .map_err(|error| io::Error::other(format!("failed to initialize stores: {error}")))?;
     let read_model_store = stores.read_model_store.clone();
@@ -417,30 +508,16 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     }
     let projection_engine = Arc::new(projection_engine);
 
-    // Catch up from checkpoints; rebuild only projections never built or
-    // built by another projector version (ADR 0006). Both bus modes sync,
-    // before the bus is connected: under EVENT_BUS=nats this is what applies
-    // a projector version bump and catches up events Benthos dead-lettered.
+    // Both bus modes sync, before the bus is connected: under EVENT_BUS=nats this is what
+    // applies a projector version bump and catches up events Benthos dead-lettered.
     // Benthos deliveries that arrive meanwhile are safe: every write is a
     // checkpoint compare-and-set, and a reset refuses to run twice.
     // Projections named in ARC_PROJECTIONS_REBUILD are rebuilt first, at the
     // running version, replacing newer rows (the rollback recovery).
-    let report = projection_engine
-        .sync_all_with(&startup.forced)
-        .await
-        .map_err(|error| {
-            io::Error::other(format!(
-                "projection sync failed at startup for aggregate {}: {error}",
-                A::aggregate_type()
-            ))
-        })?;
-    log_sync_report(A::aggregate_type(), &report);
+    let sync_failures =
+        sync_projections(A::aggregate_type(), &projection_engine, &setup.forced).await?;
 
-    let event_bus_mode = event_bus_mode();
-    let delivery =
-        Delivery::from_env().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let retry_policy = RetryPolicy::from_env()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let event_bus_mode = setup.event_bus;
     let event_bus = build_event_bus(&event_bus_mode).await?;
     let mut projections = None;
     if event_bus_mode == EventBusMode::InProcess {
@@ -467,8 +544,8 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
         CommandBus::<A>::new(stores.command_event_store, event_bus),
         snapshot_policy,
     )
-    .with_delivery(delivery)
-    .with_retry_policy(retry_policy)
+    .with_delivery(setup.delivery)
+    .with_retry_policy(setup.retry_policy)
     // After-response tasks live on the main runtime, which outlives the Actix workers, so
     // shutdown can wait for them.
     .with_delivery_runtime(tokio::runtime::Handle::current());
@@ -477,7 +554,7 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     }
     info!(
         aggregate_type = A::aggregate_type(),
-        delivery = delivery.as_str(),
+        delivery = setup.delivery.as_str(),
         "Event delivery timing"
     );
     let command_bus = if event_bus_mode == EventBusMode::Nats {
@@ -488,37 +565,28 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
         command_bus
     };
     let command_bus = Arc::new(command_bus);
-    // In both bus modes: applies events that live delivery skipped (an older
-    // instance's VersionAhead skip, a dead-lettered Benthos delivery)
-    // without waiting for the aggregate's next event or a restart.
-    let mut runtime = BuiltAggregateRuntime::new(
-        command_bus.clone(),
-        read_model_store,
-        projection_engine.clone(),
-    )
-    .with_projection_catch_up(
-        A::aggregate_type(),
-        projection_engine,
-        startup.catch_up_every,
-    );
+    let mut runtime =
+        BuiltAggregateRuntime::new(command_bus.clone(), read_model_store, projection_engine);
     if event_bus_mode == EventBusMode::Nats {
-        runtime.publication_relay = Some(start_publication_relay(command_bus));
+        runtime.relay = Some(Arc::new(move || {
+            start_publication_relay(command_bus.clone())
+        }));
     }
-    Ok(runtime)
+    Ok((runtime, sync_failures))
 }
 
 fn start_publication_relay<A: Aggregate + 'static>(
     command_bus: Arc<CommandBus<A>>,
 ) -> BackgroundTask {
-    BackgroundTask(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            // The first tick is immediate, recovering entries from a previous
-            // process even if no new command arrives after restart.
-            interval.tick().await;
+    // The first tick is immediate, recovering entries from a previous
+    // process even if no new command arrives after restart.
+    let mut interval = tokio::time::interval(StdDuration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    BackgroundTask::every(interval, move || {
+        let command_bus = command_bus.clone();
+        async move {
             let outcome = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
+                StdDuration::from_secs(10),
                 command_bus.relay_pending_publications(100),
             )
             .await;
@@ -532,14 +600,17 @@ fn start_publication_relay<A: Aggregate + 'static>(
                 ),
             }
         }
-    }))
+    })
 }
 
 /// Reject a caller-supplied stack unless `EVENT_BUS` selects the in-process bus.
 /// Every `arc_stack::es_stack` builder wires an in-process bus, so under another bus
 /// the stack's events would never reach it and durable handlers would never run.
-pub(crate) fn ensure_supplied_stack_event_bus(aggregate_type: &str) -> io::Result<()> {
-    if event_bus_mode() == EventBusMode::InProcess {
+pub(crate) fn ensure_supplied_stack_event_bus(
+    aggregate_type: &str,
+    event_bus: EventBusMode,
+) -> io::Result<()> {
+    if event_bus == EventBusMode::InProcess {
         return Ok(());
     }
     Err(io::Error::new(
@@ -552,206 +623,10 @@ pub(crate) fn ensure_supplied_stack_event_bus(aggregate_type: &str) -> io::Resul
     ))
 }
 
-/// Starts the Actix-Web HTTP server with every registered aggregate.
-pub(crate) async fn run(
-    database: DatabaseConfig,
-    app_url: String,
-    app_port: u16,
-    registrations: Vec<AggregateRegistration>,
-    routes: Vec<Arc<RoutesFn>>,
-    plugin_app_data: Vec<Arc<AppDataFn>>,
-    ui_registry: Option<Arc<UiRegistry>>,
-) -> io::Result<()> {
-    // Before any connection: a shared or unknown name, or a bad interval,
-    // must not get as far as a sync.
-    ensure_distinct_projection_names(&registrations)?;
-    let startup = ProjectionStartup {
-        forced: forced_rebuild_from_env(
-            registrations
-                .iter()
-                .flat_map(AggregateRegistration::projection_names),
-        )?,
-        catch_up_every: catch_up_interval_from_env()?,
-    };
-    let security_headers = crate::http::middlewares::security_headers::SecurityHeaders::from_env()?;
-    // A non-secret process marker lets test/operations clients prove they
-    // reached the instance they launched, rather than an old listener.
-    let instance_id = env::var("ARC_INSTANCE_ID")
-        .ok()
-        .map(|value| {
-            actix_web::http::header::HeaderValue::from_str(&value).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid ARC_INSTANCE_ID response header: {error}"),
-                )
-            })
-        })
-        .transpose()?;
-    crate::check_database_health();
-
-    let secret_key = Key::from(
-        env::var("SECRET_KEY")
-            .expect("SECRET_KEY must be set")
-            .as_bytes(),
-    );
-
-    let app_env = env::var("APP_ENV").unwrap_or_else(|_| "development".to_string());
-    let is_production = app_env == "production";
-
-    let browser_session_ttl = crate::helpers::session::browser_session_ttl_seconds()?;
-    let session_domain = env::var("SESSION_DOMAIN").ok();
-
-    let same_site_str = env::var("SESSION_SAME_SITE").unwrap_or_else(|_| "Lax".to_string());
-    let same_site = match same_site_str.as_str() {
-        "Strict" => SameSite::Strict,
-        "None" => SameSite::None,
-        _ => SameSite::Lax,
-    };
-
-    info!(
-        environment = app_env,
-        secure = is_production,
-        same_site = ?same_site,
-        domain = ?session_domain,
-        "Configuring session middleware"
-    );
-
-    if !is_production && app_url == "0.0.0.0" {
-        warn!(
-            "Running in development mode with 0.0.0.0 - sessions will work across network. \
-            Ensure APP_ENV=production for production deployments!"
-        );
-    }
-
-    let ws_server = WsServer::new().start();
-
-    let login_rate_limiter = rate_limit::create_rate_limiter();
-    let global_rate_limiter = rate_limit::create_global_rate_limiter();
-
-    let driver = database.driver;
-    info!(driver = driver.as_str(), "Selected database driver");
-    if driver == DatabaseDriver::Postgres
-        && env::var("ACCESS_LOG_DRIVER").is_ok_and(|value| value == "sqlite")
-    {
-        warn!(
-            "ACCESS_LOG_DRIVER=sqlite keeps the durable access journal in a SQLite file \
-             of this server although this application stores everything else in PostgreSQL; \
-             ACCESS_LOG_DRIVER=postgres keeps the entries of every server in the database"
-        );
-    }
-
-    // Check every supplied stack before any registration builds or connects to
-    // NATS, so the error does not depend on registration order.
-    for registration in &registrations {
-        if registration.supplied_stack {
-            ensure_supplied_stack_event_bus(registration.aggregate_type)?;
-        }
-    }
-    let mut aggregate_runtimes = Vec::with_capacity(registrations.len());
-    for registration in registrations {
-        info!(
-            aggregate_type = registration.aggregate_type,
-            "Registering aggregate runtime"
-        );
-        aggregate_runtimes.push(
-            (registration.build)(
-                registration.projectors,
-                registration.snapshot_policy,
-                startup.clone(),
-            )
-            .await?,
-        );
-    }
-    // Held here, not by the server's app factory, so the loops stop when the
-    // server stops (dropping a handle aborts its loop).
-    let projection_catch_ups: Vec<BackgroundTask> = aggregate_runtimes
-        .iter_mut()
-        .filter_map(|runtime| runtime.projection_catch_up.take())
-        .collect();
-    let aggregate_runtimes = Arc::new(aggregate_runtimes);
-
-    let access_logger =
-        crate::helpers::access_log_config::build_access_logger(|key| env::var(key).ok()).await?;
-    let access_logger_data = web::Data::from(access_logger);
-
-    // Server-side JWT session registry, kept in the application's one database.
-    let session_store = build_session_store(&database).await?;
-    let session_store_data = web::Data::from(session_store);
-
-    let shutdown_runtimes = aggregate_runtimes.clone();
-    let served = HttpServer::new(move || {
-        let response_defaults = match &instance_id {
-            Some(value) => DefaultHeaders::new().add(("X-Arc-Instance-Id", value.clone())),
-            None => DefaultHeaders::new(),
-        };
-        let mut session_middleware =
-            SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
-                .cookie_name("arc_session".to_string())
-                .cookie_http_only(true)
-                .cookie_same_site(same_site)
-                .session_lifecycle(
-                    PersistentSession::default()
-                        .session_ttl(Duration::seconds(i64::from(browser_session_ttl))),
-                );
-
-        if is_production {
-            session_middleware = session_middleware.cookie_secure(true);
-        } else {
-            session_middleware = session_middleware.cookie_secure(false);
-        }
-
-        if let Some(ref domain) = session_domain {
-            session_middleware = session_middleware.cookie_domain(Some(domain.clone()));
-        }
-
-        let routes = routes.clone();
-        let plugin_app_data = plugin_app_data.clone();
-        let aggregate_runtimes = aggregate_runtimes.clone();
-        let ui_registry = ui_registry.clone();
-
-        App::new()
-            .wrap(response_defaults)
-            .wrap(tracing_actix_web::TracingLogger::default())
-            .wrap(GlobalRateLimit)
-            .wrap(Compress::default())
-            .wrap(session_middleware.build())
-            .wrap(NormalizePath::trim())
-            // Outermost: also covers middleware redirects and rate-limit responses.
-            .wrap(security_headers.middleware())
-            .app_data(web::Data::new(global_rate_limiter.clone()))
-            .app_data(web::Data::new(login_rate_limiter.clone()))
-            .app_data(web::Data::new(AppState {
-                app_name: Mutex::from(env::var("APP_NAME").unwrap_or_else(|_| "".to_string())),
-            }))
-            .app_data(access_logger_data.clone())
-            .app_data(session_store_data.clone())
-            .app_data(web::Data::new(ws_server.clone()))
-            .configure(move |cfg| {
-                if let Some(registry) = &ui_registry {
-                    cfg.app_data(web::Data::from(registry.clone()));
-                }
-                configure_aggregates(&aggregate_runtimes, cfg);
-                for register_data in &plugin_app_data {
-                    register_data.as_ref()(cfg);
-                }
-                for register_routes in &routes {
-                    register_routes.as_ref()(cfg);
-                }
-            })
-    })
-    .bind((app_url, app_port))?
-    .run()
-    .await;
-    drop(projection_catch_ups);
-
-    for runtime in shutdown_runtimes.iter() {
-        runtime.shutdown().await;
-    }
-    served
-}
-
 /// The JWT session registry for the resolved backend.
-async fn build_session_store(database: &DatabaseConfig) -> io::Result<Arc<dyn SessionStore>> {
+pub(crate) async fn build_session_store(
+    database: &DatabaseConfig,
+) -> io::Result<Arc<dyn SessionStore>> {
     let failed = |error: arc_core::session::SessionStoreError| {
         io::Error::other(format!(
             "failed to initialize the JWT session store: {error}"
@@ -781,25 +656,31 @@ async fn build_session_store(database: &DatabaseConfig) -> io::Result<Arc<dyn Se
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EventBusMode {
+pub(crate) enum EventBusMode {
     InProcess,
     Nats,
 }
 
-fn event_bus_mode() -> EventBusMode {
+/// Read `EVENT_BUS`.
+///
+/// # Errors
+///
+/// `nats` in a binary without the `nats` cargo feature.
+pub(crate) fn event_bus_mode() -> io::Result<EventBusMode> {
     let event_bus = env::var("EVENT_BUS")
         .unwrap_or_else(|_| "inprocess".to_string())
         .to_ascii_lowercase();
 
     match event_bus.as_str() {
-        "inprocess" => EventBusMode::InProcess,
-        "nats" => EventBusMode::Nats,
+        "inprocess" => Ok(EventBusMode::InProcess),
+        "nats" if cfg!(feature = "nats") => Ok(EventBusMode::Nats),
+        "nats" => Err(nats_not_built_in()),
         other => {
             warn!(
                 event_bus = other,
                 "Unknown EVENT_BUS value; falling back to inprocess"
             );
-            EventBusMode::InProcess
+            Ok(EventBusMode::InProcess)
         }
     }
 }
@@ -830,10 +711,14 @@ async fn build_nats_event_bus() -> io::Result<Box<dyn EventBus>> {
 
 #[cfg(not(feature = "nats"))]
 async fn build_nats_event_bus() -> io::Result<Box<dyn EventBus>> {
-    Err(io::Error::new(
+    Err(nats_not_built_in())
+}
+
+fn nats_not_built_in() -> io::Error {
+    io::Error::new(
         io::ErrorKind::InvalidInput,
         "EVENT_BUS=nats requires building with the nats cargo feature",
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -848,6 +733,7 @@ mod tests {
     use arc_core::read_model_store::{InMemoryReadModelStore, ReadModelStore, Upsert};
     use async_trait::async_trait;
     use serde_json::json;
+    use std::sync::Mutex;
     use thiserror::Error;
 
     #[derive(Debug, Error)]
@@ -1502,25 +1388,22 @@ mod tests {
     /// `0` starts no loop: a pending event stays pending.
     #[tokio::test]
     async fn a_disabled_catch_up_starts_no_loop() {
-        let event_store = InMemoryEventStore::new();
-        let read_models = Arc::new(InMemoryReadModelStore::new());
-        let engine = products_engine(Box::new(event_store.clone()), read_models.clone(), 1);
         let runtime = runtime::<ProductAggregate>(
-            event_store,
-            read_models,
+            InMemoryEventStore::new(),
+            Arc::new(InMemoryReadModelStore::new()),
             "ProductCreated",
             "products_view",
         )
-        .await
-        .with_projection_catch_up("Product", engine.clone(), None);
-        assert!(runtime.projection_catch_up.is_none());
-        assert_eq!(Arc::strong_count(&engine), 1, "no loop holds the engine");
-        let runtime = runtime.with_projection_catch_up(
-            "Product",
-            engine.clone(),
-            Some(StdDuration::from_secs(60)),
+        .await;
+        let holders = Arc::strong_count(&runtime.projection_engine);
+        assert!(runtime.start_background(None).is_empty());
+        assert_eq!(
+            Arc::strong_count(&runtime.projection_engine),
+            holders,
+            "no loop holds the engine"
         );
-        assert!(runtime.projection_catch_up.is_some());
+        let every = Some(StdDuration::from_secs(60));
+        assert_eq!(runtime.start_background(every).len(), 1);
     }
 
     #[actix_web::test]

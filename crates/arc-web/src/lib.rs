@@ -47,10 +47,12 @@ pub mod http {
 }
 
 pub mod commands;
+mod server;
 pub mod ui;
 pub mod websocket;
 
 pub use commands::serve::ProjectionEngines;
+pub use server::{FlushFailure, ShutdownReport};
 pub use ui::{UiContribution, UiHost, UiRegistry};
 
 /// Shared application state accessible by request handlers via `web::Data`.
@@ -83,17 +85,12 @@ impl ArcApp {
 
 type RoutesFn = dyn Fn(&mut ServiceConfig) + Send + Sync + 'static;
 type AppDataFn = dyn Fn(&mut ServiceConfig) + Send + Sync + 'static;
-type AggregateBuildFuture = Pin<
-    Box<
-        dyn Future<Output = std::io::Result<commands::serve::BuiltAggregateRuntime>>
-            + Send
-            + 'static,
-    >,
->;
+type AggregateBuildFuture =
+    Pin<Box<dyn Future<Output = std::io::Result<commands::serve::Built>> + Send + 'static>>;
 type AggregateBuildFn = dyn FnOnce(
         Vec<ProjectorReg>,
         Option<SnapshotPolicy>,
-        commands::serve::ProjectionStartup,
+        commands::serve::AggregateSetup,
     ) -> AggregateBuildFuture
     + Send
     + 'static;
@@ -136,11 +133,11 @@ impl AggregateRegistration {
             snapshot_policy: None,
             supplied_stack: false,
             supplied_projections: Vec::new(),
-            build: Box::new(|projectors, snapshot_policy, startup| {
+            build: Box::new(|projectors, snapshot_policy, setup| {
                 Box::pin(commands::serve::build_aggregate_runtime::<A>(
                     projectors,
                     snapshot_policy,
-                    startup,
+                    setup,
                 ))
             }),
         }
@@ -291,25 +288,20 @@ impl ArcAppBuilder {
             snapshot_policy: None,
             supplied_stack: true,
             supplied_projections: stack.projection_engine.projection_names(),
-            build: Box::new(move |_, _, startup| {
+            build: Box::new(move |_, _, setup| {
                 Box::pin(async move {
-                    commands::serve::ensure_supplied_stack_event_bus(A::aggregate_type())?;
                     commands::serve::force_supplied_rebuilds(
                         A::aggregate_type(),
                         &stack.projection_engine,
-                        &startup.forced,
+                        &setup.forced,
                     )
                     .await?;
-                    Ok(commands::serve::BuiltAggregateRuntime::new(
+                    let runtime = commands::serve::BuiltAggregateRuntime::new(
                         stack.command_bus,
                         stack.read_model_store,
-                        stack.projection_engine.clone(),
-                    )
-                    .with_projection_catch_up(
-                        A::aggregate_type(),
                         stack.projection_engine,
-                        startup.catch_up_every,
-                    ))
+                    );
+                    Ok((runtime, Vec::new()))
                 })
             }),
         });
@@ -410,42 +402,11 @@ impl ArcAppBuilder {
     /// Boot the HTTP server with every registered aggregate and the
     /// application's routes.
     ///
-    /// The database configuration is resolved first; a `DATABASE_DRIVER` that
+    /// Every setting is checked first: one that does not parse, a `DATABASE_DRIVER` that
     /// disagrees with `DATABASE_URL`, or a backend other than the one pinned
     /// with [`Self::database`], fails before any connection or listener.
     pub async fn serve(self, app_url: String, app_port: u16) -> std::io::Result<()> {
-        let database = self.resolve_database(None)?;
-        for plugin in &self.plugins {
-            plugin.check().await.map_err(|error| {
-                std::io::Error::new(
-                    error.kind(),
-                    format!("plugin {} cannot start: {error}", plugin.name()),
-                )
-            })?;
-        }
-        if self.aggregates.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "ArcAppBuilder::serve requires at least one register_aggregate::<A>() call",
-            ));
-        }
-        if self.routes.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "ArcAppBuilder::serve requires at least one route registration",
-            ));
-        }
-        let ui_registry = self.build_ui_registry().map_err(std::io::Error::other)?;
-        commands::serve::run(
-            database,
-            app_url,
-            app_port,
-            self.aggregates,
-            self.routes,
-            self.app_data,
-            ui_registry.map(Arc::new),
-        )
-        .await
+        commands::lifecycle::run(self, app_url, app_port).await
     }
 }
 
@@ -455,14 +416,17 @@ impl ArcAppBuilder {
 /// exits with code 1 if missing. Connection-string drivers (Postgres) skip the
 /// filesystem check.
 pub fn check_database_health() {
+    let checked =
+        helpers::config::DatabaseConfig::from_env().and_then(|config| check_database_file(&config));
+    if let Err(error) = checked {
+        error!("{error}");
+        std::process::exit(1);
+    }
+}
+
+/// Whether the database file of a file-backed driver exists.
+pub(crate) fn check_database_file(config: &helpers::config::DatabaseConfig) -> std::io::Result<()> {
     info!("Checking database health");
-    let config = match helpers::config::DatabaseConfig::from_env() {
-        Ok(config) => config,
-        Err(error) => {
-            error!("{error}");
-            std::process::exit(1);
-        }
-    };
     let driver = config.driver;
 
     if !driver.is_file_backed() {
@@ -470,19 +434,24 @@ pub fn check_database_health() {
             driver = driver.as_str(),
             "Database driver uses a connection string; skipping filesystem check"
         );
-        return;
+        return Ok(());
     }
 
     // In-memory SQLite has no file to check.
     let Some(database) = config.sqlite_path() else {
-        return;
+        return Ok(());
     };
-    if !fs::exists(&database).unwrap() {
-        error!("Database file not found at: {}", database.display());
-        error!("Please run `cargo run migrate` to create the database");
-        std::process::exit(1);
+    if !fs::exists(&database)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "Database file not found at: {}. Please run `cargo run migrate` to create the database",
+                database.display()
+            ),
+        ));
     }
     debug!("Database file found at: {}", database.display());
+    Ok(())
 }
 
 /// Copies `.env.example` to `.env` when no `.env` file is present.
@@ -536,6 +505,7 @@ mod database_pin_tests {
         fn drop(&mut self) {
             env::remove_var("DATABASE_DRIVER");
             env::remove_var("DATABASE_URL");
+            env::remove_var("SECRET_KEY");
         }
     }
 
@@ -610,12 +580,41 @@ mod database_pin_tests {
         }
     }
 
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    struct Nothing;
+    struct Nobody;
+    impl arc_core::aggregate::Command for Nobody {
+        fn aggregate_id(&self) -> &str {
+            "nobody"
+        }
+    }
+    #[async_trait::async_trait]
+    impl Aggregate for Nothing {
+        type Command = Nobody;
+        type Event = ();
+        type Error = std::fmt::Error;
+        fn aggregate_type() -> &'static str {
+            "Nothing"
+        }
+        fn version(&self) -> i64 {
+            0
+        }
+        async fn handle(&self, _: Nobody) -> Result<Vec<arc_core::event::Event>, Self::Error> {
+            Ok(Vec::new())
+        }
+        fn apply(&mut self, _: &arc_core::event::Event) {}
+    }
+
+    /// Before the database file: the settings come first, and they are valid here.
     #[actix_web::test]
     #[serial]
     async fn serve_runs_the_checks_of_plugins_first() {
         let _env = EnvGuard::set(None, Some("app-never-created.sqlite"));
+        env::set_var("SECRET_KEY", "0123456789abcdef".repeat(4));
         let error = ArcApp::builder()
             .register_plugin(Refuses)
+            .register_aggregate::<Nothing>()
+            .register_routes(|_| {})
             .serve("127.0.0.1".into(), 0)
             .await
             .unwrap_err();
