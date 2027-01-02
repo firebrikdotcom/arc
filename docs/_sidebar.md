@@ -11,6 +11,7 @@
   * [Build a Resource](resources.md)
   * [Add a UI Page](ui.md)
   * [Workbench Design System (Rune)](desktop-rune.md)
+  * [Workbench on Mobile (Rune)](mobile-rune.md)
   * [Native Adapters](ffi.md)
   * [Sending offline work](offline-queue.md)
   * [Laravel for Rust](laravel.md)

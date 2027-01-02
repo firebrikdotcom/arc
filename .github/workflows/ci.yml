@@ -145,6 +145,65 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+  # arc-mobile-rune is excluded from the workspace (Rune: edition 2024, Rust 1.99) and
+  # depends on ../arc-desktop-rune by path, so it has its own job and lockfile. Token
+  # parity stays in the arc-desktop-rune job. The host steps cover the library and the
+  # sample app (app/) headless; the Android steps lint the library and the sample's cdylib for both
+  # Android targets with the runner's NDK. Nothing is linked into an APK or run on a
+  # device here, and there is no iOS check (it needs a macOS runner).
+  arc-mobile-rune:
+    name: arc-mobile-rune (Rune mobile shells)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/arc-mobile-rune
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: "1.99"
+          components: rustfmt, clippy
+          target: aarch64-linux-android,x86_64-linux-android
+          cache-workspaces: crates/arc-mobile-rune
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build library and sample app
+        run: cargo build --locked --workspace --all-targets
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+      # The same setup as Rune's own android.yml: C build scripts use the NDK's clang.
+      - name: Configure Android NDK toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_bin="${ANDROID_NDK_LATEST_HOME:?ANDROID_NDK_LATEST_HOME is not set}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ar_path="${ndk_bin}/llvm-ar"
+          for target in aarch64-linux-android x86_64-linux-android; do
+            cc_path=$(ls -1 "${ndk_bin}/${target}"*-clang | sort -V | tail -n 1)
+            if [ -z "${cc_path}" ] || [ ! -x "${cc_path}" ]; then
+              echo "Android NDK clang not found for ${target} in ${ndk_bin}" >&2
+              exit 1
+            fi
+            target_env="${target//-/_}"
+            echo "CC_${target_env}=${cc_path}" >> "$GITHUB_ENV"
+            echo "AR_${target_env}=${ar_path}" >> "$GITHUB_ENV"
+          done
+
+      - name: Check the Android targets
+        run: |
+          cargo clippy --locked --target aarch64-linux-android -p arc-mobile-rune -p arc-mobile-workbench --lib -- -D warnings
+          cargo clippy --locked --target x86_64-linux-android -p arc-mobile-rune -p arc-mobile-workbench --lib -- -D warnings
+
   # arc-laravel is excluded from the workspace (edition 2024 and Rust 1.99, above the
   # workspace MSRV), so it has its own job and lockfile.
   arc-laravel:
@@ -547,7 +606,7 @@ jobs:
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [quality, build, msrv, test, coverage, frontend, benthos, docs, integration, bounded-collections, durable-audit, security-session, android-host, arc-laravel, arc-desktop-rune]
+    needs: [quality, build, msrv, test, coverage, frontend, benthos, docs, integration, bounded-collections, durable-audit, security-session, android-host, arc-laravel, arc-desktop-rune, arc-mobile-rune]
     if: always()
     steps:
       - uses: actions/checkout@v4

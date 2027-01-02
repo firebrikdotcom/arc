@@ -73,6 +73,11 @@ jobs:
       - name: Run cargo audit (arc-desktop-rune)
         run: cargo audit --deny warnings -f crates/arc-desktop-rune/Cargo.lock
 
+      # arc-mobile-rune has its own lockfile too (the same Rune graph plus its sample app).
+      # No exceptions today.
+      - name: Run cargo audit (arc-mobile-rune)
+        run: cargo audit --deny warnings -f crates/arc-mobile-rune/Cargo.lock
+
       - name: Upload audit results
         if: failure()
         uses: actions/upload-artifact@v4

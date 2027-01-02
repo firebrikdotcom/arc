@@ -128,6 +128,12 @@ again. The new settings are off by default. Steps for each item:
 - New type `arc_web::ProjectionEngines`: `web::Data<ProjectionEngines>` rebuilds a projection of any
   aggregate by its name. `web::Data<ProjectionEngine>` is still only the engine of the aggregate that
   was registered last.
+- **`arc-mobile-rune` (preview)**: Arc's Workbench design system on Android and iOS apps built with
+  Rune, over `arc-desktop-rune`: safe-area and soft-keyboard insets, 48 pt (Android) and 44 pt (iOS)
+  touch targets, mobile shells and Android Back, plus a sample app with an Android manifest and
+  phone-size tests. Its own workspace and CI job; not on crates.io, see
+  [Workbench on Mobile (Rune)](docs/mobile-rune.md#use-it-from-git). Not yet run on a device,
+  emulator or Simulator.
 
 ### Changed
 
@@ -141,6 +147,12 @@ again. The new settings are off by default. Steps for each item:
 - **`arc-workbench-rune` is renamed `arc-desktop-rune`** (directory `crates/arc-desktop-rune`,
   library `arc_desktop_rune`), along with its CI job. It is still a preview and is not on crates.io; a
   Rust app can use it as a git dependency, see [Workbench Design System (Rune)](docs/desktop-rune.md#use-it-from-git).
+- **`arc-desktop-rune` serves touch screens too**, with no change to its desktop rendering: a new
+  `Ui::min_target` (24 pt by default, `Ui::with_min_target`) that pressable controls, and the
+  collapsed rail, grow to; email fields set the email keyboard and `FieldSpec::enter_key` labels a
+  virtual keyboard's Enter key; `layout::focused_body` and `layout::stacked_body` are the shells' columns without their scroll
+  viewports. `Ui` and `FieldSpec` have new public fields, for code that builds them as literals.
+  See [Shared with mobile](docs/desktop-rune.md#shared-with-mobile).
 - **Arc crates are versioned and published independently.** A compatible release of one crate no
   longer moves the others. `scripts/crates.py` bumps, checks and publishes them; see
   [Publishing Arc Crates](docs/publishing-crates.md).
