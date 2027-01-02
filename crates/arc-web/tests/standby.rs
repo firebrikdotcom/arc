@@ -1,4 +1,4 @@
-//! `ArcAppBuilder::start_in_standby` and `ServerHandle::activate` (ADR 0010), on SQLite.
+//! `ArcAppBuilder::start_in_standby` and `ServerHandle::activate` (ADR 0011), on SQLite.
 use actix_web::{web, HttpResponse};
 use arc_core::projection::ExternalProjectionError;
 use arc_core::session::{SessionRecord, SessionStore, SessionStoreError};

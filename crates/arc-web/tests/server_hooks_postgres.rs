@@ -1,4 +1,4 @@
-//! The server hooks of `ArcAppBuilder` (ADR 0010) on PostgreSQL. Against a live database when
+//! The server hooks of `ArcAppBuilder` (ADR 0011) on PostgreSQL. Against a live database when
 //! `ARC_POSTGRES_TEST_DATABASE_URL` is set; otherwise the tests return early.
 #![cfg(feature = "postgres")]
 use actix_web::web;

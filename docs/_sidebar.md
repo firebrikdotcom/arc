@@ -62,7 +62,7 @@
   * [ADR 0007: Multi-aggregate Transactions](architecture-decisions/0007-multi-aggregate-transactions.md)
   * [ADR 0008: Forgettable Payloads](architecture-decisions/0008-forgettable-payloads.md)
   * [ADR 0009: Actor Signing and EventStore Errors](architecture-decisions/0009-actor-signing-and-event-store-errors.md)
-  * [ADR 0010: Server Hooks](architecture-decisions/0010-server-hooks.md)
+  * [ADR 0011: Server Hooks](architecture-decisions/0011-server-hooks.md)
 
 * Help
   * [Troubleshooting](troubleshooting.md)

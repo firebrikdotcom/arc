@@ -6,7 +6,7 @@ allow only one writer, or to hand over from an old copy to a new one during a de
 
 Everything here is optional. An application that uses none of it behaves as before. Arc has no writer
 lock of its own: which lock to use depends on your platform, so it belongs to your application. The
-reasons are in [ADR 0010](architecture-decisions/0010-server-hooks.md).
+reasons are in [ADR 0011](architecture-decisions/0011-server-hooks.md).
 
 | Builder method | What it does |
 |---|---|

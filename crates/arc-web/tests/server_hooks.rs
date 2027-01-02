@@ -1,4 +1,4 @@
-//! The server hooks of `ArcAppBuilder` (ADR 0010), on SQLite.
+//! The server hooks of `ArcAppBuilder` (ADR 0011), on SQLite.
 use actix_web::web;
 use arc_core::command_bus::SnapshotPolicy;
 use arc_web::helpers::config::DatabaseDriver;

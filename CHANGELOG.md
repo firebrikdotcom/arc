@@ -121,7 +121,7 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
   `ArcAppBuilder::on_startup` (before the database and the port), `on_ready` (the server answers requests;
   it gets the real addresses) and `on_shutdown` (after Arc's own work has stopped, with a
   `ShutdownReport`). `server_handle().stop()` stops the server from code. Arc has no writer lock: it
-  belongs to the application. Nothing changes without them. See docs/server-hooks.md and ADR 0010.
+  belongs to the application. Nothing changes without them. See docs/server-hooks.md and ADR 0011.
 - **Supplied stores.** `ArcAppBuilder::register_aggregate_with_stores` takes stores that the application
   builds, and keeps projectors, the snapshot policy and NATS. `es_stack::build_stores_with` and
   `StoreOptions` build Arc's stores with a PostgreSQL write guard.

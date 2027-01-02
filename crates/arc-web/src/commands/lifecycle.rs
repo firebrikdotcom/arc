@@ -1,5 +1,5 @@
 //! What `ArcAppBuilder::serve` does, in order: check every setting, build the stores and sync the
-//! projections, serve, and drain. The steps are those of ADR 0010.
+//! projections, serve, and drain. The steps are those of ADR 0011.
 use crate::commands::serve::{
     build_session_store, catch_up_interval_from_env, configure_aggregates, drain,
     ensure_distinct_projection_names, ensure_supplied_stack_event_bus, event_bus_mode,

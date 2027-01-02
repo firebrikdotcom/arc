@@ -1,4 +1,4 @@
-# ADR 0010: Server hooks
+# ADR 0011: Server hooks
 
 - Status: **Proposed** (2027-01-02)
 - Date: 2027-01-02

@@ -1,4 +1,4 @@
-//! The server hooks of `ArcAppBuilder` (ADR 0010) with `EVENT_BUS=nats`, against a `nats-server`
+//! The server hooks of `ArcAppBuilder` (ADR 0011) with `EVENT_BUS=nats`, against a `nats-server`
 //! that the test starts. Without the binary the tests return early.
 #![cfg(feature = "nats")]
 use arc_core::audit::AuditMetadata;
