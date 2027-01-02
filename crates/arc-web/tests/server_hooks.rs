@@ -1,6 +1,9 @@
 //! The server hooks of `ArcAppBuilder` (ADR 0010), on SQLite.
 use actix_web::web;
-use arc_web::{ArcAppBuilder, ArcPlugin, Ready, ServerState};
+use arc_core::command_bus::SnapshotPolicy;
+use arc_web::helpers::config::DatabaseDriver;
+use arc_web::helpers::es_stack::{build_stores_with, StoreOptions};
+use arc_web::{ArcApp, ArcAppBuilder, ArcPlugin, Ready, ServerState};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -623,4 +626,84 @@ async fn ready_lists_projections_that_failed_to_sync() {
     assert_eq!(failure.aggregate, Some(("Item".into(), "bad".into())));
     ready.handle().stop();
     end(serving).await.unwrap();
+}
+
+// ---- supplied stores (#60)
+
+#[actix_web::test]
+async fn supplied_stores_keep_projectors_and_snapshot_policy() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    database.append("before").await;
+    let _env = settings(database.url(), &[]);
+    let url = database.url().to_owned();
+    let app = ArcApp::builder()
+        .register_aggregate_with_stores::<Item>(move |schema| {
+            let url = url.clone();
+            Box::pin(async move {
+                let options = StoreOptions::new().with_schema(schema);
+                build_stores_with(DatabaseDriver::Sqlite, &url, options).await
+            })
+        })
+        .snapshot_policy(Some(SnapshotPolicy::EveryNEvents(2)))
+        .register_projector(Items::default(), "items")
+        .register_routes(routes);
+    let (serving, ready) = start(app).await;
+    let address = ready.addresses()[0];
+    assert_eq!(status(address, "GET", "/items/before").await, 200);
+    assert_eq!(status(address, "POST", "/items/1").await, 201);
+    assert_eq!(status(address, "GET", "/items/1").await, 200);
+    assert_eq!(database.count("snapshots"), 0);
+    assert_eq!(status(address, "POST", "/items/1").await, 201);
+    assert_eq!(database.count("snapshots"), 1);
+    ready.handle().stop();
+    end(serving).await.unwrap();
+}
+
+/// Needs no NATS server: the store is refused before Arc connects, and before the sync.
+#[cfg(feature = "nats")]
+#[actix_web::test]
+async fn nats_with_stores_without_durable_publication_fails_before_the_port() {
+    use arc_core::{event_store::InMemoryEventStore, read_model_store::InMemoryReadModelStore};
+    use arc_web::helpers::es_stack::EsStores;
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[("EVENT_BUS", "nats")]);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let app = ArcApp::builder()
+        .register_aggregate_with_stores::<Item>(|_| {
+            Box::pin(async {
+                Ok(EsStores {
+                    command_event_store: Box::new(InMemoryEventStore::new()),
+                    projection_event_store: Box::new(InMemoryEventStore::new()),
+                    read_model_store: Arc::new(InMemoryReadModelStore::new()),
+                })
+            })
+        })
+        .register_routes(routes);
+    let port = taken.local_addr().unwrap().port();
+    let error = fails_after_the_startup_hook(app, port).await;
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .contains("durable event publication is unavailable"),
+        "{error}"
+    );
+}
+
+/// The factory is the application's: it runs after the startup hook, and its error ends the start.
+#[actix_web::test]
+async fn a_failing_store_factory_ends_the_start() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let app = ArcApp::builder()
+        .register_aggregate_with_stores::<Item>(|_| {
+            Box::pin(async { Err(io::Error::new(io::ErrorKind::TimedOut, "no stores")) })
+        })
+        .register_routes(routes);
+    let error = fails_after_the_startup_hook(app, 0).await;
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "failed to initialize stores: no stores");
 }

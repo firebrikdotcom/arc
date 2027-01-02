@@ -22,6 +22,9 @@ use arc_es_sqlite::{SqliteEventStore, SqliteReadModelStore};
 use std::io;
 use std::sync::Arc;
 
+#[cfg(feature = "postgres")]
+pub use arc_es_postgres::WriteGuard;
+
 /// Bundle of constructed components — the parts external code keeps a
 /// handle on after wiring.
 pub struct EsStack<A: Aggregate> {
@@ -73,6 +76,51 @@ pub struct EsStores {
     pub read_model_store: Arc<dyn ReadModelStore>,
 }
 
+/// What [`build_stores_with`] does with the schema of the database.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SchemaSetup {
+    /// Create or upgrade what the stores own, as [`build_stores`] does.
+    #[default]
+    Run,
+}
+
+/// Options of [`build_stores_with`].
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct StoreOptions {
+    /// What to do with the schema.
+    pub schema: SchemaSetup,
+    /// Checked in every write transaction of the event store. PostgreSQL only.
+    #[cfg(feature = "postgres")]
+    pub write_guard: Option<Arc<dyn WriteGuard>>,
+}
+
+impl StoreOptions {
+    /// What [`build_stores`] uses: the schema is set up, and there is no write guard.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Change what to do with the schema.
+    #[must_use]
+    pub fn with_schema(mut self, schema: SchemaSetup) -> Self {
+        self.schema = schema;
+        self
+    }
+
+    /// Check `guard` in every write transaction of the event store
+    /// (`PostgresEventStore::with_write_guard`). Give the stores of every aggregate the same `Arc`:
+    /// a transaction over two aggregates needs one guard.
+    #[cfg(feature = "postgres")]
+    #[must_use]
+    pub fn with_write_guard(mut self, guard: Arc<dyn WriteGuard>) -> Self {
+        self.write_guard = Some(guard);
+        self
+    }
+}
+
 /// Construct the event store and read-model store for the selected driver.
 /// Domain code never sees the concrete type — only `Box<dyn EventStore>` and
 /// `Arc<dyn ReadModelStore>`.
@@ -86,9 +134,43 @@ pub async fn build_stores(
     driver: DatabaseDriver,
     database_url: &str,
 ) -> Result<EsStores, Box<dyn std::error::Error>> {
+    build_with_options(driver, database_url, StoreOptions::default()).await
+}
+
+/// [`build_stores`] with options: for an application that gives its event store a write guard, for
+/// example with `ArcAppBuilder::register_aggregate_with_stores`. Guide: `docs/server-hooks.md`.
+///
+/// # Errors
+///
+/// As [`build_stores`]; `InvalidInput` for a write guard with SQLite, which has none.
+pub async fn build_stores_with(
+    driver: DatabaseDriver,
+    database_url: &str,
+    options: StoreOptions,
+) -> io::Result<EsStores> {
+    #[cfg(feature = "postgres")]
+    if driver == DatabaseDriver::Sqlite && options.write_guard.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a write guard needs PostgreSQL; the SQLite event store has none",
+        ));
+    }
+    build_with_options(driver, database_url, options)
+        .await
+        .map_err(|error| match error.downcast::<io::Error>() {
+            Ok(error) => *error,
+            Err(error) => io::Error::other(error.to_string()),
+        })
+}
+
+async fn build_with_options(
+    driver: DatabaseDriver,
+    database_url: &str,
+    options: StoreOptions,
+) -> Result<EsStores, Box<dyn std::error::Error>> {
     match driver {
-        DatabaseDriver::Sqlite => build_sqlite_stores(database_url).await,
-        DatabaseDriver::Postgres => build_postgres_stores(database_url).await,
+        DatabaseDriver::Sqlite => build_sqlite_stores(database_url, options).await,
+        DatabaseDriver::Postgres => build_postgres_stores(database_url, options).await,
     }
 }
 
@@ -125,7 +207,10 @@ pub fn check_store_settings(driver: DatabaseDriver) -> io::Result<()> {
 }
 
 #[cfg(feature = "sqlite")]
-async fn build_sqlite_stores(database_url: &str) -> Result<EsStores, Box<dyn std::error::Error>> {
+async fn build_sqlite_stores(
+    database_url: &str,
+    _options: StoreOptions,
+) -> Result<EsStores, Box<dyn std::error::Error>> {
     let event_store = build_sqlite_event_store(database_url).await?;
     let read_model_store: Arc<dyn ReadModelStore> =
         Arc::new(SqliteReadModelStore::new(database_url).await?);
@@ -195,17 +280,23 @@ pub async fn remove_events_append_only(
 }
 
 #[cfg(not(feature = "sqlite"))]
-async fn build_sqlite_stores(_database_url: &str) -> Result<EsStores, Box<dyn std::error::Error>> {
+async fn build_sqlite_stores(
+    _database_url: &str,
+    _options: StoreOptions,
+) -> Result<EsStores, Box<dyn std::error::Error>> {
     Err("DATABASE_DRIVER=sqlite requires building with the `sqlite` cargo feature".into())
 }
 
 #[cfg(feature = "postgres")]
-async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn std::error::Error>> {
+async fn build_postgres_stores(
+    database_url: &str,
+    options: StoreOptions,
+) -> Result<EsStores, Box<dyn std::error::Error>> {
     use arc_es_postgres::{PostgresEventStore, PostgresReadModelStore};
 
     let append_only = config::events_append_only()?;
     let forgettable = config::forgettable_payloads()?;
-    let event_store = match config::event_integrity()? {
+    let mut event_store = match config::event_integrity()? {
         Some((key, key_id, sign_actor)) => {
             PostgresEventStore::new_with_integrity_key(database_url, key, key_id)
                 .await?
@@ -215,6 +306,9 @@ async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn s
     }
     .with_append_only(append_only)
     .with_forgettable_payloads(forgettable);
+    if let Some(guard) = options.write_guard {
+        event_store = event_store.with_write_guard(guard);
+    }
     event_store.initialize_schema().await?;
 
     let read_model_store_impl = PostgresReadModelStore::new(database_url).await?;
@@ -231,6 +325,7 @@ async fn build_postgres_stores(database_url: &str) -> Result<EsStores, Box<dyn s
 #[cfg(not(feature = "postgres"))]
 async fn build_postgres_stores(
     _database_url: &str,
+    _options: StoreOptions,
 ) -> Result<EsStores, Box<dyn std::error::Error>> {
     Err("DATABASE_DRIVER=postgres requires building with the `postgres` cargo feature".into())
 }

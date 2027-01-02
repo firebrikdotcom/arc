@@ -208,3 +208,34 @@ async fn transaction_across_two_stacks() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_file(path);
 }
+
+/// What the options stand for without a change, and the one that SQLite has no use for.
+#[tokio::test]
+async fn default_store_options_match_build_stores() {
+    use es_stack::{build_stores, build_stores_with, SchemaSetup, StoreOptions};
+    let options = StoreOptions::new();
+    assert_eq!(options.schema, SchemaSetup::Run);
+    #[cfg(feature = "postgres")]
+    {
+        struct Never;
+        #[async_trait]
+        impl es_stack::WriteGuard for Never {
+            async fn check(
+                &self,
+                _: &mut sqlx_postgres::PgConnection,
+            ) -> arc_core::event_store::EventStoreResult<()> {
+                unreachable!()
+            }
+        }
+        assert!(options.write_guard.is_none());
+        let guarded = StoreOptions::new().with_write_guard(Arc::new(Never));
+        let refused = build_stores_with(DatabaseDriver::Sqlite, "unused.sqlite", guarded).await;
+        let error = refused.err().expect("SQLite has no write guard");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+    // The same errors too.
+    let (driver, url) = (DatabaseDriver::Sqlite, "/missing-directory/events.sqlite");
+    let old = build_stores(driver, url).await.err().unwrap();
+    let new = build_stores_with(driver, url, options).await.err().unwrap();
+    assert_eq!(old.to_string(), new.to_string());
+}

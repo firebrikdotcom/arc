@@ -103,7 +103,7 @@ impl Settings {
                 RetryPolicy::from_env().map_err(|error| invalid(error.to_string()))?,
             )
         };
-        if !app.aggregates.iter().all(|a| a.supplied_stack) {
+        if !app.aggregates.iter().all(|a| a.supplied_stores) {
             es_stack::check_store_settings(database.driver)?;
         }
         let access_log = AccessLogSettings::read(|key| env::var(key).ok())?;

@@ -88,3 +88,5 @@ tokio = { workspace = true, features = ["test-util"] }
 # Live Postgres session-store tests isolate themselves in a fresh schema.
 sqlx-core.workspace = true
 sqlx-postgres.workspace = true
+# The tests that run a server with EVENT_BUS=nats read what it published.
+async-nats.workspace = true

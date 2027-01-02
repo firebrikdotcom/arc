@@ -51,7 +51,7 @@ mod server;
 pub mod ui;
 pub mod websocket;
 
-pub use commands::serve::ProjectionEngines;
+pub use commands::serve::{ProjectionEngines, StoresFuture};
 pub use server::{FlushFailure, Ready, ServerHandle, ServerState, ShutdownReport};
 pub use ui::{UiContribution, UiHost, UiRegistry};
 
@@ -104,6 +104,8 @@ struct AggregateRegistration {
     snapshot_policy: Option<SnapshotPolicy>,
     build: Box<AggregateBuildFn>,
     supplied_stack: bool,
+    /// Whether the application builds the stores (a supplied stack has its own too).
+    supplied_stores: bool,
     /// Projection names of a supplied stack's engine (its projectors are not
     /// in `projectors`).
     supplied_projections: Vec<String>,
@@ -127,18 +129,21 @@ impl AggregateRegistration {
 }
 
 impl AggregateRegistration {
-    fn new<A: Aggregate + 'static>() -> Self {
+    /// `factory` builds the stores; without one they are Arc's own.
+    fn new<A: Aggregate + 'static>(factory: Option<Arc<commands::serve::StoreFactory>>) -> Self {
         Self {
             type_id: TypeId::of::<A>(),
             aggregate_type: A::aggregate_type(),
             projectors: Vec::new(),
             snapshot_policy: None,
             supplied_stack: false,
+            supplied_stores: factory.is_some(),
             supplied_projections: Vec::new(),
             build: Box::new(|projectors, snapshot_policy, setup| {
                 Box::pin(commands::serve::build_aggregate_runtime::<A>(
                     projectors,
                     snapshot_policy,
+                    factory,
                     setup,
                 ))
             }),
@@ -242,7 +247,41 @@ impl ArcAppBuilder {
     }
     /// Register a writable aggregate type. Arc creates and injects a distinct
     /// `CommandBus<A>` for every call.
-    pub fn register_aggregate<A: Aggregate + 'static>(mut self) -> Self {
+    pub fn register_aggregate<A: Aggregate + 'static>(self) -> Self {
+        self.add_aggregate::<A>(AggregateRegistration::new::<A>(None))
+    }
+
+    /// [`Self::register_aggregate`] with stores that the application builds, for example with a
+    /// PostgreSQL write guard. Projectors, the snapshot policy and `EVENT_BUS=nats` work as with
+    /// Arc's own stores. Guide: `docs/server-hooks.md`.
+    ///
+    /// ```ignore
+    /// .register_aggregate_with_stores::<Order>(move |schema| {
+    ///     let (url, guard) = (url.clone(), guard.clone());
+    ///     Box::pin(async move {
+    ///         let options = StoreOptions::new().with_schema(schema).with_write_guard(guard);
+    ///         es_stack::build_stores_with(DatabaseDriver::Postgres, &url, options).await
+    ///     })
+    /// })
+    /// ```
+    ///
+    /// `factory` runs after the startup hooks. Its argument says what to do with the schema; pass it
+    /// on, or follow it when you build the stores in another way.
+    ///
+    /// The stores and `DATABASE_URL` must name the same database: the JWT sessions and the check
+    /// that the database exists use `DATABASE_URL`. With `EVENT_BUS=nats`, an event store without
+    /// durable publication stops the start.
+    pub fn register_aggregate_with_stores<A: Aggregate + 'static>(
+        self,
+        factory: impl Fn(helpers::es_stack::SchemaSetup) -> StoresFuture + Send + Sync + 'static,
+    ) -> Self {
+        self.add_aggregate::<A>(AggregateRegistration::new::<A>(Some(Arc::new(factory))))
+    }
+
+    fn add_aggregate<A: Aggregate + 'static>(
+        mut self,
+        registration: AggregateRegistration,
+    ) -> Self {
         assert!(
             !self
                 .aggregates
@@ -251,7 +290,7 @@ impl ArcAppBuilder {
             "aggregate type {} is already registered",
             A::aggregate_type()
         );
-        self.aggregates.push(AggregateRegistration::new::<A>());
+        self.aggregates.push(registration);
         self
     }
 
@@ -274,23 +313,16 @@ impl ArcAppBuilder {
     /// database: the server's health check and its JWT session store still
     /// read those variables, not the database the stack was built on.
     pub fn register_aggregate_with_stack<A: Aggregate + 'static>(
-        mut self,
+        self,
         stack: helpers::es_stack::SharedStack<A>,
     ) -> Self {
-        assert!(
-            !self
-                .aggregates
-                .iter()
-                .any(|registration| registration.type_id == TypeId::of::<A>()),
-            "aggregate type {} is already registered",
-            A::aggregate_type()
-        );
-        self.aggregates.push(AggregateRegistration {
+        self.add_aggregate::<A>(AggregateRegistration {
             type_id: TypeId::of::<A>(),
             aggregate_type: A::aggregate_type(),
             projectors: Vec::new(),
             snapshot_policy: None,
             supplied_stack: true,
+            supplied_stores: true,
             supplied_projections: stack.projection_engine.projection_names(),
             build: Box::new(move |_, _, setup| {
                 Box::pin(async move {
@@ -308,8 +340,7 @@ impl ArcAppBuilder {
                     Ok((runtime, Vec::new()))
                 })
             }),
-        });
-        self
+        })
     }
 
     /// Register all projectors for the most recently registered aggregate.

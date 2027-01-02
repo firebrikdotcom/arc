@@ -735,6 +735,7 @@ dependencies = [
  "arc-es-sqlite",
  "arc-stack",
  "argon2",
+ "async-nats",
  "async-trait",
  "chrono",
  "diesel",

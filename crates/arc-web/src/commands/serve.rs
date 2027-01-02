@@ -1,5 +1,5 @@
 use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
-use crate::helpers::es_stack;
+use crate::helpers::es_stack::{self, EsStores, SchemaSetup, StoreOptions};
 use crate::server::{FlushFailure, ShutdownReport};
 use crate::{AggregateRegistration, ProjectorReg};
 use actix_web::web;
@@ -499,6 +499,25 @@ pub(crate) struct AggregateSetup {
     pub(crate) retry_policy: RetryPolicy,
 }
 
+/// Builds the stores of one aggregate; called once more for every setup of the schema.
+pub(crate) type StoreFactory = dyn Fn(SchemaSetup) -> StoresFuture + Send + Sync;
+
+/// What the factory of
+/// [`ArcAppBuilder::register_aggregate_with_stores`](crate::ArcAppBuilder::register_aggregate_with_stores)
+/// returns: `Box::pin(async move { .. })`.
+pub type StoresFuture = BoxFuture<'static, io::Result<EsStores>>;
+
+/// Arc's own stores, for `register_aggregate`.
+fn arc_stores(database: DatabaseConfig) -> Arc<StoreFactory> {
+    Arc::new(move |schema| {
+        let database = database.clone();
+        Box::pin(async move {
+            let options = StoreOptions::new().with_schema(schema);
+            es_stack::build_stores_with(database.driver, &database.url, options).await
+        })
+    })
+}
+
 /// A built runtime, and the projections that its startup sync could not bring up to date.
 pub(crate) type Built = (BuiltAggregateRuntime, Vec<SyncFailure>);
 
@@ -506,11 +525,27 @@ pub(crate) type Built = (BuiltAggregateRuntime, Vec<SyncFailure>);
 pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     projectors: Vec<ProjectorReg>,
     snapshot_policy: Option<SnapshotPolicy>,
+    factory: Option<Arc<StoreFactory>>,
     setup: AggregateSetup,
 ) -> io::Result<Built> {
-    let stores = es_stack::build_stores(setup.database.driver, &setup.database.url)
-        .await
-        .map_err(|error| io::Error::other(format!("failed to initialize stores: {error}")))?;
+    let factory = factory.unwrap_or_else(|| arc_stores(setup.database.clone()));
+    let stores = factory(SchemaSetup::Run).await.map_err(|error| {
+        let message = format!("failed to initialize stores: {error}");
+        io::Error::new(error.kind(), message)
+    })?;
+    if setup.event_bus == EventBusMode::Nats
+        && !stores.command_event_store.supports_durable_publication()
+    {
+        // Before the sync: it would be for nothing.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "durable event publication is unavailable: the event store of aggregate {} does not \
+                 support it, and EVENT_BUS=nats needs it",
+                A::aggregate_type()
+            ),
+        ));
+    }
     let read_model_store = stores.read_model_store.clone();
 
     let mut projection_engine = ProjectionEngine::new(stores.projection_event_store);
