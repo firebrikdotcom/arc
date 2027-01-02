@@ -10,7 +10,9 @@ use arc_web::helpers::config::DatabaseDriver;
 use arc_web::http::errors::AppError;
 use arc_web::{build_stores_with, StoreOptions, WriteGuard};
 use arc_web::{ArcApp, ArcAppBuilder, ServerHandle};
-use sqlx_core::{connection::Connection as _, query::query, query_scalar::query_scalar};
+use sqlx_core::{
+    connection::Connection as _, query::query, query_scalar::query_scalar, raw_sql::raw_sql,
+};
 use sqlx_postgres::PgConnection;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -433,6 +435,10 @@ impl WriteGuard for Epoch {
 
 const ANSWER: Duration = Duration::from_secs(5);
 
+/// PostgreSQL ends the session, and with it the lock, 25 seconds after it last heard from a lost host.
+const KEEPALIVE: &str = "SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; \
+    SET tcp_keepalives_count = 3; SET tcp_user_timeout = 25000";
+
 async fn take_lock(url: &str) -> PgConnection {
     loop {
         match tokio::time::timeout(ANSWER, try_lock(url)).await {
@@ -447,6 +453,7 @@ async fn take_lock(url: &str) -> PgConnection {
 
 async fn try_lock(url: &str) -> Result<Option<PgConnection>, sqlx_core::Error> {
     let mut connection = PgConnection::connect(url).await?;
+    raw_sql(KEEPALIVE).execute(&mut connection).await?;
     let taken: bool = query_scalar("SELECT pg_try_advisory_lock(hashtext(current_schema()))")
         .fetch_one(&mut connection)
         .await?;
@@ -550,6 +557,35 @@ async fn end_lock_session(schema: &Schema) {
         )
         .await;
     assert_eq!(ended, 1);
+}
+
+/// The settings are in force on the connection of the lock, and with the `DATABASE_URL` of the guide.
+/// On a Unix socket they would read as 0.
+#[actix_web::test]
+async fn a_lost_host_ends_its_sessions_soon() {
+    let Some(schema) = Schema::empty().await else {
+        return;
+    };
+    let url = format!(
+        "{}&options=-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5\
+         %20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D25000",
+        schema.url
+    );
+    for mut connection in [
+        take_lock(&schema.url).await,
+        PgConnection::connect(&url).await.unwrap(),
+    ] {
+        let settings: String = query_scalar(
+            "SELECT concat_ws(' ', current_setting('tcp_keepalives_idle'), \
+             current_setting('tcp_keepalives_interval'), current_setting('tcp_keepalives_count'), \
+             current_setting('tcp_user_timeout'))",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+        assert_eq!(settings, "10 5 3 25000");
+        connection.close().await.unwrap();
+    }
 }
 
 /// A lock that is lost stops the server, also in the middle of an activation.

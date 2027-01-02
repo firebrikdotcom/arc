@@ -239,13 +239,13 @@ impl BuiltAggregateRuntime {
                             .await
                             .unwrap_or_else(|_| {
                                 Err(EventStoreError::database(format!(
-                                    "not saved within {} seconds",
+                                    "the flush did not end within {} seconds",
                                     FLUSH_SHUTDOWN_TIMEOUT.as_secs()
                                 )))
                             });
                     if let Err(error) = &flushed {
                         warn!(aggregate_type = A::aggregate_type(), %error,
-                            "publication acknowledgements not flushed at shutdown; they will be redelivered");
+                            "the last flush of publication acknowledgements failed; their events may be delivered again");
                     }
                     AggregateDrain {
                         deliveries_timed_out,

@@ -413,8 +413,9 @@ impl Ready {
 pub struct ShutdownReport {
     /// The aggregate types whose after-response deliveries were still running after ten seconds.
     pub deliveries_timed_out: Vec<String>,
-    /// The publication acknowledgements that could not be stored, or not within ten seconds. Their
-    /// events are delivered again.
+    /// The aggregate types whose last flush of publication acknowledgements failed, or did not end
+    /// within ten seconds. Their events may be delivered again: the acknowledgements can be stored
+    /// already when only the move of the cursor failed.
     pub flush_failures: Vec<FlushFailure>,
     /// The publication relay or the projection catch-up did not finish its pass within ten
     /// seconds and was aborted.
@@ -440,7 +441,7 @@ impl ShutdownReport {
     }
 }
 
-/// The acknowledgements of one aggregate that [`ShutdownReport`] reports as not stored.
+/// The failed last flush of one aggregate in a [`ShutdownReport`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlushFailure {

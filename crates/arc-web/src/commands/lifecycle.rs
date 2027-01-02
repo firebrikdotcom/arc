@@ -900,7 +900,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_flush_that_hangs_or_panics_is_reported_and_the_hook_runs() {
         for (flush, seconds, text) in [
-            (Flush::Hangs, 10, "not saved within 10 seconds"),
+            (Flush::Hangs, 10, "did not end within 10 seconds"),
             (Flush::Panics, 0, "panicked: a bug in the store"),
         ] {
             let journal = Journal::default();
