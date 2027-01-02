@@ -61,10 +61,16 @@ hold a lock, so **all** shutdown hooks run; a hook must accept that its counterp
 
 They run in reverse registration order, each one even when another failed. `serve` returns the first
 error: the one that stopped the server, else the one of a shutdown hook. A panic in a hook is
-reported as an error.
+reported as an error. A panic while an aggregate is drained, for example in a supplied store, is a flush
+failure in the report, and the hooks still run.
 
 A hook that is cancelled or fails cleans up what it holds itself, by dropping it. Dropping the `serve`
-future (for example with `JoinHandle::abort`) runs no shutdown hook: there is nobody left to await it.
+future (for example with `JoinHandle::abort`) runs no shutdown hook: there is nobody left to await it. It
+does close the port, in a task of its own: Actix would go on serving on its threads otherwise. The state
+is `Stopped` when that is done.
+
+A stop by a signal also stops the Actix system at the end, whether it came during the start or later, as
+Actix does. A process that spawned `serve` and waits in `System::run` ends then.
 
 ### What has stopped when they run
 
@@ -75,8 +81,14 @@ Then Arc waits for deliveries, flushes the acknowledgements and calls the hooks 
 `ShutdownReport` of what did not end in time.
 
 Flushes of one process take turns. A flush whose caller was cancelled keeps its turn until its SQLite
-statement has ended, so the last flush never overlaps one of the relay. The last flush has no time limit
-of its own. When it fails, the report says so.
+statement has ended, so the last flush never overlaps one of the relay. SQLite bounds such a statement
+with its busy timeout. A PostgreSQL connection can die without an error, so there a flush gives its turn
+back after 30 seconds. The last flush gets ten seconds for each aggregate. When it fails or takes longer,
+the report says so.
+
+On PostgreSQL the last flush can save the acknowledgements and still not move the cursor, because another
+session has locked `events`. That is no failure: nothing is delivered again. A background flush that comes
+later does not move it either, so nothing is written after a clean report.
 
 Requests that did not end within 30 seconds, or were cut off by SIGINT or SIGQUIT, are in the report too
 (`work_cut_off`).
@@ -98,7 +110,9 @@ Stores without durable publication are refused with `EVENT_BUS=nats` before anyt
 the start of a transaction, for each of its commands and before its commit, and before a subject
 erasure. The error is the new `CommandBusError::WritesRefused` or `EventStoreError::WritesRefused`. It
 is not transient, so it is never retried. `AppError` answers it with 503. A write guard that returns
-`EventStoreError::WritesRefused` gets the same answer.
+`EventStoreError::WritesRefused` gets the same answer. The relay publishes nothing while the guard
+refuses its acknowledgements that way: it would publish the same events in every pass, and they are the new
+writer's to publish.
 
 Both enums are non-exhaustive since 0.14, so this breaks no application.
 
@@ -122,8 +136,11 @@ relay, and only then accepts writes.
   start; it is in the result.
 - **Who waits.** Activation runs in `serve`, so it goes on when its caller is dropped. A call before the
   port is open waits for it. A startup hook must not await it, because the port opens only after the hook.
-- **Schema check.** Missing tables or columns, or a column of another type, fail the start and are named. A
-  missing index or append-only trigger does not: reads work without them, and activation adds them.
+- **Schema check.** Missing tables or columns fail the start and are named, and so does another type of
+  `events.payload` or `snapshots.state` on PostgreSQL. Other types are not compared. A
+  missing index or append-only trigger does not fail it: reads work without them, and activation adds them. A table that a projector creates in `init` is missing until a server without standby ran.
+- **Read models.** The engine refuses every method that changes one, not only the endpoint: handlers hold
+  the same engine. The activation syncs with a method of its own, `sync_while_refusing`.
 - **Supplied stacks** cannot start in standby: their schema was set up before `serve`.
 
 The four open points of #62:
@@ -149,6 +166,8 @@ The four open points of #62:
   - Flushes of one process take turns (see above), so one can wait for another.
   - Invalid settings of the stores are `InvalidInput` instead of `Other`, and other store errors keep the
     kind of their cause. When two things are wrong, another one can be reported first.
+  - A last flush that hangs is given up after ten seconds.
+  - Dropping the `serve` future closes the port.
 - A stop can take up to ten seconds longer when a relay or catch-up pass hangs.
 - With hooks, a process that ignores cancellation (blocking code in an async hook) also delays signals.
 - The API only grows: two error variants, new builder methods and new types, `#[non_exhaustive]` with

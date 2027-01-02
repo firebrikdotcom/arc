@@ -95,7 +95,8 @@ database, so everything it reads must be there. The message names all tables and
 
 - **SQLite:** run `make migrate`.
 - **PostgreSQL:** start one server without standby. It creates or upgrades Arc's tables.
-- `standby cannot read view ...` is about a table of your application: run its migrations.
+- `standby cannot read view ...` is about a table of your application: run its migrations. When the
+  projector creates that table in `init`, start one server of this version without standby first.
 
 ## A projection reports `VersionAhead`
 

@@ -344,6 +344,9 @@ stay the same:
   than before can come first. `EVENT_BUS=nats` in a build without the `nats` feature is reported there.
 - At shutdown, the publication relay and the projection catch-up finish their pass before the last
   acknowledgements are saved. A stop can take up to ten seconds longer when one of them hangs.
+- Saving the last acknowledgements is given up after ten seconds for each aggregate, with a warning. Their
+  events are delivered again.
+- Dropping the future of `serve` closes the port. Before, Actix went on serving.
 - At startup, the relay and the periodic catch-up start when the port is open, no longer while the
   other aggregates are still being prepared. A start that fails publishes nothing.
 - An invalid `EVENT_INTEGRITY_*`, `ARC_EVENTS_APPEND_ONLY`, `ARC_FORGETTABLE_PAYLOADS` or
@@ -371,6 +374,15 @@ Err(error) => {
         *response.status_mut() = actix_web::http::StatusCode::SERVICE_UNAVAILABLE;
     }
     response
+}
+```
+
+In a route that erases a person, as in [Forgettable payloads](forgettable-payloads.md#a-generated-app), add
+this before the other `Err` arm of `erase_subject`, with `use arc_core::event_store::EventStoreError;`:
+
+```rust
+Err(error @ EventStoreError::WritesRefused) => {
+    return HttpResponse::ServiceUnavailable().json(json!({ "error": error.to_string() }))
 }
 ```
 

@@ -242,7 +242,7 @@ impl PostgresAccessLogger {
     ///
     /// # Errors
     ///
-    /// A table or column is missing, or has another type; the message names all of them. Also a database error.
+    /// A table or column is missing; the message names all of them. Also a database error.
     pub async fn check_schema(&self) -> Result<(), AccessLogError> {
         let required: [Table; 1] = [(
             "access_log",

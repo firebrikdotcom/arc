@@ -157,6 +157,7 @@ after `ARC_FORGETTABLE_PAYLOADS=true`.
    use super::aggregate::CustomerAggregate;
    use actix_web::{delete, web, HttpResponse, Responder};
    use arc_core::command_bus::CommandBus;
+   use arc_core::event_store::EventStoreError;
    use arc_web::ProjectionEngines;
    use serde_json::json;
 
@@ -172,6 +173,11 @@ after `ARC_FORGETTABLE_PAYLOADS=true`.
    ) -> impl Responder {
        let report = match bus.erase_subject(&id).await {
            Ok(report) => report,
+           // This server accepts no changes at the moment. Nothing was erased.
+           Err(error @ EventStoreError::WritesRefused) => {
+               return HttpResponse::ServiceUnavailable()
+                   .json(json!({ "error": error.to_string() }))
+           }
            Err(error) => {
                return HttpResponse::InternalServerError()
                    .json(json!({ "error": error.to_string() }))
@@ -303,7 +309,7 @@ Arc can erase its own table. It does not know which copies your app made. Work t
 2. **Erase.** One call covers all events of the person, of every aggregate type in this database:
 
    ```rust
-   let report = bus.erase_subject("c-1").await?;   // or erase_subject on the event store
+   let report = bus.erase_subject("c-1").await?;
    ```
 
    `report.events` says how many events lost their fields. If the person has several ids, call it for
@@ -438,7 +444,8 @@ GRANT SELECT, INSERT ON event_personal_erasures TO arc_privacy;
 
 `arc_privacy` has no rights on `events`, so do not start a server with it. Erase with a small program
 that calls `PostgresEventStore::new(url).await?.erase_subject("c-1").await?`. The rebuild in step 3
-still runs with `arc_app`.
+still runs with `arc_app`. Such a program goes past the command bus, so it also erases while the server
+[refuses writes](server-hooks.md#refuse-writes) or is in standby.
 
 ## Limits
 

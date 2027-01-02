@@ -29,7 +29,7 @@ LEFT JOIN pg_attribute a
        ON a.attrelid = to_regclass(r.tbl) AND a.attname = r.col AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY r.n";
 
-/// Every table and column of `tables` that is missing, or has another type, in one message; `None`
+/// Every table and column of `tables` that is missing, or has another type than `tables` says, in one message; `None`
 /// when the schema fits.
 pub(crate) async fn misfit(
     executor: impl sqlx::PgExecutor<'_>,

@@ -1752,7 +1752,8 @@ impl PostgresEventStore {
     ///
     /// # Errors
     ///
-    /// A table or column is missing, or has another type; the message names all of them. Also a database error.
+    /// A table or column is missing, or `events.payload` or `snapshots.state` has another type (other
+    /// types are not compared); the message names all of them. Also a database error.
     pub async fn check_schema(&self) -> EventStoreResult<()> {
         let mut required = REQUIRED.to_vec();
         if self.forgettable {

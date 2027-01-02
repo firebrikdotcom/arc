@@ -129,7 +129,7 @@ impl PostgresReadModelStore {
     ///
     /// # Errors
     ///
-    /// A table or column is missing, or has another type; the message names all of them. Also a database error.
+    /// A table or column is missing; the message names all of them. Also a database error.
     pub async fn check_schema(&self) -> ReadModelResult<()> {
         let required: [Table; 1] = [(
             "projection_checkpoints",

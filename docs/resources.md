@@ -320,6 +320,10 @@ async fn create_product(
         Ok(_) => HttpResponse::Created().json(json!({
             "id": body.id.clone()
         })),
+        // Nothing was saved, and the request was not wrong: see docs/server-hooks.md.
+        Err(error) if error.is_writes_refused() => {
+            HttpResponse::ServiceUnavailable().json(json!({ "error": error.to_string() }))
+        }
         Err(error) => HttpResponse::BadRequest().json(json!({
             "error": error.to_string()
         })),

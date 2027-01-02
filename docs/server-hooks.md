@@ -70,16 +70,36 @@ lock, and gives it back at the very end. The PostgreSQL examples in this guide n
 ```rust
 use arc_web::ServerHandle;
 use sqlx::{Connection, PgConnection};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
+/// How long the database may take to answer.
+const ANSWER: Duration = Duration::from_secs(5);
+
 /// Waits until no other copy has the lock. The lock lives as long as the connection.
-async fn take_lock(url: &str) -> std::io::Result<PgConnection> {
-    let mut connection = PgConnection::connect(url).await.map_err(std::io::Error::other)?;
-    sqlx::query("SELECT pg_advisory_lock(4217)")
-        .execute(&mut connection)
-        .await
-        .map_err(std::io::Error::other)?;
-    Ok(connection)
+async fn take_lock(url: &str) -> PgConnection {
+    loop {
+        match tokio::time::timeout(ANSWER, try_lock(url)).await {
+            Ok(Ok(Some(lock))) => return lock,
+            Ok(Ok(None)) => {} // Another copy has it.
+            Ok(Err(error)) => tracing::warn!(%error, "cannot ask for the writer lock"),
+            Err(_) => tracing::warn!("no answer about the writer lock"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Asks once, on a new connection.
+async fn try_lock(url: &str) -> Result<Option<PgConnection>, sqlx::Error> {
+    let mut connection = PgConnection::connect(url).await?;
+    let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(4217)")
+        .fetch_one(&mut connection)
+        .await?;
+    if taken {
+        return Ok(Some(connection));
+    }
+    connection.close().await?;
+    Ok(None)
 }
 
 /// Stops the server when the connection, and with it the lock, is lost. A connection that does not
@@ -88,9 +108,9 @@ async fn hold(mut lock: PgConnection, server: ServerHandle, mut release: oneshot
     loop {
         tokio::select! {
             _ = &mut release => break,
-            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+            () = tokio::time::sleep(ANSWER) => {
                 let alive = sqlx::query("SELECT 1").execute(&mut lock);
-                let answer = tokio::time::timeout(std::time::Duration::from_secs(5), alive).await;
+                let answer = tokio::time::timeout(ANSWER, alive).await;
                 if !matches!(answer, Ok(Ok(_))) {
                     server.stop();
                     return;
@@ -105,7 +125,8 @@ let app = ArcApp::builder() /* aggregates, routes */;
 let server = app.server_handle();
 let (release, released) = oneshot::channel();
 app.on_startup(move || async move {
-    let lock = take_lock(&lock_url).await?;
+    let lock = take_lock(&lock_url).await;
+    // With a write guard: take the next epoch here.
     tokio::spawn(hold(lock, server, released));
     Ok(())
 })
@@ -120,6 +141,12 @@ app.on_startup(move || async move {
 .await
 ```
 
+**Ask again and again; do not wait in `SELECT pg_advisory_lock`.** PostgreSQL's `CREATE INDEX
+CONCURRENTLY` waits for every older open statement, and a session that waits for the lock is one. When
+the copy that has the lock builds such an index, which Arc's own schema setup can do, each waits for the
+other. A new connection for every attempt, with a time limit, also gets past a connection that died
+without an error.
+
 **Deploy order.** A copy that waits in `on_startup` does not open its port. Stop the old copy first. If
 your platform waits for the new copy to be ready before it stops the old one, both wait for ever: use
 [standby](#hand-over-without-stopping-reads) then.
@@ -133,17 +160,18 @@ cancelled, and a panic.
 - With two startup hooks of which the second failed, **all** shutdown hooks run. A shutdown hook must
   accept that its counterpart did not run.
 - A startup hook that fails or is cancelled cleans up by itself what it took.
-- It does not run when the process is killed or exits, or when you drop the future of `serve`. Use a
-  lock that ends with its connection or after a time.
-- Arc sets no time limit for it, nor for saving the acknowledgements before it. If your platform kills
-  the process after some time, put `tokio::time::timeout` around slow work in the hook.
+- It does not run when the process is killed or exits, or when you drop the future of `serve` (that
+  closes the port and cuts off the requests). Use a lock that ends with its connection or after a time.
+- Arc sets no time limit for it. If your platform kills the process after some time, put
+  `tokio::time::timeout` around slow work in the hook. Saving the acknowledgements before it takes at
+  most 10 seconds for each aggregate.
 
 The `ShutdownReport` says what did not end in time:
 
 | Field | Meaning |
 |---|---|
 | `deliveries_timed_out` | Aggregate types whose after-response deliveries still ran after 10 seconds |
-| `flush_failures` | Aggregate types whose publication acknowledgements could not be saved, with the error. Their events are delivered again |
+| `flush_failures` | Aggregate types whose publication acknowledgements could not be saved, or not within 10 seconds, with the error. Their events are delivered again |
 | `background_timed_out` | The relay or the catch-up did not end within 10 seconds and was aborted |
 | `work_cut_off` | The start or an activation was cancelled half way, or requests were cut off: after 30 seconds, or by SIGINT or SIGQUIT |
 
@@ -243,11 +271,20 @@ app.register_aggregate_with_stores::<Order>(move |schema| {
 A copy that got the lock takes the next number, before it writes anything:
 
 ```rust
-let mine: i64 = sqlx::query_scalar("UPDATE writer SET epoch = epoch + 1 RETURNING epoch")
-    .fetch_one(&pool)
-    .await?;
-epoch.store(mine, Ordering::SeqCst);
+/// Makes this copy the writer. On the connection of the lock: without the lock, it fails.
+async fn next_epoch(lock: &mut PgConnection, epoch: &AtomicI64) -> std::io::Result<()> {
+    let next = sqlx::query_scalar("UPDATE writer SET epoch = epoch + 1 RETURNING epoch").fetch_one(lock);
+    let mine: i64 = tokio::time::timeout(Duration::from_secs(30), next)
+        .await?
+        .map_err(std::io::Error::other)?;
+    epoch.store(mine, Ordering::SeqCst);
+    Ok(())
+}
 ```
+
+Call it with the `epoch` of the guard, right after `take_lock`. In the startup hook that is
+`next_epoch(&mut lock, &epoch).await?;`, with `let mut lock`. Use the lock's connection, not a pool: a
+copy that has lost the lock in the meantime would otherwise take the number from the new writer.
 
 `FOR SHARE` holds the row until the write has committed. The `UPDATE` waits for those writes, and every
 later one of the old writer is refused, with a 503.
@@ -255,7 +292,8 @@ later one of the old writer is refused, with a 503.
 - The guard covers events, snapshots and publication acknowledgements. It does **not** cover read
   models, JWT sessions, the access log, `arc-auth-db` or your own connections.
 - The guard of a copy that is no longer the writer also refuses its acknowledgements. Its last report
-  then has `flush_failures`, and the new writer publishes those events again.
+  then has `flush_failures`, and the new writer publishes those events again. Its relay pauses while the
+  guard answers `WritesRefused`.
 - SQLite has no write guard. `build_stores_with` refuses one.
 
 **Supplied stores.** `register_aggregate_with_stores` keeps projectors, the snapshot policy and
@@ -275,21 +313,22 @@ app.start_in_standby()
     .on_ready(move |ready| async move {
         let server = ready.handle();
         tokio::spawn(async move {
-            // Waits until the old copy has released it.
-            let lock = match take_lock(&lock_url).await {
-                Ok(lock) => lock,
-                Err(error) => {
-                    tracing::error!(%error, "no writer lock");
-                    return server.stop();
-                }
+            // Waits until the old copy has released it, or this server stops.
+            let mut lock = tokio::select! {
+                lock = take_lock(&lock_url) => lock,
+                _ = &mut released => return,
             };
-            // With a write guard: take the next epoch here.
+            // Only with a write guard.
+            if let Err(error) = next_epoch(&mut lock, &epoch).await {
+                tracing::error!(%error, "not the writer");
+                return server.stop();
+            }
+            // From before the activation, which can take long: a lost lock ends it.
+            tokio::spawn(hold(lock, server.clone(), released));
             if let Err(error) = server.activate().await {
                 tracing::error!(%error, "not activated");
                 server.stop();
             }
-            // Also after an error: another copy gets the lock when this server has ended.
-            hold(lock, server, released).await;
         });
         Ok(())
     })
@@ -298,6 +337,9 @@ app.start_in_standby()
         Ok(())
     })
 ```
+
+Here `release` and `released` are the channel of the first example, with `let (release, mut released)`,
+and `take_lock`, `hold` and `next_epoch` are the functions above.
 
 The deploy order is now the other way round: start the new copy, wait until it is ready, then stop the
 old one. Between the two, commands are refused for a moment, and reads are not.
@@ -311,8 +353,12 @@ old one. Between the two, commands are refused for a moment, and reads are not.
 | Publication relay | Does not run |
 | Commands and erasures | Refused with 503 |
 | JWT login and logout (`arc-auth-jwt`, sample API) | Refused with 503. Tokens that exist still work |
-| Projection endpoint for Benthos, rebuilds | Refused. The endpoint answers 503, and Benthos tries again |
+| Projection endpoint for Benthos, and every method of `ProjectionEngine` that changes a read model | Refused. The endpoint answers 503, and Benthos tries again. Only `sync_while_refusing` is not refused: the activation uses it, so do not call it yourself |
 | Access log | Written as usual. Reads are logged in standby too |
+
+**A view that its projector creates** in `Projector::init` must exist before the first start in standby:
+standby does not call `init`. Create the table in a migration, or start one server of the new version
+without standby first.
 
 Plugins and handlers that write with their own connection are **not** stopped. `arc-auth-db` is one:
 changing users or roles writes at once. Ask `state()` in such handlers.

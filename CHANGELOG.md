@@ -133,7 +133,8 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
 - **Standby.** `ArcAppBuilder::start_in_standby` serves reads without changing the database, until
   `ServerHandle::activate` makes the server the writer: for a deploy without a break in reads. The stores
   have a new `check_schema`, `SchemaSetup::CheckOnly` asks for it, and
-  `ProjectionEngine::with_delivery_refusal` refuses deliveries from outside.
+  `ProjectionEngine::with_delivery_refusal` refuses every change of a read model, except the new
+  `sync_while_refusing`.
 - **Append-only events table.** `ARC_EVENTS_APPEND_ONLY=true` makes the database refuse `UPDATE` and
   `DELETE` on the `events` table (and `TRUNCATE` on PostgreSQL), with an error that names the setting.
   Off by default, for new and existing apps. Saving events and Arc's own schema upgrades work either
