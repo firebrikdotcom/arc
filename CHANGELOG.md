@@ -128,7 +128,7 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
 - **Refusing writes.** `CommandBus::with_write_refusal` and `ArcAppBuilder::refuse_writes_when` refuse
   commands while a check says so; reads go on. New `CommandBusError::WritesRefused`,
   `EventStoreError::WritesRefused` and `CommandBusError::is_writes_refused`. `arc-web`'s `AppError` answers
-  them with 503, and so do the handlers of new `arc generate resource --api` resources. `AppError`
+  them with 503, and so do the API handlers and admin pages of new `arc generate resource` resources. `AppError`
   implements `From<EventStoreError>`.
 - **Standby.** `ArcAppBuilder::start_in_standby` serves reads without changing the database, until
   `ServerHandle::activate` makes the server the writer: for a deploy without a break in reads. The stores
@@ -202,7 +202,9 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
 - **Startup and shutdown order of `arc-web`.** Every setting is checked before the plugins and the
   database, so another error than before can come first. At shutdown, the publication relay and the
   projection catch-up finish their pass (up to ten seconds) before the last acknowledgements are saved;
-  before, the relay still ran during that.
+  before, the relay still ran during that. The relay and the periodic catch-up start when the port is
+  open, so a start that fails publishes nothing. An invalid setting of the stores is an `InvalidInput`
+  error of `serve` (before: `Other`), and other store errors keep the kind of their cause.
 - **Breaking, `arc-laravel` 0.14: it requires Laravel for Rust 0.7.0** (`laravel-rust = "=0.7.0"`) and
   no longer runs on 0.4.0. Arc's tables and existing settings do not change. After a lost
   connection Laravel now runs a query outside a transaction once more, writes included: Arc's events

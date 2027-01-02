@@ -82,13 +82,16 @@ async fn take_lock(url: &str) -> std::io::Result<PgConnection> {
     Ok(connection)
 }
 
-/// Stops the server when the connection, and with it the lock, is lost.
+/// Stops the server when the connection, and with it the lock, is lost. A connection that does not
+/// answer counts as lost: PostgreSQL may have ended it already, and another copy has the lock.
 async fn hold(mut lock: PgConnection, server: ServerHandle, mut release: oneshot::Receiver<()>) {
     loop {
         tokio::select! {
             _ = &mut release => break,
             () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                if sqlx::query("SELECT 1").execute(&mut lock).await.is_err() {
+                let alive = sqlx::query("SELECT 1").execute(&mut lock);
+                let answer = tokio::time::timeout(std::time::Duration::from_secs(5), alive).await;
+                if !matches!(answer, Ok(Ok(_))) {
                     server.stop();
                     return;
                 }
@@ -207,7 +210,7 @@ INSERT INTO writer VALUES (0);
 use arc_core::event_store::{EventStoreError, EventStoreResult};
 use arc_web::helpers::{config::DatabaseDriver, es_stack::{build_stores_with, StoreOptions, WriteGuard}};
 
-/// The number that this copy got when it became the writer.
+/// The number that this copy got when it became the writer, and -1 before that.
 struct Epoch(Arc<AtomicI64>);
 
 #[async_trait::async_trait]
@@ -225,6 +228,8 @@ impl WriteGuard for Epoch {
     }
 }
 
+// Not 0: that is the number in a new table, so a copy without the lock would pass the guard.
+let epoch = Arc::new(AtomicI64::new(-1));
 let guard: Arc<dyn WriteGuard> = Arc::new(Epoch(epoch.clone()));
 app.register_aggregate_with_stores::<Order>(move |schema| {
     let (url, guard) = (database_url.clone(), guard.clone());
@@ -353,6 +358,8 @@ For a deploy that waits for the new copy, a route that answers 200 in `Standby` 
 
 ## Limits
 
+- **Reads in standby can be slightly out of date.** The copy reads what the old one has projected so far.
+  After the old copy stopped, nothing is projected until the activation.
 - **The old and the new version share the database during a handover.** Both must work with the schema
   as it is, and the activation upgrades it only after the old writer has stopped.
 - **Migrations and plugin setup** (`make migrate`, `make setup`) run outside `serve`. No hook covers them.

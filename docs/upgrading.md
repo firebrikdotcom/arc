@@ -338,21 +338,40 @@ stay the same:
 
 ### Server hooks and refused writes
 
-[Server hooks](server-hooks.md) are off until you use them. Two things change for every application:
+[Server hooks](server-hooks.md) are off until you use them. This changes for every application:
 
 - All settings are checked before the plugins and the database. When two things are wrong, another error
   than before can come first. `EVENT_BUS=nats` in a build without the `nats` feature is reported there.
 - At shutdown, the publication relay and the projection catch-up finish their pass before the last
   acknowledgements are saved. A stop can take up to ten seconds longer when one of them hangs.
+- At startup, the relay and the periodic catch-up start when the port is open, no longer while the
+  other aggregates are still being prepared. A start that fails publishes nothing.
+- An invalid `EVENT_INTEGRITY_*`, `ARC_EVENTS_APPEND_ONLY`, `ARC_FORGETTABLE_PAYLOADS` or
+  `ARC_SCHEMA_LOCK_TIMEOUT_SECS` is an `ErrorKind::InvalidInput` of `serve` (before: `Other`), and its text no
+  longer starts with `failed to initialize stores:`. Other errors of the stores keep that text and now
+  have the kind of their cause.
 
 Only when you use `refuse_writes_when`, standby or a write guard that returns
-`EventStoreError::WritesRefused`: resource handlers that `arc generate resource --api` made earlier answer
-every command error with 400. Answer a refused write with 503, in the three `Err` arms of
-`src/domain/<resource>/api.rs`:
+`EventStoreError::WritesRefused`: resource handlers that `arc generate resource` made earlier answer
+a refused write like a wrong input, with 400 (`--api`) or 422 (`--ui`). Answer it with 503.
+
+In the three `Err` arms of `src/domain/<resource>/api.rs`:
 
 ```rust
 Err(error) if error.is_writes_refused() => HttpResponse::ServiceUnavailable().json(json!({ "error": error.to_string() })),
 Err(error) => HttpResponse::BadRequest().json(json!({ "error": error.to_string() })),
+```
+
+In `src/domain/<resource>/ui.rs`, in the `Err` arms of `create` (with `"create"`) and `update` (with `"edit"`):
+
+```rust
+Err(error) => {
+    let mut response = invalid_form(&registry, &req, &session, &form, &error.to_string(), "create");
+    if error.is_writes_refused() {
+        *response.status_mut() = actix_web::http::StatusCode::SERVICE_UNAVAILABLE;
+    }
+    response
+}
 ```
 
 Handlers that return `AppError` need no change.

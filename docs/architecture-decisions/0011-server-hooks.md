@@ -139,13 +139,22 @@ The four open points of #62:
 
 ## Consequences
 
-- An application without hooks gets one change at shutdown: the relay stops before the last flush.
+- An application without hooks notices this:
+  - At shutdown, the relay stops before the last flush.
+  - The relay and the catch-up start after the port is bound, not while later aggregates are still being
+    built. It is kept for every application for two reasons. A start that fails, for example because the
+    port is taken, then publishes nothing and leaves no loop to end. And a normal start and an
+    activation use the same step, which starts the loops and accepts writes at once. No request is
+    missed: the server answers only after that step.
+  - Flushes of one process take turns (see above), so one can wait for another.
+  - Invalid settings of the stores are `InvalidInput` instead of `Other`, and other store errors keep the
+    kind of their cause. When two things are wrong, another one can be reported first.
 - A stop can take up to ten seconds longer when a relay or catch-up pass hangs.
 - With hooks, a process that ignores cancellation (blocking code in an async hook) also delays signals.
 - The API only grows: two error variants, new builder methods and new types, `#[non_exhaustive]` with
   constructors or getters.
-- Generated resource handlers answered every command error with 400. New ones answer a refused write
-  with 503; existing applications change their handlers by hand.
+- Generated resource handlers answered every command error with 400, and generated admin pages with 422. New
+  ones answer a refused write with 503; existing applications change their handlers by hand.
 
 ### Limits
 
