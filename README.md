@@ -39,7 +39,7 @@ The [CI workflow](https://github.com/firebrikdotcom/arc/actions/workflows/ci.yml
 [Security workflow](https://github.com/firebrikdotcom/arc/actions/workflows/security.yml)
 run these checks:
 
-- Debug/release builds on Linux, macOS and Windows with stable and nightly Rust; tests on Linux with stable Rust.
+- Debug/release builds on Linux and Windows with stable and nightly Rust; tests on Linux with stable Rust.
 - Formatting and Clippy with warnings denied.
 - Browser authentication, CRUD, bounded-collection and durable-audit regressions.
 - Rust and npm dependency audits, secrets scanning, CodeQL and Semgrep.
