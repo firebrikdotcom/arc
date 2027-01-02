@@ -106,6 +106,17 @@ fn protected_routes(cfg: &mut web::ServiceConfig) {
         }),
     )
     .route(
+        "/rebuild-all",
+        web::post().to(
+            |engine: web::Data<arc_core::projection::ProjectionEngine>| async move {
+                match engine.rebuild_all().await {
+                    Ok(()) => HttpResponse::Ok().finish(),
+                    Err(error) => HttpResponse::Conflict().body(error.to_string()),
+                }
+            },
+        ),
+    )
+    .route(
         "/deliver",
         web::post().to(
             |engine: web::Data<arc_core::projection::ProjectionEngine>| async move {
@@ -163,6 +174,7 @@ async fn standby_serves_reads_and_refuses_commands() {
         ("POST", logout.as_str(), 503),
         ("GET", session.as_str(), 200),
         ("POST", "/rebuild", 409),
+        ("POST", "/rebuild-all", 409),
         ("POST", "/deliver", 503),
     ] {
         assert_eq!(status(address, method, path).await, expected, "{path}");
@@ -176,6 +188,7 @@ async fn standby_serves_reads_and_refuses_commands() {
         ("POST", logout.as_str(), 200),
         ("GET", session.as_str(), 401),
         ("POST", "/rebuild", 200),
+        ("POST", "/rebuild-all", 200),
         ("POST", "/deliver", 404),
         ("GET", "/items/1", 200),
     ] {
@@ -590,7 +603,6 @@ async fn standby_refuses_an_access_journal_in_the_application_database() {
     }
 }
 
-/// A rolling deploy with one writer: the new copy starts next to the old one.
 #[actix_web::test]
 async fn a_read_in_standby_is_written_to_the_access_journal() {
     let _lock = ENV_LOCK.lock().await;
@@ -616,6 +628,7 @@ async fn a_read_in_standby_is_written_to_the_access_journal() {
     end(serving).await.unwrap();
 }
 
+/// A rolling deploy with one writer: the new copy starts next to the old one.
 #[actix_web::test]
 async fn handover_keeps_reads_succeeding() {
     let _lock = ENV_LOCK.lock().await;

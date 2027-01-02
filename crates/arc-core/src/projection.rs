@@ -564,13 +564,13 @@ impl ProjectionEngine {
         }
     }
 
-    /// Refuse the work that comes from outside while `refuse` returns `true`:
-    /// [`Self::process_external_delivery`] and [`Self::rebuild_projection`] fail and read and write
-    /// nothing. For a server in standby, next to the one that writes. What the server itself drives
-    /// (syncing, catching up, and projecting the events of its own commands) goes on.
+    /// Change no read model while `refuse` returns `true`: every method that processes, syncs,
+    /// catches up or rebuilds fails, and reads and writes nothing. For a server in standby, next to
+    /// the one that writes. The one exception is [`Self::sync_while_refusing`], with which the
+    /// server becomes the writer.
     ///
-    /// The refused delivery is an [`ExternalProjectionError::EventStore`], so an endpoint that
-    /// answers it with 503 makes the sender try again.
+    /// A refused [`Self::process_external_delivery`] is an [`ExternalProjectionError::EventStore`],
+    /// so an endpoint that answers it with 503 makes the sender try again.
     #[must_use]
     pub fn with_delivery_refusal(
         mut self,
@@ -584,6 +584,14 @@ impl ProjectionEngine {
         self.refuse_deliveries
             .as_ref()
             .is_some_and(|refuse| refuse())
+    }
+
+    /// Before anything else, also before [`Projection::init`], which can create a table.
+    fn ensure_not_refused(&self) -> ProjectionResult<()> {
+        if self.refuses_deliveries() {
+            return Err(ProjectionError::other(DELIVERY_REFUSED));
+        }
+        Ok(())
     }
 
     /// Register a fully composed projection.
@@ -645,6 +653,7 @@ impl ProjectionEngine {
     }
 
     async fn process_with(&self, event: &Event, on_ahead: OnVersionAhead) -> ProjectionResult<()> {
+        self.ensure_not_refused()?;
         for (index, projection) in self.projections.iter().enumerate() {
             if !projection.handles().contains(&event.event_type) {
                 continue;
@@ -887,6 +896,17 @@ impl ProjectionEngine {
     /// [`ForcedRebuild::unknown`]). A non-checkpointed projection is cleared
     /// and replayed at every sync anyway.
     pub async fn sync_all_with(&self, forced: &ForcedRebuild) -> ProjectionResult<SyncReport> {
+        self.ensure_not_refused()?;
+        self.sync_while_refusing(forced).await
+    }
+
+    /// [`Self::sync_all_with`], also while [`Self::with_delivery_refusal`] refuses everything else:
+    /// for a server that is becoming the writer and accepts writes only when its read models are up
+    /// to date. Call it only once no other server writes.
+    pub async fn sync_while_refusing(
+        &self,
+        forced: &ForcedRebuild,
+    ) -> ProjectionResult<SyncReport> {
         self.ensure_unique_names()?;
         self.initialize_all().await?;
         let mut report = SyncReport::default();
@@ -951,6 +971,7 @@ impl ProjectionEngine {
     /// return `Err`; projector errors and repeated conflicts are recorded in
     /// [`SyncReport::failures`] and retried by the next pass.
     pub async fn catch_up_all(&self) -> ProjectionResult<SyncReport> {
+        self.ensure_not_refused()?;
         self.ensure_unique_names()?;
         self.initialize_all().await?;
         let mut report = SyncReport::default();
@@ -1413,6 +1434,7 @@ impl ProjectionEngine {
     /// Checkpointed projections are rebuilt atomically and get checkpoints
     /// at their current version. Use [`Self::sync_all`] at startup.
     pub async fn rebuild_all(&self) -> ProjectionResult<()> {
+        self.ensure_not_refused()?;
         tracing::info!("Rebuilding all projections");
         self.initialize_all().await?;
         let mut all_events = None;
@@ -1425,9 +1447,7 @@ impl ProjectionEngine {
 
     /// Rebuild a specific projection by name, always (see [`Self::rebuild_all`]).
     pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()> {
-        if self.refuses_deliveries() {
-            return Err(ProjectionError::other(DELIVERY_REFUSED));
-        }
+        self.ensure_not_refused()?;
         let index = self
             .projections
             .iter()
@@ -2221,6 +2241,51 @@ mod tests {
         fn applied(&self) -> usize {
             self.applied.load(Ordering::SeqCst)
         }
+    }
+
+    #[tokio::test]
+    async fn refusing_engine_changes_no_read_model_until_it_syncs_as_the_writer() {
+        let fixture = Fixture::new(vec![event("a", 1, "Created")]);
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check = refuse.clone();
+        let engine = fixture
+            .engine(1, None)
+            .with_delivery_refusal(move || check.load(Ordering::SeqCst));
+        let first = event("a", 1, "Created");
+        for (method, outcome) in [
+            ("process", engine.process(&first).await),
+            ("process_live", engine.process_live(&first).await),
+            (
+                "process_batch",
+                engine.process_batch(vec![first.clone()]).await,
+            ),
+            ("sync_all", engine.sync_all().await.map(drop)),
+            ("catch_up_all", engine.catch_up_all().await.map(drop)),
+            ("rebuild_all", engine.rebuild_all().await),
+            (
+                "rebuild_projection",
+                engine.rebuild_projection("Counting").await,
+            ),
+        ] {
+            let error = outcome.expect_err(method).to_string();
+            assert!(error.contains(DELIVERY_REFUSED), "{method}: {error}");
+        }
+        assert!(matches!(
+            engine.process_external_delivery(&first).await,
+            Err(ExternalProjectionError::EventStore(_))
+        ));
+        assert_eq!(fixture.applied(), 0);
+        assert!(fixture.store.checkpoints_of("Counting").is_empty());
+
+        let report = engine
+            .sync_while_refusing(&ForcedRebuild::None)
+            .await
+            .unwrap();
+        assert_eq!(report.rebuilt, ["Counting"]);
+        assert_eq!(fixture.applied(), 1);
+        assert!(engine.rebuild_all().await.is_err());
+        refuse.store(false, Ordering::SeqCst);
+        engine.rebuild_all().await.unwrap();
     }
 
     #[tokio::test]
