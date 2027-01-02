@@ -300,9 +300,8 @@ fn recorded(
             let url = url.clone();
             setups.lock().unwrap().push(schema);
             let fails = schema == SchemaSetup::Run
-                && fail
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok();
+                && fail.load(Ordering::SeqCst) > 0
+                && fail.fetch_sub(1, Ordering::SeqCst) > 0;
             Box::pin(async move {
                 if fails {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "no lock"));
