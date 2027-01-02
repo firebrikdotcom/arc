@@ -1,6 +1,7 @@
 //! PostgreSQL-backed [`AccessLogger`]: read-access entries of every server in
 //! one table, searchable by record, person and time.
 
+use crate::schema_check::{columns, misfit, Table};
 use crate::sqlx;
 use arc_core::access_log::{
     AccessLogCursor, AccessLogEntry, AccessLogError, AccessLogFailure, AccessLogPage,
@@ -61,6 +62,7 @@ const SCHEMA_WAIT: Duration = Duration::from_secs(30);
 
 const CONNECT: &str = "postgres access log: could not connect";
 const PREPARE: &str = "postgres access log: could not prepare the access_log table";
+const CHECK: &str = "postgres access log: could not check the access_log table";
 const SAVE: &str = "postgres access log: could not save the entry";
 const SEARCH: &str = "postgres access log: could not search entries";
 const READ: &str = "postgres access log: could not read an entry";
@@ -233,6 +235,33 @@ impl PostgresAccessLogger {
             pool,
             privacy,
         }
+    }
+
+    /// Check that the tables this store uses are there, without changing anything or taking a lock:
+    /// for a server in standby (`SchemaSetup::CheckOnly` in `arc-stack`).
+    ///
+    /// # Errors
+    ///
+    /// A table or column is missing, or has another type; the message names all of them. Also a database error.
+    pub async fn check_schema(&self) -> Result<(), AccessLogError> {
+        let required: [Table; 1] = [(
+            "access_log",
+            columns![
+                "id",
+                "access_id",
+                "timestamp_utc_us",
+                "actor_id",
+                "resource_kind",
+                "resource_identifier",
+                "entry_json",
+            ],
+        )];
+        let misfit = self
+            .run(CHECK, Slot::Any, self.timeout, |conn| {
+                Box::pin(async move { misfit(conn, &required).await })
+            })
+            .await?;
+        misfit.map_or(Ok(()), |misfit| Err(AccessLogError::Validation(misfit)))
     }
 
     /// Create the `access_log` table and its indexes if absent, then prove

@@ -83,6 +83,9 @@ pub enum SchemaSetup {
     /// Create or upgrade what the stores own, as [`build_stores`] does.
     #[default]
     Run,
+    /// Change nothing: fail when a table or a column is missing. A server that starts in standby
+    /// asks for it, because another one is writing.
+    CheckOnly,
 }
 
 /// Options of [`build_stores_with`].
@@ -209,11 +212,14 @@ pub fn check_store_settings(driver: DatabaseDriver) -> io::Result<()> {
 #[cfg(feature = "sqlite")]
 async fn build_sqlite_stores(
     database_url: &str,
-    _options: StoreOptions,
+    options: StoreOptions,
 ) -> Result<EsStores, Box<dyn std::error::Error>> {
-    let event_store = build_sqlite_event_store(database_url).await?;
-    let read_model_store: Arc<dyn ReadModelStore> =
-        Arc::new(SqliteReadModelStore::new(database_url).await?);
+    let event_store = build_sqlite_event_store(database_url, options.schema).await?;
+    let read_model_store = SqliteReadModelStore::new(database_url).await?;
+    if options.schema == SchemaSetup::CheckOnly {
+        read_model_store.check_schema().await?;
+    }
+    let read_model_store: Arc<dyn ReadModelStore> = Arc::new(read_model_store);
 
     Ok(EsStores {
         command_event_store: Box::new(event_store.clone()),
@@ -225,6 +231,7 @@ async fn build_sqlite_stores(
 #[cfg(feature = "sqlite")]
 async fn build_sqlite_event_store(
     database_url: &str,
+    schema: SchemaSetup,
 ) -> Result<SqliteEventStore, Box<dyn std::error::Error>> {
     let append_only = config::events_append_only()?;
     let forgettable = config::forgettable_payloads()?;
@@ -236,7 +243,10 @@ async fn build_sqlite_event_store(
         }
         None => SqliteEventStore::new(database_url).await?,
     };
-    event_store.apply_append_only(append_only).await?;
+    match schema {
+        SchemaSetup::Run => event_store.apply_append_only(append_only).await?,
+        SchemaSetup::CheckOnly => event_store.check_schema().await?,
+    }
     Ok(event_store.with_forgettable_payloads(forgettable).await?)
 }
 
@@ -309,10 +319,16 @@ async fn build_postgres_stores(
     if let Some(guard) = options.write_guard {
         event_store = event_store.with_write_guard(guard);
     }
-    event_store.initialize_schema().await?;
+    match options.schema {
+        SchemaSetup::Run => event_store.initialize_schema().await?,
+        SchemaSetup::CheckOnly => event_store.check_schema().await?,
+    }
 
     let read_model_store_impl = PostgresReadModelStore::new(database_url).await?;
-    read_model_store_impl.initialize_schema().await?;
+    match options.schema {
+        SchemaSetup::Run => read_model_store_impl.initialize_schema().await?,
+        SchemaSetup::CheckOnly => read_model_store_impl.check_schema().await?,
+    }
     let read_model_store: Arc<dyn ReadModelStore> = Arc::new(read_model_store_impl);
 
     Ok(EsStores {

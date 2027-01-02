@@ -81,6 +81,39 @@ impl SqliteReadModelStore {
             gate: crate::file_gate::FileGate::new(),
         }
     }
+
+    /// Check that the tables this store uses are there, without changing anything or taking a lock:
+    /// for a server in standby (`SchemaSetup::CheckOnly` in `arc-stack`). The projection tables
+    /// belong to the application, so they are not looked for.
+    ///
+    /// # Errors
+    ///
+    /// A table or column is missing; the message names all of them. Also a database error.
+    pub async fn check_schema(&self) -> ReadModelResult<()> {
+        let (pool, gate) = (self.pool.clone(), self.gate.clone());
+        let failed = |e: String| ReadModelError::schema_failed(e);
+        let misfit = tokio::task::spawn_blocking(move || {
+            let mut conn = pool.get().map_err(|e| failed(e.to_string()))?;
+            let _reading = gate.read(&mut conn);
+            crate::schema_check::misfit(
+                &mut conn,
+                &[(
+                    "projection_checkpoints",
+                    &[
+                        "projection",
+                        "version",
+                        "aggregate_type",
+                        "aggregate_id",
+                        "last_sequence",
+                    ],
+                )],
+            )
+            .map_err(|e| failed(e.to_string()))
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))??;
+        misfit.map_or(Ok(()), |misfit| Err(failed(misfit)))
+    }
 }
 
 #[derive(QueryableByName, Debug)]

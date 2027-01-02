@@ -1,5 +1,6 @@
 //! The rows of forgettable payload fields (`arc_core::personal`), beside the append-only events.
 //! Guide: `docs/forgettable-payloads.md`.
+use crate::schema_check::{self, Table};
 use crate::{connection, database_error, SqliteEventStore};
 use arc_core::event_store::{EventStoreError, EventStoreResult};
 use arc_core::personal::{
@@ -11,6 +12,54 @@ use diesel::SqliteConnection;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+/// What [`SqliteEventStore::check_schema`] looks for.
+const REQUIRED: [Table; 4] = [
+    (
+        "events",
+        &[
+            "id",
+            "event_id",
+            "aggregate_type",
+            "aggregate_id",
+            "sequence",
+            "event_type",
+            "payload",
+            "timestamp",
+            "actor_id",
+            "actor_session_id",
+            "source_ip",
+            "user_agent",
+            "timestamp_utc_us",
+            "causation_id",
+            "correlation_id",
+            "integrity_signature",
+            "integrity_key_id",
+        ],
+    ),
+    (
+        "snapshots",
+        &[
+            "aggregate_type",
+            "aggregate_id",
+            "version",
+            "state",
+            "created_at",
+        ],
+    ),
+    (
+        "event_publication_cursors",
+        &["aggregate_type", "last_event_id"],
+    ),
+    ("event_publication_acks", &["id"]),
+];
+const REQUIRED_FOR_FORGETTABLE: [Table; 2] = [
+    (
+        "event_personal_data",
+        &["event_id", "subject_id", "fields", "salt", "created_at_us"],
+    ),
+    ("event_personal_erasures", &["event_id", "erased_at_us"]),
+];
 
 /// The tables and index that the Diesel migration `create_forgettable_payloads` creates.
 const SCHEMA_OBJECTS: &str = "'event_personal_data', 'idx_event_personal_data_subject', \
@@ -156,6 +205,26 @@ impl SqliteEventStore {
             )));
         }
         Ok(self)
+    }
+
+    /// Check that the tables this store uses are there, without changing anything or taking a lock:
+    /// for a server in standby (`SchemaSetup::CheckOnly` in `arc-stack`).
+    ///
+    /// # Errors
+    ///
+    /// A table or column is missing; the message names all of them. Also a database error.
+    pub async fn check_schema(&self) -> EventStoreResult<()> {
+        let forgettable = self.forgettable;
+        let misfit = self
+            .read_personal(move |conn| {
+                let mut required = REQUIRED.to_vec();
+                if forgettable {
+                    required.extend(REQUIRED_FOR_FORGETTABLE);
+                }
+                schema_check::misfit(conn, &required).map_err(failure)
+            })
+            .await?;
+        misfit.map_or(Ok(()), |misfit| Err(EventStoreError::database(misfit)))
     }
 
     async fn has_personal_tables(&self) -> EventStoreResult<bool> {

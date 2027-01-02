@@ -1,7 +1,9 @@
 //! The server hooks of `ArcAppBuilder` (ADR 0010) with `EVENT_BUS=nats`, against a `nats-server`
 //! that the test starts. Without the binary the tests return early.
 #![cfg(feature = "nats")]
-use arc_core::event_store::EventStore;
+use arc_core::audit::AuditMetadata;
+use arc_core::event_store::{EventStore, VersionCheck};
+use arc_core::publication::DEFAULT_PUBLICATION_GRACE;
 use arc_web::helpers::{config::DatabaseDriver, es_stack};
 use arc_web::ArcApp;
 use std::time::Duration;
@@ -70,4 +72,39 @@ async fn supplied_stores_publish_to_nats() {
     // The flush at the end stored the acknowledgement.
     relayed(&database).await;
     assert_eq!(nats.published(STREAM).await, ["1"]);
+}
+
+#[actix_web::test]
+async fn standby_relays_nothing_until_activation() {
+    let _lock = ENV_LOCK.lock().await;
+    let Some(nats) = Nats::start().await else {
+        return;
+    };
+    let database = Database::new();
+    // Stored by the old writer, which could not publish it any more.
+    let store = arc_es_sqlite::SqliteEventStore::new(database.url())
+        .await
+        .unwrap();
+    let event = created("waiting", 1).with_audit(AuditMetadata::test_default());
+    store
+        .append_to_with_publication("Item", "waiting", VersionCheck::New, vec![event])
+        .await
+        .unwrap();
+    let _env = settings(
+        database.url(),
+        &[
+            ("EVENT_BUS", "nats"),
+            ("NATS_URL", &nats.url),
+            ("NATS_STREAM", STREAM),
+        ],
+    );
+    let (serving, ready) = start(app(Items::default()).start_in_standby()).await;
+    // Longer than the relay's interval and its grace: this is about something that must not come.
+    tokio::time::sleep(DEFAULT_PUBLICATION_GRACE + Duration::from_millis(2500)).await;
+    assert!(nats.published(STREAM).await.is_empty());
+    ready.handle().activate().await.unwrap();
+    relayed(&database).await;
+    assert_eq!(nats.published(STREAM).await, ["waiting"]);
+    ready.handle().stop();
+    end(serving).await.unwrap();
 }

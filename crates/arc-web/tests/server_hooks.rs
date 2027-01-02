@@ -755,3 +755,11 @@ async fn writes_resume_when_the_check_allows_them() {
     ready.handle().stop();
     end(serving).await.unwrap();
 }
+
+#[actix_web::test]
+async fn activate_without_standby_is_an_error() {
+    let app = app(Items::default());
+    let error = app.server_handle().activate().await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("start_in_standby"), "{error}");
+}

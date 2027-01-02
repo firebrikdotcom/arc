@@ -7,9 +7,10 @@ use arc_core::event_store::{EventStoreError, EventStoreResult, VersionCheck};
 use arc_web::helpers::config::DatabaseDriver;
 use arc_web::helpers::es_stack::{build_stores_with, StoreOptions, WriteGuard};
 use arc_web::{ArcApp, ArcAppBuilder};
+use sqlx_core::{connection::Connection as _, query_scalar::query_scalar};
 use sqlx_postgres::PgConnection;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 #[path = "support/app.rs"]
@@ -183,4 +184,238 @@ async fn a_transaction_over_two_aggregates_shares_one_guard() {
     let error = both(first, second, ["e", "f"]).await.unwrap_err();
     assert!(error.is_writes_refused(), "{error}");
     assert_eq!(schema.count("events").await, 2);
+}
+
+// ---- standby (#62)
+
+/// A schema that a normal start has set up, with one event that is not projected yet.
+async fn prepared() -> Option<Schema> {
+    let schema = Schema::with_view().await?;
+    let _env = settings(&schema.url, &[("ACCESS_LOG_DRIVER", "postgres")]);
+    let (serving, ready) = start(app(Items::default())).await;
+    ready.handle().stop();
+    end(serving).await.unwrap();
+    append(
+        &arc_es_postgres::PostgresEventStore::with_pool(schema.pool.clone()),
+        "unprojected",
+    )
+    .await;
+    Some(schema)
+}
+
+#[actix_web::test]
+async fn standby_changes_nothing_in_the_database() {
+    let _lock = ENV_LOCK.lock().await;
+    let Some(schema) = prepared().await else {
+        return;
+    };
+    let _env = settings(
+        &schema.url,
+        &[
+            ("ACCESS_LOG_DRIVER", "postgres"),
+            ("ARC_EVENTS_APPEND_ONLY", "true"),
+            ("ARC_PROJECTIONS_CATCH_UP_SECS", "1"),
+            ("ARC_PROJECTIONS_REBUILD", "all"),
+        ],
+    );
+    let before = schema.contents().await;
+    let (serving, ready) = start(app(Items::default()).start_in_standby()).await;
+    let address = ready.addresses()[0];
+    // Longer than the interval of the catch-up: this test is about something that must not come.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(status(address, "GET", "/items/unprojected").await, 404);
+    assert_eq!(status(address, "POST", "/items/1").await, 503);
+    assert_eq!(schema.contents().await, before);
+    ready.handle().stop();
+    end(serving).await.unwrap();
+    assert_eq!(schema.contents().await, before);
+}
+
+#[actix_web::test]
+async fn standby_names_missing_schema_and_creates_nothing() {
+    let _lock = ENV_LOCK.lock().await;
+    for (change, missing) in [
+        ("DROP TABLE items", "view items"),
+        ("DROP TABLE jwt_sessions", "jwt_sessions"),
+        ("DROP TABLE access_log", "access_log"),
+        (
+            "DROP TABLE projection_checkpoints",
+            "projection_checkpoints",
+        ),
+        (
+            "ALTER TABLE events DROP COLUMN integrity_key_id; \
+             ALTER TABLE events ALTER COLUMN payload TYPE JSONB; DROP TABLE snapshots",
+            "events.payload as json (it is jsonb), events.integrity_key_id, snapshots",
+        ),
+        // Nothing of Arc's is left.
+        (
+            "DROP TABLE events, snapshots, event_publications, event_publication_cursors, \
+             event_publication_acks, projection_checkpoints, jwt_sessions, access_log, users_view",
+            "events, snapshots, event_publication_cursors, event_publication_acks",
+        ),
+    ] {
+        let Some(schema) = prepared().await else {
+            return;
+        };
+        schema.execute(change).await;
+        let before = schema.contents().await;
+        let _env = settings(&schema.url, &[("ACCESS_LOG_DRIVER", "postgres")]);
+        let serve = app(Items::default())
+            .start_in_standby()
+            .on_ready(|_| async { panic!("the schema does not fit") })
+            .serve("127.0.0.1".into(), 0);
+        let error = soon("serve", serve).await.unwrap_err();
+        assert!(error.to_string().contains(missing), "{change}: {error}");
+        assert_eq!(schema.contents().await, before, "{change}");
+    }
+}
+
+#[actix_web::test]
+async fn activation_sets_up_syncs_and_then_accepts_writes() {
+    let _lock = ENV_LOCK.lock().await;
+    let Some(schema) = prepared().await else {
+        return;
+    };
+    let _env = settings(
+        &schema.url,
+        &[
+            ("ACCESS_LOG_DRIVER", "postgres"),
+            ("ARC_EVENTS_APPEND_ONLY", "true"),
+        ],
+    );
+    let gate = Gate::new();
+    let standby = app(Items {
+        gate: Some(gate.clone()),
+        ..Items::default()
+    })
+    .start_in_standby();
+    let (serving, ready) = start(standby).await;
+    let (address, handle) = (ready.addresses()[0], ready.handle());
+    let activation = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.activate().await }
+    });
+    gate.entered().await;
+    let triggers = schema.contents().await;
+    let trigger = |object: &String| object.starts_with("trigger arc_events");
+    assert!(triggers.iter().any(trigger), "{triggers:?}");
+    assert_eq!(status(address, "POST", "/items/1").await, 503);
+    assert_eq!(status(address, "GET", "/items/unprojected").await, 404);
+    gate.open();
+    soon("the activation", activation).await.unwrap().unwrap();
+    assert_eq!(status(address, "GET", "/items/unprojected").await, 200);
+    gate.open();
+    assert_eq!(status(address, "POST", "/items/1").await, 201);
+    handle.stop();
+    end(serving).await.unwrap();
+}
+
+/// The fence of `docs/server-hooks.md`: the writer's number is in the database, and every write
+/// checks it in its own transaction.
+struct Epoch(Arc<AtomicI64>);
+#[async_trait::async_trait]
+impl WriteGuard for Epoch {
+    async fn check(&self, conn: &mut PgConnection) -> EventStoreResult<()> {
+        let current: i64 = query_scalar("SELECT epoch FROM writer FOR SHARE")
+            .fetch_one(conn)
+            .await
+            .map_err(|error| EventStoreError::database(error.to_string()))?;
+        if current == self.0.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(EventStoreError::WritesRefused)
+        }
+    }
+}
+
+/// Become the writer: writes of the one before are refused from here on.
+async fn next_epoch(pool: &sqlx_postgres::PgPool) -> i64 {
+    query_scalar("UPDATE writer SET epoch = epoch + 1 RETURNING epoch")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Two copies, an advisory lock on a connection of its own, and the fence.
+#[actix_web::test]
+async fn handover_keeps_reads_succeeding() {
+    let _lock = ENV_LOCK.lock().await;
+    let Some(schema) = prepared().await else {
+        return;
+    };
+    schema
+        .execute("CREATE TABLE writer (epoch BIGINT NOT NULL); INSERT INTO writer VALUES (0)")
+        .await;
+    let _env = settings(&schema.url, &[]);
+    async fn take_lock(url: &str) -> PgConnection {
+        let mut connection = PgConnection::connect(url).await.unwrap();
+        // One lock for each test schema.
+        sqlx_core::query::query("SELECT pg_advisory_lock(hashtext(current_schema()))")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection
+    }
+
+    let old_epoch = Arc::new(AtomicI64::new(-1));
+    let held = Arc::new(Mutex::new(None));
+    let (url, pool, mine) = (schema.url.clone(), schema.pool.clone(), old_epoch.clone());
+    let (keep, release) = (held.clone(), held.clone());
+    let old = guarded(&schema, Arc::new(Epoch(old_epoch)))
+        .on_startup(move || async move {
+            let connection = take_lock(&url).await;
+            mine.store(next_epoch(&pool).await, Ordering::SeqCst);
+            *keep.lock().unwrap() = Some(connection);
+            Ok(())
+        })
+        .on_shutdown(move |_| async move {
+            let connection = release.lock().unwrap().take().unwrap();
+            connection.close().await.map_err(std::io::Error::other)
+        });
+    let (old_serving, old) = start(old).await;
+    let old_address = old.addresses()[0];
+    assert_eq!(status(old_address, "POST", "/items/1").await, 201);
+
+    let copies = Arc::new(Mutex::new(vec![old_address]));
+    let finished = Arc::new(AtomicBool::new(false));
+    let client = tokio::spawn(read_until(finished.clone(), copies.clone(), "/items/1"));
+
+    let new_epoch = Arc::new(AtomicI64::new(-1));
+    let (url, pool, mine) = (schema.url.clone(), schema.pool.clone(), new_epoch.clone());
+    let (active, activated) = oneshot::channel();
+    let new = guarded(&schema, Arc::new(Epoch(new_epoch)))
+        .start_in_standby()
+        .on_ready(move |ready| async move {
+            tokio::spawn(async move {
+                let connection = take_lock(&url).await;
+                mine.store(next_epoch(&pool).await, Ordering::SeqCst);
+                let _ = active.send((ready.handle().activate().await, connection));
+            });
+            Ok(())
+        });
+    let (new_serving, new) = start(new).await;
+    let new_address = new.addresses()[0];
+    copies.lock().unwrap().push(new_address);
+    assert_eq!(status(new_address, "POST", "/items/2").await, 503);
+    assert_eq!(status(old_address, "POST", "/items/2").await, 201);
+
+    old.handle().stop();
+    end(old_serving).await.unwrap();
+    let (outcome, _connection) = soon("the activation", activated).await.unwrap();
+    outcome.unwrap();
+    assert_eq!(status(new_address, "POST", "/items/3").await, 201);
+    for id in ["unprojected", "1", "2", "3"] {
+        let path = format!("/items/{id}");
+        assert_eq!(status(new_address, "GET", &path).await, 200);
+    }
+    assert_eq!(schema.count("events").await, 4);
+
+    // A copy that believes that it is the writer, and is not any more.
+    next_epoch(&schema.pool).await;
+    assert_eq!(status(new_address, "POST", "/items/4").await, 503);
+    assert_eq!(schema.count("events").await, 4);
+    finished.store(true, Ordering::SeqCst);
+    assert!(soon("the client", client).await.unwrap() > 0);
+    new.handle().stop();
+    end(new_serving).await.unwrap();
 }

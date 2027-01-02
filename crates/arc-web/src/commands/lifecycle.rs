@@ -5,15 +5,17 @@ use crate::commands::serve::{
     ensure_distinct_projection_names, ensure_supplied_stack_event_bus, event_bus_mode,
     forced_rebuild_from_env, AggregateSetup, BackgroundTask, BuiltAggregateRuntime, WriteCheck,
 };
+use crate::commands::standby::{self, Activator, StandbySessionStore};
 use crate::helpers::access_log_config::AccessLogSettings;
-use crate::helpers::config::DatabaseDriver;
-use crate::helpers::{es_stack, rate_limit};
+use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
+use crate::helpers::es_stack::{self, SchemaSetup};
+use crate::helpers::rate_limit;
 use crate::http::middlewares::{
     rate_limit_middleware::GlobalRateLimit, security_headers::SecurityHeaders,
 };
 use crate::server::{
-    run_hook, run_ready_hooks, Control, Hooks, Ready, ServerState, ShutdownHook, ShutdownReport,
-    SignalListener, StopKind,
+    answer, run_hook, run_ready_hooks, Activation, Activations, Control, Hooks, Ready, ServerState,
+    ShutdownHook, ShutdownReport, SignalListener, StopKind,
 };
 use crate::websocket::server::WsServer;
 use crate::{AppState, ArcAppBuilder, ArcPlugin, UiRegistry};
@@ -37,7 +39,7 @@ use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -99,7 +101,17 @@ impl Settings {
         for aggregate in app.aggregates.iter().filter(|a| a.supplied_stack) {
             ensure_supplied_stack_event_bus(aggregate.aggregate_type, event_bus)?;
         }
-        let refuse_writes = any_of(app.refuse_writes.clone());
+        let access_log = AccessLogSettings::read(|key| env::var(key).ok())?;
+        let mut refuse_writes = app.refuse_writes.clone();
+        let standby = app.control.starts_in_standby().then(|| {
+            let control = app.control.clone();
+            Arc::new(move || control.refuses_writes()) as WriteCheck
+        });
+        if let Some(waiting) = &standby {
+            check_standby(app, &database, &access_log)?;
+            refuse_writes.push(waiting.clone());
+        }
+        let refuse_writes = any_of(refuse_writes);
         if refuse_writes.is_some() {
             if let Some(stack) = app.aggregates.iter().find(|a| a.supplied_without_refusal) {
                 return Err(invalid(format!(
@@ -122,7 +134,6 @@ impl Settings {
         if !app.aggregates.iter().all(|a| a.supplied_stores) {
             es_stack::check_store_settings(database.driver)?;
         }
-        let access_log = AccessLogSettings::read(|key| env::var(key).ok())?;
         Ok(Self {
             aggregates: AggregateSetup {
                 database,
@@ -131,12 +142,41 @@ impl Settings {
                 delivery,
                 retry_policy,
                 refuse_writes,
+                standby,
             },
             catch_up_every,
             access_log,
             http,
         })
     }
+}
+
+/// What cannot start in standby.
+fn check_standby(
+    app: &ArcAppBuilder,
+    database: &DatabaseConfig,
+    access_log: &AccessLogSettings,
+) -> io::Result<()> {
+    if let Some(stack) = app.aggregates.iter().find(|a| a.supplied_stack) {
+        return Err(invalid(format!(
+            "aggregate {} is registered with register_aggregate_with_stack, which cannot start in \
+             standby: the schema of its stack is set up already. Use register_aggregate or \
+             register_aggregate_with_stores",
+            stack.aggregate_type
+        )));
+    }
+    if let (AccessLogSettings::Sqlite { path, .. }, Some(file)) =
+        (access_log, database.sqlite_path())
+    {
+        if standby::same_file(path, &file) {
+            return Err(invalid(
+                "ACCESS_LOG_SQLITE_PATH is the database of the application. Opening the journal \
+                 would change that database, which a server in standby must not: give the journal a \
+                 file of its own",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl HttpSettings {
@@ -215,6 +255,10 @@ struct Lifecycle {
     background: Vec<BackgroundTask>,
     /// What the startup sync could not bring up to date.
     sync_failures: Vec<SyncFailure>,
+    /// `ARC_PROJECTIONS_CATCH_UP_SECS`.
+    catch_up_every: Option<StdDuration>,
+    /// For a start in standby, once everything is built.
+    activator: Option<Activator>,
     /// Whether this copy has accepted commands.
     was_active: bool,
     shutdown_hooks: Vec<ShutdownHook>,
@@ -235,11 +279,13 @@ impl Drop for Lifecycle {
 impl Lifecycle {
     fn new(control: Arc<Control>, hooks: &Hooks) -> Self {
         Self {
-            hooked: control.handle_taken() || !hooks.is_empty(),
+            hooked: control.handle_taken() || control.starts_in_standby() || !hooks.is_empty(),
             control,
             runtimes: Vec::new(),
             background: Vec::new(),
             sync_failures: Vec::new(),
+            catch_up_every: None,
+            activator: None,
             was_active: false,
             shutdown_hooks: Vec::new(),
             shutdown_due: hooks.startup.is_empty(),
@@ -274,7 +320,7 @@ impl Lifecycle {
             crate::check_database_health();
         }
 
-        let catch_up_every = settings.catch_up_every;
+        self.catch_up_every = settings.catch_up_every;
         let http = settings.http.clone();
         let built = control.unless_stopped(self.build(&mut app, settings)).await;
         // A stop that came while the last step finished counts too: no port is opened then.
@@ -283,32 +329,67 @@ impl Lifecycle {
             return Ok(());
         };
         let (server, addresses) = self.bind(&app, http, built?, address)?;
-        for runtime in &self.runtimes {
-            self.background
-                .extend(runtime.start_background(catch_up_every));
+        if self.activator.is_some() {
+            control.enter(ServerState::Standby);
+        } else {
+            self.become_active();
         }
-        self.was_active = true;
-        control.enter(ServerState::Active);
         let failures = std::mem::take(&mut self.sync_failures);
         let ready = Ready::new(addresses, &control, failures);
-        self.serve(server, run_ready_hooks(app.hooks.ready, ready))
-            .await
+        let ready = run_ready_hooks(app.hooks.ready, ready);
+        self.serve(server, ready, app.activations).await
     }
 
-    /// Run the HTTP server until it ends, is asked to stop, or the ready hook fails.
+    /// Start the background loops and accept writes: in one go, so that nothing is half done.
+    fn become_active(&mut self) {
+        for runtime in &self.runtimes {
+            self.background
+                .extend(runtime.start_background(self.catch_up_every));
+        }
+        self.was_active = true;
+        self.control.accept_writes();
+        self.control.enter(ServerState::Active);
+    }
+
+    /// Run the HTTP server until it ends, is asked to stop, or the ready hook fails. Meanwhile,
+    /// activate it when somebody asks for that.
     async fn serve(
         &mut self,
         mut server: Server,
         ready: impl Future<Output = io::Result<()>>,
+        mut activations: Activations,
     ) -> io::Result<()> {
         let mut ready = Some(Box::pin(ready));
+        let mut activating = None;
+        let mut waiting = Vec::new();
+        let mut activated = None;
         let mut outcome = Ok(());
         let stop = loop {
             tokio::select! {
                 biased;
                 stop = self.control.stopped() => break stop,
                 // The first poll starts the workers, before the ready hook runs.
-                ended = &mut server => return ended,
+                ended = &mut server => {
+                    self.report.work_cut_off |= activating.is_some();
+                    return ended;
+                }
+                done = async { activating.as_mut().expect("checked").await }, if activating.is_some() => {
+                    activating = None;
+                    let outcome: io::Result<_> = done;
+                    let outcome = outcome.map(Activation::new);
+                    match &outcome {
+                        Ok(activation) => {
+                            self.become_active();
+                            info!("activated: this server accepts writes now");
+                            activated = Some(activation.clone());
+                        }
+                        Err(error) => {
+                            self.control.enter(ServerState::Standby);
+                            error!("the activation failed, and the server stays in standby: {error}");
+                        }
+                    }
+                    answer(&mut waiting, &outcome);
+                }
                 done = async { ready.as_mut().expect("checked").await }, if ready.is_some() => {
                     ready = None;
                     if done.is_err() {
@@ -316,9 +397,22 @@ impl Lifecycle {
                         break StopKind::Handle;
                     }
                 }
+                Some(waiter) = activations.recv() => {
+                    waiting.push(waiter);
+                    if let Some(activation) = &activated {
+                        answer(&mut waiting, &Ok(Activation::clone(activation)));
+                    } else if let (None, Some(activator)) = (&activating, &self.activator) {
+                        info!("activating");
+                        self.control.enter(ServerState::Activating);
+                        activating = Some(Box::pin(standby::activate(activator.clone())));
+                    }
+                }
             }
         };
-        drop(ready);
+        // All of this before the wait for the server: a request that is in progress can be waiting
+        // for the activation, and hears now that there will be none.
+        self.report.work_cut_off |= activating.is_some();
+        drop((ready, activating, waiting, activations));
         self.control.enter(ServerState::Stopping);
         self.stopped_by_signal = stop != StopKind::Handle;
         let asked = std::time::Instant::now();
@@ -364,9 +458,27 @@ impl Lifecycle {
             self.runtimes.push(runtime);
             self.sync_failures.extend(sync_failures);
         }
-        let access_logger = settings.access_log.open().await?;
+        let standby = settings.aggregates.standby.is_some();
+        let schema = if standby {
+            SchemaSetup::CheckOnly
+        } else {
+            SchemaSetup::Run
+        };
+        let access_logger = settings.access_log.clone().open(schema).await?;
         // Server-side JWT session registry, kept in the application's one database.
-        let session_store = build_session_store(&database).await?;
+        let mut session_store = build_session_store(&database, schema).await?;
+        if standby {
+            session_store = Arc::new(StandbySessionStore {
+                inner: session_store,
+                control: self.control.clone(),
+            });
+            self.activator = Some(Activator {
+                runtimes: self.runtimes.clone(),
+                database,
+                access_log: settings.access_log,
+                forced: settings.aggregates.forced,
+            });
+        }
         Ok((access_logger, session_store))
     }
 
@@ -663,7 +775,7 @@ mod tests {
             Arc::new(InMemoryReadModelStore::new()),
             Arc::new(ProjectionEngine::new(Box::new(InMemoryEventStore::new()))),
         );
-        let mut server = Lifecycle::new(Arc::default(), &Hooks::default());
+        let mut server = Lifecycle::new(Control::new().0, &Hooks::default());
         server.runtimes.push(runtime.with_relay(bus.clone()));
         server.was_active = true;
         let (reports, received) = std::sync::mpsc::channel();

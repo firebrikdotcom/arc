@@ -1,6 +1,7 @@
 //! Startup selection for the opt-in durable read audit journal.
 use arc_core::access_log::{AccessLogPrivacy, AccessLogger, NoOpAccessLogger};
 use arc_es_sqlite::SqliteAccessLogger;
+use arc_stack::es_stack::SchemaSetup;
 use std::{io, path::PathBuf, sync::Arc};
 
 fn invalid(message: &str) -> io::Error {
@@ -15,10 +16,11 @@ fn invalid(message: &str) -> io::Error {
 pub async fn build_access_logger(
     get: impl Fn(&str) -> Option<String>,
 ) -> io::Result<Arc<dyn AccessLogger>> {
-    AccessLogSettings::read(get)?.open().await
+    AccessLogSettings::read(get)?.open(SchemaSetup::Run).await
 }
 
 /// The valid `ACCESS_LOG_*` settings. Reading them opens nothing.
+#[derive(Clone)]
 pub(crate) enum AccessLogSettings {
     Noop,
     Sqlite {
@@ -109,8 +111,20 @@ impl AccessLogSettings {
         ))
     }
 
-    /// Open the journal, and prepare it where it lives in a database.
-    pub(crate) async fn open(self) -> io::Result<Arc<dyn AccessLogger>> {
+    /// Prepare the table of `ACCESS_LOG_DRIVER=postgres`. The other drivers need nothing.
+    pub(crate) async fn set_up_schema(&self) -> io::Result<()> {
+        #[cfg(feature = "postgres")]
+        if let Self::Postgres { .. } = self {
+            self.clone().open(SchemaSetup::Run).await?;
+        }
+        Ok(())
+    }
+
+    /// Open the journal. Where it lives in the application's database, `schema` says whether its
+    /// table is prepared or only looked for; a SQLite journal is a file of its own.
+    pub(crate) async fn open(self, schema: SchemaSetup) -> io::Result<Arc<dyn AccessLogger>> {
+        #[cfg(not(feature = "postgres"))]
+        let _ = schema;
         match self {
             Self::Noop => {
                 tracing::warn!("access logging disabled: instrumented reads are not persisted");
@@ -145,7 +159,10 @@ impl AccessLogSettings {
                 )
                 .await
                 .map_err(failed)?;
-                logger.initialize_schema().await.map_err(failed)?;
+                match schema {
+                    SchemaSetup::Run => logger.initialize_schema().await.map_err(failed)?,
+                    _ => logger.check_schema().await.map_err(failed)?,
+                }
                 tracing::info!("PostgreSQL access logging initialized");
                 Ok(Arc::new(logger))
             }

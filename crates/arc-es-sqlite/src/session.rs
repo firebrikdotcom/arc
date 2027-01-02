@@ -87,6 +87,38 @@ impl SqliteSessionStore {
             gate: crate::file_gate::FileGate::new(),
         }
     }
+
+    /// Check that the tables this store uses are there, without changing anything or taking a lock:
+    /// for a server in standby (`SchemaSetup::CheckOnly` in `arc-stack`).
+    ///
+    /// # Errors
+    ///
+    /// A table or column is missing; the message names all of them. Also a database error.
+    pub async fn check_schema(&self) -> Result<(), SessionStoreError> {
+        let (pool, gate) = (self.pool.clone(), self.gate.clone());
+        let misfit = run_blocking(move || {
+            let mut conn = pool
+                .get()
+                .map_err(|e| SessionStoreError::Sink(format!("conn: {e}")))?;
+            let _reading = gate.read(&mut conn);
+            crate::schema_check::misfit(
+                &mut conn,
+                &[(
+                    "jwt_sessions",
+                    &[
+                        "jti",
+                        "actor_id",
+                        "created_at_us",
+                        "expires_at_us",
+                        "revoked_at_us",
+                    ],
+                )],
+            )
+            .map_err(|e| SessionStoreError::Sink(e.to_string()))
+        })
+        .await?;
+        misfit.map_or(Ok(()), |misfit| Err(SessionStoreError::Sink(misfit)))
+    }
 }
 
 /// Run a write as one transaction, after queueing fairly behind this

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
 
 /// Where a server is in its life.
@@ -20,6 +20,10 @@ pub enum ServerState {
     /// The port is not open yet.
     #[default]
     Starting,
+    /// It serves reads and refuses writes, until [`ServerHandle::activate`] succeeds.
+    Standby,
+    /// [`ServerHandle::activate`] is under way. Writes are still refused.
+    Activating,
     /// It serves reads and writes.
     Active,
     /// It no longer takes requests.
@@ -28,7 +32,7 @@ pub enum ServerState {
     Stopped,
 }
 
-/// Stops the server from application code. From [`ArcAppBuilder::server_handle`]; clones are the
+/// Stops or activates the server from application code. From [`ArcAppBuilder::server_handle`]; clones are the
 /// same handle.
 ///
 /// [`ArcAppBuilder::server_handle`]: crate::ArcAppBuilder::server_handle
@@ -58,7 +62,42 @@ impl ServerHandle {
         self.control.stop_with(StopKind::Handle);
     }
 
-    /// Where the server is now.
+    /// Make a server that started in standby
+    /// ([`ArcAppBuilder::start_in_standby`](crate::ArcAppBuilder::start_in_standby)) the writer:
+    /// it sets up the schema, syncs the projections, starts the publication relay and the projection
+    /// catch-up, and only then accepts writes. Call it once you hold the writer lock.
+    ///
+    /// Called before the port is open, it waits for that, so a startup hook must not await it. The
+    /// activation goes on when the returned future is dropped; [`Self::stop`] ends it. Calls during
+    /// an activation wait for that one, and calls after it return its result again.
+    ///
+    /// # Errors
+    ///
+    /// - The schema setup or the sync failed. The server is in standby as before, and you can call
+    ///   this again. A single projection that could not be brought up to date is no error: see
+    ///   [`Activation::projection_failures`].
+    /// - `Interrupted`: the server stopped, or never ran.
+    /// - `InvalidInput`: the server was not started in standby.
+    pub async fn activate(&self) -> io::Result<Activation> {
+        if !self.control.standby.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "activate needs a server that was built with start_in_standby",
+            ));
+        }
+        let (answer, answered) = oneshot::channel();
+        // Whoever holds the receiving end is gone, or went before it answered.
+        let stopped = || {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the server stopped before it was activated",
+            )
+        };
+        self.control.activate.send(answer).map_err(|_| stopped())?;
+        answered.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// Where the server is now. A readiness route of a server with a standby phase answers by it.
     pub fn state(&self) -> ServerState {
         *self.control.state.borrow()
     }
@@ -69,6 +108,39 @@ impl fmt::Debug for ServerHandle {
         f.debug_struct("ServerHandle")
             .field("state", &self.state())
             .finish_non_exhaustive()
+    }
+}
+
+/// A successful [`ServerHandle::activate`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct Activation {
+    /// The projections, or aggregates of one, that the sync could not bring up to date. Their read
+    /// models keep their last state; the periodic catch-up tries again.
+    pub projection_failures: Vec<SyncFailure>,
+}
+
+impl Activation {
+    pub fn new(projection_failures: Vec<SyncFailure>) -> Self {
+        Self {
+            projection_failures,
+        }
+    }
+}
+
+/// A caller of [`ServerHandle::activate`] that waits for the answer.
+pub(crate) type Waiter = oneshot::Sender<io::Result<Activation>>;
+pub(crate) type Activations = mpsc::UnboundedReceiver<Waiter>;
+
+/// Answer everybody who waits for the same activation.
+pub(crate) fn answer(waiters: &mut Vec<Waiter>, outcome: &io::Result<Activation>) {
+    for waiter in waiters.drain(..) {
+        // `io::Error` cannot be cloned.
+        let copy = match outcome {
+            Ok(activation) => Ok(activation.clone()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        };
+        let _ = waiter.send(copy);
     }
 }
 
@@ -125,7 +197,7 @@ pub(crate) async fn run_hook(name: &str, hook: impl FnOnce() -> HookFuture) -> i
     outcome
 }
 
-fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
     match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
         (Some(text), _) => text,
         (_, Some(text)) => text,
@@ -134,15 +206,53 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
 }
 
 /// What the handles and the running server share.
-#[derive(Default)]
 pub(crate) struct Control {
     /// The first request to stop; later ones change nothing.
     stop: watch::Sender<Option<StopKind>>,
     state: watch::Sender<ServerState>,
     handle_taken: AtomicBool,
+    /// Whether the server starts in standby.
+    standby: AtomicBool,
+    /// Whether a server with a standby phase has been activated.
+    activated: AtomicBool,
+    activate: mpsc::UnboundedSender<Waiter>,
 }
 
 impl Control {
+    /// The receiving end belongs to the builder and then to `serve`: when they are gone,
+    /// [`ServerHandle::activate`] fails instead of waiting for ever.
+    pub(crate) fn new() -> (Arc<Self>, Activations) {
+        let (activate, activations) = mpsc::unbounded_channel();
+        let control = Self {
+            stop: watch::Sender::default(),
+            state: watch::Sender::default(),
+            handle_taken: AtomicBool::default(),
+            standby: AtomicBool::default(),
+            activated: AtomicBool::default(),
+            activate,
+        };
+        (Arc::new(control), activations)
+    }
+
+    pub(crate) fn start_in_standby(&self) {
+        self.standby.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn starts_in_standby(&self) -> bool {
+        self.standby.load(Ordering::SeqCst)
+    }
+
+    /// Everything that [`Self::refuses_writes`] held back may go on from here.
+    pub(crate) fn accept_writes(&self) {
+        self.activated.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this server is in standby, or not activated to the end. It stays `false` after an
+    /// activation, also while the server stops: requests in progress may finish.
+    pub(crate) fn refuses_writes(&self) -> bool {
+        self.starts_in_standby() && !self.activated.load(Ordering::SeqCst)
+    }
+
     fn stop_with(&self, kind: StopKind) {
         self.stop.send_if_modified(|stop| {
             let first = stop.is_none();
@@ -277,7 +387,8 @@ impl Ready {
     }
 
     /// The projections, or aggregates of one, that the startup sync could not bring up to date.
-    /// Their read models keep their last state; the periodic catch-up tries again.
+    /// Their read models keep their last state; the periodic catch-up tries again. Empty in standby,
+    /// which syncs nothing: see [`Activation::projection_failures`].
     pub fn projection_failures(&self) -> &[SyncFailure] {
         &self.projection_failures
     }

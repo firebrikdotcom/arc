@@ -3,6 +3,7 @@
 //! database (ADR 0005). Same semantics as `arc-es-sqlite`'s
 //! `SqliteSessionStore`.
 
+use crate::schema_check::{columns, misfit, Table};
 use crate::sqlx;
 use arc_core::session::{SessionRecord, SessionStore, SessionStoreError};
 use async_trait::async_trait;
@@ -73,6 +74,27 @@ impl PostgresSessionStore {
             .await
             .map_err(sink)?;
         tx.commit().await.map_err(sink)
+    }
+
+    /// Check that the tables this store uses are there, without changing anything or taking a lock:
+    /// for a server in standby (`SchemaSetup::CheckOnly` in `arc-stack`).
+    ///
+    /// # Errors
+    ///
+    /// A table or column is missing, or has another type; the message names all of them. Also a database error.
+    pub async fn check_schema(&self) -> Result<(), SessionStoreError> {
+        let required: [Table; 1] = [(
+            "jwt_sessions",
+            columns![
+                "jti",
+                "actor_id",
+                "created_at_us",
+                "expires_at_us",
+                "revoked_at_us",
+            ],
+        )];
+        let misfit = misfit(&self.pool, &required).await.map_err(sink)?;
+        misfit.map_or(Ok(()), |misfit| Err(sink(misfit)))
     }
 }
 

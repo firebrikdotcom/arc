@@ -1,3 +1,4 @@
+use crate::schema_check::columns;
 use arc_core::audit::AuditMetadata;
 use arc_core::event::Event;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub mod access_log;
 mod append_only;
 mod personal;
 pub mod read_model_store;
+mod schema_check;
 mod schema_lock;
 pub mod session;
 mod sqlx;
@@ -443,6 +445,47 @@ async fn initialize_locked(
 /// How long (50 ms) a flush waits for its `LOCK TABLE events` before giving up. A constant
 /// statement, so sqlx 0.9 accepts it without an `AssertSqlSafe` wrapper.
 const FLUSH_LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '50ms'";
+
+/// What [`PostgresEventStore::check_schema`] looks for.
+const REQUIRED: [schema_check::Table; 4] = [
+    (
+        "events",
+        columns![
+            "id",
+            "event_id",
+            "aggregate_type",
+            "aggregate_id",
+            "sequence",
+            "event_type",
+            "payload": "json",
+            "timestamp",
+            "actor_id",
+            "actor_session_id",
+            "source_ip",
+            "user_agent",
+            "timestamp_utc_us",
+            "causation_id",
+            "correlation_id",
+            "integrity_signature",
+            "integrity_key_id",
+        ],
+    ),
+    (
+        "snapshots",
+        columns![
+            "aggregate_type",
+            "aggregate_id",
+            "version",
+            "state": "jsonb",
+            "created_at",
+        ],
+    ),
+    (
+        "event_publication_cursors",
+        columns!["aggregate_type", "last_event_id"],
+    ),
+    ("event_publication_acks", columns!["id"]),
+];
 
 /// The first half of a cursor flush for one type (see [`PublicationLedger`]): persist its
 /// buffered acknowledgements above the cursor, in a short transaction that takes no table
@@ -1666,6 +1709,24 @@ impl PostgresEventStore {
         .await;
         release_schema_lock(conn).await;
         initialized
+    }
+
+    /// Check that the tables this store uses are there, without changing anything or taking a lock:
+    /// for a server in standby (`SchemaSetup::CheckOnly` in `arc-stack`).
+    ///
+    /// # Errors
+    ///
+    /// A table or column is missing, or has another type; the message names all of them. Also a database error.
+    pub async fn check_schema(&self) -> EventStoreResult<()> {
+        let mut required = REQUIRED.to_vec();
+        if self.forgettable {
+            required.extend(personal::REQUIRED);
+        }
+        match schema_check::misfit(&self.pool, &required).await {
+            Ok(None) => Ok(()),
+            Ok(Some(misfit)) => Err(EventStoreError::database(misfit)),
+            Err(error) => Err(db_error(error)),
+        }
     }
 
     /// Remove Arc's append-only trigger from `events` (and its function, unless another trigger

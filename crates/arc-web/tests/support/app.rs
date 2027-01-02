@@ -17,7 +17,8 @@ use diesel::{connection::SimpleConnection, Connection, SqliteConnection};
 use serde_json::json;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, Semaphore};
@@ -69,7 +70,7 @@ impl Aggregate for Item {
     }
 }
 
-fn created(id: &str, sequence: i64) -> Event {
+pub fn created(id: &str, sequence: i64) -> Event {
     Event::new(NewEvent {
         aggregate_type: "Item",
         aggregate_id: id,
@@ -272,6 +273,8 @@ pub fn settings(url: &str, more: &[(&str, &str)]) -> EnvGuard {
     let mut values = vec![
         ("DATABASE_URL", Some(url)),
         ("SECRET_KEY", Some(key.as_str())),
+        // A client that reads without pause is not what the limit is for.
+        ("GLOBAL_RATE_LIMIT_MAX_REQUESTS", Some("1000000")),
     ];
     for name in [
         "DATABASE_DRIVER",
@@ -361,6 +364,31 @@ pub async fn request(address: SocketAddr, method: &str, path: &str) -> String {
     soon("a response", try_request(address, method, path))
         .await
         .unwrap()
+}
+
+/// A client that reads without pause, from the new copy when it answers, else from the old one.
+pub async fn read_until(
+    stop: Arc<AtomicBool>,
+    copies: Arc<Mutex<Vec<SocketAddr>>>,
+    path: &'static str,
+) -> usize {
+    let mut reads = 0;
+    while !stop.load(Ordering::SeqCst) {
+        let known = copies.lock().unwrap().clone();
+        let mut answers = Vec::new();
+        for address in known.into_iter().rev() {
+            match try_request(address, "GET", path).await {
+                Ok(response) if response.contains(" 200 ") => {
+                    answers.clear();
+                    break;
+                }
+                other => answers.push(format!("{address}: {other:?}")),
+            }
+        }
+        assert!(answers.is_empty(), "no copy answered: {answers:?}");
+        reads += 1;
+    }
+    reads
 }
 
 /// The status of a response.

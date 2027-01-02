@@ -1,3 +1,4 @@
+use crate::commands::standby;
 use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
 use crate::helpers::es_stack::{self, EsStores, SchemaSetup, StoreOptions};
 use crate::server::{FlushFailure, ShutdownReport};
@@ -41,6 +42,8 @@ pub(crate) struct BuiltAggregateRuntime {
     /// Starts the publication relay; `None` without durable publication.
     relay: Option<Arc<dyn Fn() -> BackgroundTask + Send + Sync>>,
     drain: Arc<DrainFn>,
+    /// Builds the stores again to set up their schema; `None` for a supplied stack.
+    factory: Option<Arc<StoreFactory>>,
 }
 
 type DrainFn = dyn Fn() -> BoxFuture<'static, AggregateDrain> + Send + Sync;
@@ -198,6 +201,7 @@ impl BuiltAggregateRuntime {
             aggregate_type: A::aggregate_type(),
             projection_engine,
             relay: None,
+            factory: None,
             // Let queued after-response deliveries finish, then persist buffered
             // publication acknowledgements. Whatever is cut off stays pending (durable)
             // or is lost (in-process, after-response).
@@ -241,6 +245,19 @@ impl BuiltAggregateRuntime {
             start_publication_relay(command_bus.clone())
         }));
         self
+    }
+
+    /// Set up the schema of the stores, which a start in standby only checked. The stores that come
+    /// with it are dropped: the handlers keep theirs.
+    pub(crate) async fn set_up_schema(&self) -> io::Result<()> {
+        match &self.factory {
+            Some(factory) => factory(SchemaSetup::Run).await.map(drop).map_err(no_stores),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn projections(&self) -> (&'static str, &ProjectionEngine) {
+        (self.aggregate_type, &self.projection_engine)
     }
 
     fn configure(&self, cfg: &mut ServiceConfig) {
@@ -499,6 +516,8 @@ pub(crate) struct AggregateSetup {
     pub(crate) retry_policy: RetryPolicy,
     /// [`ArcAppBuilder::refuse_writes_when`](crate::ArcAppBuilder::refuse_writes_when).
     pub(crate) refuse_writes: Option<WriteCheck>,
+    /// Set for a start in standby: whether the server is still waiting to become the writer.
+    pub(crate) standby: Option<WriteCheck>,
 }
 
 /// Whether writes are refused now.
@@ -523,6 +542,11 @@ fn arc_stores(database: DatabaseConfig) -> Arc<StoreFactory> {
     })
 }
 
+fn no_stores(error: io::Error) -> io::Error {
+    let message = format!("failed to initialize stores: {error}");
+    io::Error::new(error.kind(), message)
+}
+
 /// A built runtime, and the projections that its startup sync could not bring up to date.
 pub(crate) type Built = (BuiltAggregateRuntime, Vec<SyncFailure>);
 
@@ -534,10 +558,11 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     setup: AggregateSetup,
 ) -> io::Result<Built> {
     let factory = factory.unwrap_or_else(|| arc_stores(setup.database.clone()));
-    let stores = factory(SchemaSetup::Run).await.map_err(|error| {
-        let message = format!("failed to initialize stores: {error}");
-        io::Error::new(error.kind(), message)
-    })?;
+    let schema = match setup.standby {
+        None => SchemaSetup::Run,
+        Some(_) => SchemaSetup::CheckOnly,
+    };
+    let stores = factory(schema).await.map_err(no_stores)?;
     if setup.event_bus == EventBusMode::Nats
         && !stores.command_event_store.supports_durable_publication()
     {
@@ -551,9 +576,16 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
             ),
         ));
     }
+    if setup.standby.is_some() {
+        let views: Vec<_> = projectors.iter().map(|reg| reg.view.clone()).collect();
+        standby::probe(A::aggregate_type(), &views, &stores).await?;
+    }
     let read_model_store = stores.read_model_store.clone();
 
     let mut projection_engine = ProjectionEngine::new(stores.projection_event_store);
+    if let Some(waiting) = setup.standby.clone() {
+        projection_engine = projection_engine.with_delivery_refusal(move || waiting());
+    }
     for reg in projectors {
         projection_engine.register_projector(reg.projector, read_model_store.clone(), reg.view);
     }
@@ -565,8 +597,11 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     // checkpoint compare-and-set, and a reset refuses to run twice.
     // Projections named in ARC_PROJECTIONS_REBUILD are rebuilt first, at the
     // running version, replacing newer rows (the rollback recovery).
-    let sync_failures =
-        sync_projections(A::aggregate_type(), &projection_engine, &setup.forced).await?;
+    // A server in standby leaves all of this to its activation.
+    let sync_failures = match setup.standby {
+        None => sync_projections(A::aggregate_type(), &projection_engine, &setup.forced).await?,
+        Some(_) => Vec::new(),
+    };
 
     let event_bus_mode = setup.event_bus;
     let event_bus = build_event_bus(&event_bus_mode).await?;
@@ -621,6 +656,7 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     let command_bus = Arc::new(command_bus);
     let mut runtime =
         BuiltAggregateRuntime::new(command_bus.clone(), read_model_store, projection_engine);
+    runtime.factory = Some(factory);
     if event_bus_mode == EventBusMode::Nats {
         runtime = runtime.with_relay(command_bus);
     }
@@ -675,9 +711,11 @@ pub(crate) fn ensure_supplied_stack_event_bus(
     ))
 }
 
-/// The JWT session registry for the resolved backend.
+/// The JWT session registry for the resolved backend, with its schema set up or only checked.
+/// SQLite migrations belong to the application, so there only the check does something.
 pub(crate) async fn build_session_store(
     database: &DatabaseConfig,
+    schema: SchemaSetup,
 ) -> io::Result<Arc<dyn SessionStore>> {
     let failed = |error: arc_core::session::SessionStoreError| {
         io::Error::other(format!(
@@ -685,17 +723,24 @@ pub(crate) async fn build_session_store(
         ))
     };
     match database.driver {
-        DatabaseDriver::Sqlite => Ok(Arc::new(
-            SqliteSessionStore::new(&database.url)
+        DatabaseDriver::Sqlite => {
+            let store = SqliteSessionStore::new(&database.url)
                 .await
-                .map_err(failed)?,
-        )),
+                .map_err(failed)?;
+            if schema != SchemaSetup::Run {
+                store.check_schema().await.map_err(failed)?;
+            }
+            Ok(Arc::new(store))
+        }
         #[cfg(feature = "postgres")]
         DatabaseDriver::Postgres => {
             let store = arc_es_postgres::PostgresSessionStore::new(&database.url)
                 .await
                 .map_err(failed)?;
-            store.initialize_schema().await.map_err(failed)?;
+            match schema {
+                SchemaSetup::Run => store.initialize_schema().await.map_err(failed)?,
+                _ => store.check_schema().await.map_err(failed)?,
+            }
             Ok(Arc::new(store))
         }
         #[cfg(not(feature = "postgres"))]
@@ -1759,14 +1804,18 @@ mod tests {
 
         let database = DatabaseConfig::resolve(Some("sqlite"), Some(&url)).unwrap();
         assert_eq!(database.driver, DatabaseDriver::Sqlite);
-        let store = build_session_store(&database).await.unwrap();
+        let store = build_session_store(&database, SchemaSetup::Run)
+            .await
+            .unwrap();
         let record = jwt_record(10);
         store.record_session(record.clone()).await.unwrap();
         assert!(store.is_valid(record.jti, 2).await.unwrap());
 
         // A second store opened on the same file sees the row, so the
         // registry lives in that file.
-        let reopened = build_session_store(&database).await.unwrap();
+        let reopened = build_session_store(&database, SchemaSetup::Run)
+            .await
+            .unwrap();
         reopened.revoke(record.jti, 3).await.unwrap();
         assert!(!store.is_valid(record.jti, 4).await.unwrap());
         drop((store, reopened));
@@ -1876,7 +1925,9 @@ mod tests {
             let database = DatabaseConfig::resolve(Some("postgres"), Some(&schema.url())).unwrap();
             assert_eq!(database.driver, DatabaseDriver::Postgres);
 
-            let store = build_session_store(&database).await.unwrap();
+            let store = build_session_store(&database, SchemaSetup::Run)
+                .await
+                .unwrap();
             assert!(
                 schema.jwt_sessions_exists(&schema.name).await,
                 "jwt_sessions was not created in the Postgres schema"
@@ -1889,7 +1940,9 @@ mod tests {
             // A second store built through the same URL sees the revocation:
             // the registry is the Postgres table, not process-local state,
             // and building twice is idempotent.
-            let reopened = build_session_store(&database).await.unwrap();
+            let reopened = build_session_store(&database, SchemaSetup::Run)
+                .await
+                .unwrap();
             assert!(!reopened.is_valid(record.jti, 4).await.unwrap());
         }
 
@@ -1911,7 +1964,7 @@ mod tests {
 
             // Retired configuration: it must have no effect.
             std::env::set_var("SESSION_DATABASE_URL", &retired);
-            let result = build_session_store(&database).await;
+            let result = build_session_store(&database, SchemaSetup::Run).await;
             std::env::remove_var("SESSION_DATABASE_URL");
 
             let sqlite_created = retired.exists();
@@ -1935,7 +1988,7 @@ mod tests {
         // the public driver field to reach the factory's own guard.
         let mut database = DatabaseConfig::resolve(Some("sqlite"), Some("unused.sqlite")).unwrap();
         database.driver = DatabaseDriver::Postgres;
-        let error = match build_session_store(&database).await {
+        let error = match build_session_store(&database, SchemaSetup::Run).await {
             Ok(_) => panic!("disabled PostgreSQL unexpectedly succeeded"),
             Err(error) => error,
         };

@@ -42,6 +42,7 @@ mod append_only;
 mod connection;
 mod file_gate;
 mod personal;
+mod schema_check;
 
 pub mod access_log;
 pub use access_log::{AccessLogPrivacy, SqliteAccessLogger};

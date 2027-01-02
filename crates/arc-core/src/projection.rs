@@ -546,7 +546,12 @@ pub struct ProjectionEngine {
     /// [`Projection::init`] has succeeded on this engine.
     initialized: Vec<tokio::sync::OnceCell<()>>,
     event_store: Box<dyn EventStore>,
+    /// See [`Self::with_delivery_refusal`].
+    refuse_deliveries: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
+
+const DELIVERY_REFUSED: &str =
+    "this server changes no read models at the moment; another one is the writer";
 
 impl ProjectionEngine {
     /// Create a new projection engine.
@@ -555,7 +560,30 @@ impl ProjectionEngine {
             projections: Vec::new(),
             initialized: Vec::new(),
             event_store,
+            refuse_deliveries: None,
         }
+    }
+
+    /// Refuse the work that comes from outside while `refuse` returns `true`:
+    /// [`Self::process_external_delivery`] and [`Self::rebuild_projection`] fail and read and write
+    /// nothing. For a server in standby, next to the one that writes. What the server itself drives
+    /// (syncing, catching up, and projecting the events of its own commands) goes on.
+    ///
+    /// The refused delivery is an [`ExternalProjectionError::EventStore`], so an endpoint that
+    /// answers it with 503 makes the sender try again.
+    #[must_use]
+    pub fn with_delivery_refusal(
+        mut self,
+        refuse: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.refuse_deliveries = Some(Box::new(refuse));
+        self
+    }
+
+    fn refuses_deliveries(&self) -> bool {
+        self.refuse_deliveries
+            .as_ref()
+            .is_some_and(|refuse| refuse())
     }
 
     /// Register a fully composed projection.
@@ -786,6 +814,9 @@ impl ProjectionEngine {
         &self,
         submitted: &Event,
     ) -> Result<(), ExternalProjectionError> {
+        if self.refuses_deliveries() {
+            return Err(ExternalProjectionError::EventStore(DELIVERY_REFUSED.into()));
+        }
         let stored = self
             .event_store
             .load_event(
@@ -1394,6 +1425,9 @@ impl ProjectionEngine {
 
     /// Rebuild a specific projection by name, always (see [`Self::rebuild_all`]).
     pub async fn rebuild_projection(&self, name: &str) -> ProjectionResult<()> {
+        if self.refuses_deliveries() {
+            return Err(ProjectionError::other(DELIVERY_REFUSED));
+        }
         let index = self
             .projections
             .iter()

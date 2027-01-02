@@ -31,6 +31,7 @@
 //! names are bound as the `->>` operand and so are parameterized, but are still
 //! validated for parity with the SQLite store.
 
+use crate::schema_check::{columns, misfit, Table};
 use crate::sqlx;
 use arc_core::read_model_store::{
     reset_conflict, Checkpoint, CheckpointKey, CollectionOrder, CollectionPage, CollectionQuery,
@@ -120,6 +121,31 @@ impl PostgresReadModelStore {
             .await
             .map_err(schema)?;
         tx.commit().await.map_err(schema)
+    }
+
+    /// Check that the tables this store uses are there, without changing anything or taking a lock:
+    /// for a server in standby (`SchemaSetup::CheckOnly` in `arc-stack`). The projection tables
+    /// belong to the application, so they are not looked for.
+    ///
+    /// # Errors
+    ///
+    /// A table or column is missing, or has another type; the message names all of them. Also a database error.
+    pub async fn check_schema(&self) -> ReadModelResult<()> {
+        let required: [Table; 1] = [(
+            "projection_checkpoints",
+            columns![
+                "projection",
+                "version",
+                "aggregate_type",
+                "aggregate_id",
+                "last_sequence",
+            ],
+        )];
+        match misfit(&self.pool, &required).await {
+            Ok(None) => Ok(()),
+            Ok(Some(misfit)) => Err(ReadModelError::schema_failed(misfit)),
+            Err(error) => Err(ReadModelError::schema_failed(error.to_string())),
+        }
     }
 }
 

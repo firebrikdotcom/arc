@@ -1,5 +1,6 @@
 //! The rows of forgettable payload fields (`arc_core::personal`), beside the append-only events.
 //! Guide: `docs/forgettable-payloads.md`.
+use crate::schema_check::{columns, Table};
 use crate::{sqlx, sqlx_error, PostgresEventStore};
 use arc_core::event_store::{EventStoreError, EventStoreResult};
 use arc_core::personal::{
@@ -36,6 +37,18 @@ CREATE TABLE IF NOT EXISTS event_personal_erasures (
     erased_at_us BIGINT NOT NULL
 );
 COMMIT;";
+
+/// What [`PostgresEventStore::check_schema`](crate::PostgresEventStore::check_schema) looks for.
+pub(crate) const REQUIRED: [Table; 2] = [
+    (
+        "event_personal_data",
+        columns!["event_id", "subject_id", "fields", "salt", "created_at_us"],
+    ),
+    (
+        "event_personal_erasures",
+        columns!["event_id", "erased_at_us"],
+    ),
+];
 
 const NOW_US: &str = "(extract(epoch FROM clock_timestamp()) * 1000000)::bigint";
 

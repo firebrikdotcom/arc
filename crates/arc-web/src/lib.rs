@@ -52,7 +52,7 @@ pub mod ui;
 pub mod websocket;
 
 pub use commands::serve::{ProjectionEngines, StoresFuture};
-pub use server::{FlushFailure, Ready, ServerHandle, ServerState, ShutdownReport};
+pub use server::{Activation, FlushFailure, Ready, ServerHandle, ServerState, ShutdownReport};
 pub use ui::{UiContribution, UiHost, UiRegistry};
 
 /// Shared application state accessible by request handlers via `web::Data`.
@@ -70,6 +70,7 @@ pub struct ArcApp;
 
 impl ArcApp {
     pub fn builder() -> ArcAppBuilder {
+        let (control, activations) = server::Control::new();
         ArcAppBuilder {
             aggregates: Vec::new(),
             routes: Vec::new(),
@@ -79,7 +80,8 @@ impl ArcApp {
             ui_host: None,
             ui_contributions: Vec::new(),
             database: None,
-            control: Arc::default(),
+            control,
+            activations,
             hooks: server::Hooks::default(),
             refuse_writes: Vec::new(),
         }
@@ -168,6 +170,7 @@ pub struct ArcAppBuilder {
     ui_contributions: Vec<UiContribution>,
     database: Option<helpers::config::DatabaseDriver>,
     control: Arc<server::Control>,
+    activations: server::Activations,
     hooks: server::Hooks,
     refuse_writes: Vec<commands::serve::WriteCheck>,
 }
@@ -456,8 +459,23 @@ impl ArcAppBuilder {
         self
     }
 
-    /// A handle that stops the server from application code ([`ServerHandle::stop`]), for example
-    /// when its writer lock is lost. Take it before [`Self::serve`]; every handle is the same one.
+    /// Open the port without changing the database, and refuse writes until the application calls
+    /// [`ServerHandle::activate`]: for a new copy that serves reads while the old one still is the
+    /// writer. Guide: `docs/server-hooks.md`.
+    ///
+    /// The schema is only checked, and a missing table or column stops the start. Projections are
+    /// not synced, and the publication relay and the catch-up do not run. Commands fail as with
+    /// [`Self::refuse_writes_when`]; recording or revoking a JWT session, external projection
+    /// deliveries and rebuilds are refused too, and answered with 503 by Arc's handlers.
+    ///
+    /// Aggregates of a supplied stack cannot start in standby.
+    pub fn start_in_standby(self) -> Self {
+        self.control.start_in_standby();
+        self
+    }
+
+    /// A handle that stops or activates the server from application code ([`ServerHandle::stop`],
+    /// [`ServerHandle::activate`]), for example when its writer lock is lost or won. Take it before [`Self::serve`]; every handle is the same one.
     /// Guide: `docs/server-hooks.md`.
     ///
     /// With a handle, `serve` listens for SIGTERM, SIGINT and SIGQUIT itself, also before the port
