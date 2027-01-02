@@ -80,6 +80,7 @@ impl ArcApp {
             ui_contributions: Vec::new(),
             database: None,
             control: Arc::default(),
+            hooks: server::Hooks::default(),
         }
     }
 }
@@ -158,6 +159,7 @@ pub struct ArcAppBuilder {
     ui_contributions: Vec<UiContribution>,
     database: Option<helpers::config::DatabaseDriver>,
     control: Arc<server::Control>,
+    hooks: server::Hooks,
 }
 
 /// Setup-time inputs shared by installed capability packages.
@@ -409,6 +411,23 @@ impl ArcAppBuilder {
     /// opens: a signal then cancels the start, and `serve` returns `Ok(())`.
     pub fn server_handle(&self) -> ServerHandle {
         ServerHandle::taken(&self.control)
+    }
+
+    /// Run `hook` before Arc opens a database connection or a port, for example to take a writer
+    /// lock. Guide: `docs/server-hooks.md`.
+    ///
+    /// Every setting of Arc is checked before, and the plugins' [`ArcPlugin::check`] runs after.
+    /// Several hooks run one after another, in registration order. An error stops the start, and
+    /// [`Self::serve`] returns it. A hook that waits is dropped when the server is asked to stop
+    /// ([`Self::server_handle`], SIGTERM, SIGINT, SIGQUIT), so it must not block the thread, and
+    /// what it holds must be released by dropping it.
+    pub fn on_startup<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+    {
+        self.hooks.startup.push(Box::new(|| Box::pin(hook())));
+        self
     }
 
     /// Boot the HTTP server with every registered aggregate and the

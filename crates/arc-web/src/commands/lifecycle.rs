@@ -7,11 +7,13 @@ use crate::commands::serve::{
 };
 use crate::helpers::access_log_config::AccessLogSettings;
 use crate::helpers::config::DatabaseDriver;
-use crate::helpers::rate_limit;
+use crate::helpers::{es_stack, rate_limit};
 use crate::http::middlewares::{
     rate_limit_middleware::GlobalRateLimit, security_headers::SecurityHeaders,
 };
-use crate::server::{Control, ServerState, ShutdownReport, SignalListener, StopKind};
+use crate::server::{
+    run_hook, Control, Hooks, ServerState, ShutdownReport, SignalListener, StopKind,
+};
 use crate::websocket::server::WsServer;
 use crate::{AppState, ArcAppBuilder, ArcPlugin, UiRegistry};
 use actix::prelude::*;
@@ -95,6 +97,9 @@ impl Settings {
                 RetryPolicy::from_env().map_err(|error| invalid(error.to_string()))?,
             )
         };
+        if !app.aggregates.iter().all(|a| a.supplied_stack) {
+            es_stack::check_store_settings(database.driver)?;
+        }
         let access_log = AccessLogSettings::read(|key| env::var(key).ok())?;
         Ok(Self {
             aggregates: AggregateSetup {
@@ -160,7 +165,7 @@ impl HttpSettings {
 
 /// [`ArcAppBuilder::serve`].
 pub(crate) async fn run(app: ArcAppBuilder, app_url: String, app_port: u16) -> io::Result<()> {
-    let mut server = Lifecycle::new(app.control.clone());
+    let mut server = Lifecycle::new(app.control.clone(), &app.hooks);
     let _signals = server
         .hooked
         .then(|| SignalListener::start(app.control.clone()))
@@ -206,9 +211,9 @@ impl Drop for Lifecycle {
 }
 
 impl Lifecycle {
-    fn new(control: Arc<Control>) -> Self {
+    fn new(control: Arc<Control>, hooks: &Hooks) -> Self {
         Self {
-            hooked: control.handle_taken(),
+            hooked: control.handle_taken() || !hooks.is_empty(),
             control,
             runtimes: Vec::new(),
             background: Vec::new(),
@@ -218,7 +223,7 @@ impl Lifecycle {
         }
     }
 
-    /// Everything from the plugin checks to the end of the HTTP server. A start that was cancelled
+    /// Everything from the startup hooks to the end of the HTTP server. A start that was cancelled
     /// is `Ok`.
     async fn start_and_serve(
         &mut self,
@@ -227,6 +232,12 @@ impl Lifecycle {
         address: (String, u16),
     ) -> io::Result<()> {
         let control = self.control.clone();
+        for hook in std::mem::take(&mut app.hooks.startup) {
+            match control.unless_stopped(run_hook("startup", hook)).await {
+                Some(done) => done?,
+                None => return Ok(()),
+            }
+        }
         match control.unless_stopped(check_plugins(&app.plugins)).await {
             Some(checked) => checked?,
             None => return Ok(()),

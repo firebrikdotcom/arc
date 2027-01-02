@@ -19,6 +19,7 @@ use arc_core::read_model_store::ReadModelStore;
 use arc_core::retry::RetryPolicy;
 #[cfg(feature = "sqlite")]
 use arc_es_sqlite::{SqliteEventStore, SqliteReadModelStore};
+use std::io;
 use std::sync::Arc;
 
 /// Bundle of constructed components — the parts external code keeps a
@@ -89,6 +90,38 @@ pub async fn build_stores(
         DatabaseDriver::Sqlite => build_sqlite_stores(database_url).await,
         DatabaseDriver::Postgres => build_postgres_stores(database_url).await,
     }
+}
+
+/// Check every setting that [`build_stores`] reads from the environment, without opening the
+/// database: `EVENT_INTEGRITY_*`, `ARC_EVENTS_APPEND_ONLY`, `ARC_FORGETTABLE_PAYLOADS` and, for
+/// PostgreSQL, `ARC_SCHEMA_LOCK_TIMEOUT_SECS`. A server calls it before it does anything that an
+/// invalid setting would waste.
+///
+/// # Errors
+///
+/// `InvalidInput`, naming the variable.
+pub fn check_store_settings(driver: DatabaseDriver) -> io::Result<()> {
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    {
+        config::events_append_only()?;
+        config::forgettable_payloads()?;
+        if let Some((key, ..)) = config::event_integrity()? {
+            arc_core::integrity::HmacSha256Chain::new(key).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("EVENT_INTEGRITY_KEY: {error}"),
+                )
+            })?;
+        }
+    }
+    #[cfg(feature = "postgres")]
+    if driver == DatabaseDriver::Postgres {
+        arc_es_postgres::SchemaLockPolicy::from_env()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = driver;
+    Ok(())
 }
 
 #[cfg(feature = "sqlite")]

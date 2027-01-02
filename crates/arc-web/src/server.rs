@@ -1,12 +1,15 @@
 //! The server's lifecycle as the application sees it: the handle that stops it, and what it reports.
 //! `commands::lifecycle` runs it. Guide: `docs/server-hooks.md`.
+use futures::future::BoxFuture;
+use futures::FutureExt;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{error, info};
 
 /// Where a server is in its life.
 #[non_exhaustive]
@@ -75,6 +78,44 @@ pub(crate) enum StopKind {
     Graceful,
     /// SIGINT or SIGQUIT: requests in progress are cut off.
     Forced,
+}
+
+pub(crate) type HookFuture = BoxFuture<'static, io::Result<()>>;
+pub(crate) type StartupHook = Box<dyn FnOnce() -> HookFuture + Send>;
+
+/// The hooks of the application, in registration order.
+#[derive(Default)]
+pub(crate) struct Hooks {
+    pub(crate) startup: Vec<StartupHook>,
+}
+
+impl Hooks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.startup.is_empty()
+    }
+}
+
+/// Run one hook. A panic in it is an error: the other steps of the server's end still have to run.
+pub(crate) async fn run_hook(name: &str, hook: impl FnOnce() -> HookFuture) -> io::Result<()> {
+    let outcome = AssertUnwindSafe(async { hook().await })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|panic| {
+            let text = panic_text(panic.as_ref());
+            Err(io::Error::other(format!("{name} hook panicked: {text}")))
+        });
+    if let Err(error) = &outcome {
+        error!("{name} hook failed: {error}");
+    }
+    outcome
+}
+
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+        (Some(text), _) => text,
+        (_, Some(text)) => text,
+        _ => "no message",
+    }
 }
 
 /// What the handles and the running server share.
