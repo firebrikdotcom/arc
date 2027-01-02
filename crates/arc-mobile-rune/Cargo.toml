@@ -1,0 +1,25 @@
+[package]
+name = "arc-mobile-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Arc's Workbench design system on Rune for Android and iOS: safe areas, soft keyboard, touch targets and mobile shells over arc-desktop-rune."
+
+[lib]
+name = "arc_mobile_rune"
+
+[dependencies]
+# The shared Workbench tokens and components (the name reflects its first target).
+arc-desktop-rune = { path = "../arc-desktop-rune" }
+# Must equal the rev in ../arc-desktop-rune/Cargo.toml (tests/rune_pin.rs checks it).
+rune = { git = "https://github.com/anomalyco/rune", rev = "770d5997031ed8b092f0b4903035e06f94d26528" }
+
+# Own workspace: Rune is git-only, edition 2024 and heavy; the root workspace excludes this dir.
+# `app/` is the sample mobile app.
+[workspace]
+resolver = "3"
+members = [".", "app"]
+# Plain `cargo build` / `cargo test` here cover the sample app too.
+default-members = [".", "app"]

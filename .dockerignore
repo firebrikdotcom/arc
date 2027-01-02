@@ -3,3 +3,6 @@
 
 # arc-desktop-rune (the Workbench design system on Rune) has its own workspace and is not part of the server image.
 crates/arc-desktop-rune
+
+# arc-mobile-rune (the Workbench on Android and iOS with Rune) has its own workspace and is not part of the server image.
+crates/arc-mobile-rune
