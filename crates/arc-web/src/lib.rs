@@ -52,7 +52,7 @@ pub mod ui;
 pub mod websocket;
 
 pub use commands::serve::ProjectionEngines;
-pub use server::{FlushFailure, ShutdownReport};
+pub use server::{FlushFailure, ServerHandle, ServerState, ShutdownReport};
 pub use ui::{UiContribution, UiHost, UiRegistry};
 
 /// Shared application state accessible by request handlers via `web::Data`.
@@ -79,6 +79,7 @@ impl ArcApp {
             ui_host: None,
             ui_contributions: Vec::new(),
             database: None,
+            control: Arc::default(),
         }
     }
 }
@@ -156,6 +157,7 @@ pub struct ArcAppBuilder {
     ui_host: Option<UiHost>,
     ui_contributions: Vec<UiContribution>,
     database: Option<helpers::config::DatabaseDriver>,
+    control: Arc<server::Control>,
 }
 
 /// Setup-time inputs shared by installed capability packages.
@@ -399,6 +401,16 @@ impl ArcAppBuilder {
         registration
     }
 
+    /// A handle that stops the server from application code ([`ServerHandle::stop`]), for example
+    /// when its writer lock is lost. Take it before [`Self::serve`]; every handle is the same one.
+    /// Guide: `docs/server-hooks.md`.
+    ///
+    /// With a handle, `serve` listens for SIGTERM, SIGINT and SIGQUIT itself, also before the port
+    /// opens: a signal then cancels the start, and `serve` returns `Ok(())`.
+    pub fn server_handle(&self) -> ServerHandle {
+        ServerHandle::taken(&self.control)
+    }
+
     /// Boot the HTTP server with every registered aggregate and the
     /// application's routes.
     ///
@@ -482,6 +494,12 @@ pub fn validate_environment() {
     }
     debug!("All required environment variables present");
 }
+
+/// The server can run in a task of a multi-threaded runtime.
+const _: fn(ArcAppBuilder) = |app| {
+    fn is_send(_: impl Send) {}
+    is_send(app.serve(String::new(), 0));
+};
 
 #[cfg(test)]
 mod database_pin_tests {

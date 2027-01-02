@@ -11,9 +11,9 @@ use crate::helpers::rate_limit;
 use crate::http::middlewares::{
     rate_limit_middleware::GlobalRateLimit, security_headers::SecurityHeaders,
 };
-use crate::server::ShutdownReport;
+use crate::server::{Control, ServerState, ShutdownReport, SignalListener, StopKind};
 use crate::websocket::server::WsServer;
-use crate::{AppState, ArcAppBuilder, UiRegistry};
+use crate::{AppState, ArcAppBuilder, ArcPlugin, UiRegistry};
 use actix::prelude::*;
 use actix_session::storage::CookieSessionStore;
 use actix_session::{config::PersistentSession, SessionMiddleware};
@@ -160,60 +160,126 @@ impl HttpSettings {
 
 /// [`ArcAppBuilder::serve`].
 pub(crate) async fn run(app: ArcAppBuilder, app_url: String, app_port: u16) -> io::Result<()> {
+    let mut server = Lifecycle::new(app.control.clone());
+    let _signals = server
+        .hooked
+        .then(|| SignalListener::start(app.control.clone()))
+        .transpose()?;
     let settings = Settings::read(&app)?;
-    let mut server = Lifecycle::default();
     let served = server
         .start_and_serve(app, settings, (app_url, app_port))
         .await;
     server.drain().await;
+    // Last, because this can end the process: Actix does the same when it handles the signals.
+    if server.stopped_by_signal {
+        if let Some(system) = System::try_current() {
+            system.stop();
+        }
+    }
     served
 }
 
+/// How long requests in progress get to finish (Actix's default).
+const REQUEST_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+
 /// What a start has built so far. It is kept apart from the code that builds it, so that a start
 /// that fails half way is drained too.
-#[derive(Default)]
 struct Lifecycle {
+    control: Arc<Control>,
+    /// Whether the application uses a hook or a handle. Without, Actix handles the signals and
+    /// nothing can cancel the start, as before there were hooks.
+    hooked: bool,
     runtimes: Vec<BuiltAggregateRuntime>,
     background: Vec<BackgroundTask>,
     /// Whether this copy has accepted commands.
     was_active: bool,
+    /// Whether a signal ended the serving phase.
+    stopped_by_signal: bool,
     report: ShutdownReport,
 }
 
+impl Drop for Lifecycle {
+    /// Also when the `serve` future is dropped.
+    fn drop(&mut self) {
+        self.control.enter(ServerState::Stopped);
+    }
+}
+
 impl Lifecycle {
+    fn new(control: Arc<Control>) -> Self {
+        Self {
+            hooked: control.handle_taken(),
+            control,
+            runtimes: Vec::new(),
+            background: Vec::new(),
+            was_active: false,
+            stopped_by_signal: false,
+            report: ShutdownReport::new(),
+        }
+    }
+
+    /// Everything from the plugin checks to the end of the HTTP server. A start that was cancelled
+    /// is `Ok`.
     async fn start_and_serve(
         &mut self,
         mut app: ArcAppBuilder,
         settings: Settings,
         address: (String, u16),
     ) -> io::Result<()> {
-        for plugin in &app.plugins {
-            plugin.check().await.map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("plugin {} cannot start: {error}", plugin.name()),
-                )
-            })?;
+        let control = self.control.clone();
+        match control.unless_stopped(check_plugins(&app.plugins)).await {
+            Some(checked) => checked?,
+            None => return Ok(()),
         }
-        crate::check_database_health();
+        if self.hooked {
+            crate::check_database_file(&settings.aggregates.database)?;
+        } else {
+            crate::check_database_health();
+        }
 
         let catch_up_every = settings.catch_up_every;
-        let server = self.build(&mut app, settings, address).await?;
+        let http = settings.http.clone();
+        let built = control.unless_stopped(self.build(&mut app, settings)).await;
+        // A stop that came while the last step finished counts too: no port is opened then.
+        let (Some(built), None) = (built, control.stop_requested()) else {
+            self.report.work_cut_off = true;
+            return Ok(());
+        };
+        let server = self.bind(&app, http, built?, address)?;
         for runtime in &self.runtimes {
             self.background
                 .extend(runtime.start_background(catch_up_every));
         }
         self.was_active = true;
-        server.await
+        control.enter(ServerState::Active);
+        self.serve(server).await
     }
 
-    /// Open the stores, sync the projections and open the port. The server does not run yet.
+    /// Run the HTTP server until it ends or is asked to stop.
+    async fn serve(&mut self, mut server: Server) -> io::Result<()> {
+        let stop = tokio::select! {
+            biased;
+            stop = self.control.stopped() => stop,
+            // The first poll starts the workers.
+            ended = &mut server => return ended,
+        };
+        self.control.enter(ServerState::Stopping);
+        self.stopped_by_signal = stop != StopKind::Handle;
+        let asked = std::time::Instant::now();
+        let graceful = stop != StopKind::Forced;
+        drop(server.handle().stop(graceful));
+        let ended = server.await;
+        // Actix does not say whether it cut a request off.
+        self.report.work_cut_off |= !graceful || asked.elapsed() >= REQUEST_SHUTDOWN_TIMEOUT;
+        ended
+    }
+
+    /// Open the stores and sync the projections.
     async fn build(
         &mut self,
         app: &mut ArcAppBuilder,
         settings: Settings,
-        address: (String, u16),
-    ) -> io::Result<Server> {
+    ) -> io::Result<(Arc<dyn AccessLogger>, Arc<dyn SessionStore>)> {
         let database = settings.aggregates.database.clone();
         info!(
             driver = database.driver.as_str(),
@@ -244,18 +310,12 @@ impl Lifecycle {
         let access_logger = settings.access_log.open().await?;
         // Server-side JWT session registry, kept in the application's one database.
         let session_store = build_session_store(&database).await?;
-        bind(
-            app,
-            settings.http,
-            self.runtimes.clone(),
-            access_logger,
-            session_store,
-            address,
-        )
+        Ok((access_logger, session_store))
     }
 
     /// Stop the background loops, then drain every aggregate.
     async fn drain(&mut self) {
+        self.control.enter(ServerState::Stopping);
         let runtimes: &[_] = if self.was_active { &self.runtimes } else { &[] };
         drain(
             std::mem::take(&mut self.background),
@@ -264,86 +324,101 @@ impl Lifecycle {
         )
         .await;
     }
+
+    /// Open the port. The returned server answers once it is polled.
+    fn bind(
+        &self,
+        app: &ArcAppBuilder,
+        http: HttpSettings,
+        (access_logger, session_store): (Arc<dyn AccessLogger>, Arc<dyn SessionStore>),
+        (app_url, app_port): (String, u16),
+    ) -> io::Result<Server> {
+        if !http.is_production && app_url == "0.0.0.0" {
+            warn!(
+                "Running in development mode with 0.0.0.0 - sessions will work across network. \
+            Ensure APP_ENV=production for production deployments!"
+            );
+        }
+        let routes = app.routes.clone();
+        let plugin_app_data = app.app_data.clone();
+        let ws_server = WsServer::new().start();
+        let login_rate_limiter = rate_limit::create_rate_limiter();
+        let global_rate_limiter = rate_limit::create_global_rate_limiter();
+        let access_logger = web::Data::from(access_logger);
+        let session_store = web::Data::from(session_store);
+        let runtimes: Arc<[_]> = self.runtimes.clone().into();
+
+        let mut server = HttpServer::new(move || {
+            let response_defaults = match &http.instance_id {
+                Some(value) => DefaultHeaders::new().add(("X-Arc-Instance-Id", value.clone())),
+                None => DefaultHeaders::new(),
+            };
+            let mut session_middleware =
+                SessionMiddleware::builder(CookieSessionStore::default(), http.secret_key.clone())
+                    .cookie_name("arc_session".to_string())
+                    .cookie_http_only(true)
+                    .cookie_same_site(http.same_site)
+                    .cookie_secure(http.is_production)
+                    .session_lifecycle(
+                        PersistentSession::default()
+                            .session_ttl(Duration::seconds(i64::from(http.browser_session_ttl))),
+                    );
+            if let Some(domain) = &http.session_domain {
+                session_middleware = session_middleware.cookie_domain(Some(domain.clone()));
+            }
+
+            let routes = routes.clone();
+            let plugin_app_data = plugin_app_data.clone();
+            let runtimes = runtimes.clone();
+            let ui_registry = http.ui_registry.clone();
+
+            App::new()
+                .wrap(response_defaults)
+                .wrap(tracing_actix_web::TracingLogger::default())
+                .wrap(GlobalRateLimit)
+                .wrap(Compress::default())
+                .wrap(session_middleware.build())
+                .wrap(NormalizePath::trim())
+                // Outermost: also covers middleware redirects and rate-limit responses.
+                .wrap(http.security_headers.middleware())
+                .app_data(web::Data::new(global_rate_limiter.clone()))
+                .app_data(web::Data::new(login_rate_limiter.clone()))
+                .app_data(web::Data::new(AppState {
+                    app_name: Mutex::from(env::var("APP_NAME").unwrap_or_else(|_| "".to_string())),
+                }))
+                .app_data(access_logger.clone())
+                .app_data(session_store.clone())
+                .app_data(web::Data::new(ws_server.clone()))
+                .configure(move |cfg| {
+                    if let Some(registry) = &ui_registry {
+                        cfg.app_data(web::Data::from(registry.clone()));
+                    }
+                    configure_aggregates(&runtimes, cfg);
+                    for register_data in &plugin_app_data {
+                        register_data.as_ref()(cfg);
+                    }
+                    for register_routes in &routes {
+                        register_routes.as_ref()(cfg);
+                    }
+                })
+        })
+        .shutdown_timeout(REQUEST_SHUTDOWN_TIMEOUT.as_secs())
+        .bind((app_url, app_port))?;
+        if self.hooked {
+            server = server.disable_signals();
+        }
+        Ok(server.run())
+    }
 }
 
-/// Open the port. The returned server answers once it is polled.
-fn bind(
-    app: &ArcAppBuilder,
-    http: HttpSettings,
-    runtimes: Vec<BuiltAggregateRuntime>,
-    access_logger: Arc<dyn AccessLogger>,
-    session_store: Arc<dyn SessionStore>,
-    (app_url, app_port): (String, u16),
-) -> io::Result<Server> {
-    if !http.is_production && app_url == "0.0.0.0" {
-        warn!(
-            "Running in development mode with 0.0.0.0 - sessions will work across network. \
-            Ensure APP_ENV=production for production deployments!"
-        );
+async fn check_plugins(plugins: &[Arc<dyn ArcPlugin>]) -> io::Result<()> {
+    for plugin in plugins {
+        plugin.check().await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("plugin {} cannot start: {error}", plugin.name()),
+            )
+        })?;
     }
-    let routes = app.routes.clone();
-    let plugin_app_data = app.app_data.clone();
-    let ws_server = WsServer::new().start();
-    let login_rate_limiter = rate_limit::create_rate_limiter();
-    let global_rate_limiter = rate_limit::create_global_rate_limiter();
-    let access_logger = web::Data::from(access_logger);
-    let session_store = web::Data::from(session_store);
-    let runtimes: Arc<[_]> = runtimes.into();
-
-    let server = HttpServer::new(move || {
-        let response_defaults = match &http.instance_id {
-            Some(value) => DefaultHeaders::new().add(("X-Arc-Instance-Id", value.clone())),
-            None => DefaultHeaders::new(),
-        };
-        let mut session_middleware =
-            SessionMiddleware::builder(CookieSessionStore::default(), http.secret_key.clone())
-                .cookie_name("arc_session".to_string())
-                .cookie_http_only(true)
-                .cookie_same_site(http.same_site)
-                .cookie_secure(http.is_production)
-                .session_lifecycle(
-                    PersistentSession::default()
-                        .session_ttl(Duration::seconds(i64::from(http.browser_session_ttl))),
-                );
-        if let Some(domain) = &http.session_domain {
-            session_middleware = session_middleware.cookie_domain(Some(domain.clone()));
-        }
-
-        let routes = routes.clone();
-        let plugin_app_data = plugin_app_data.clone();
-        let runtimes = runtimes.clone();
-        let ui_registry = http.ui_registry.clone();
-
-        App::new()
-            .wrap(response_defaults)
-            .wrap(tracing_actix_web::TracingLogger::default())
-            .wrap(GlobalRateLimit)
-            .wrap(Compress::default())
-            .wrap(session_middleware.build())
-            .wrap(NormalizePath::trim())
-            // Outermost: also covers middleware redirects and rate-limit responses.
-            .wrap(http.security_headers.middleware())
-            .app_data(web::Data::new(global_rate_limiter.clone()))
-            .app_data(web::Data::new(login_rate_limiter.clone()))
-            .app_data(web::Data::new(AppState {
-                app_name: Mutex::from(env::var("APP_NAME").unwrap_or_else(|_| "".to_string())),
-            }))
-            .app_data(access_logger.clone())
-            .app_data(session_store.clone())
-            .app_data(web::Data::new(ws_server.clone()))
-            .configure(move |cfg| {
-                if let Some(registry) = &ui_registry {
-                    cfg.app_data(web::Data::from(registry.clone()));
-                }
-                configure_aggregates(&runtimes, cfg);
-                for register_data in &plugin_app_data {
-                    register_data.as_ref()(cfg);
-                }
-                for register_routes in &routes {
-                    register_routes.as_ref()(cfg);
-                }
-            })
-    })
-    .bind((app_url, app_port))?;
-    Ok(server.run())
+    Ok(())
 }

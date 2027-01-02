@@ -1,4 +1,181 @@
-//! The server's lifecycle as the application sees it.
+//! The server's lifecycle as the application sees it: the handle that stops it, and what it reports.
+//! `commands::lifecycle` runs it. Guide: `docs/server-hooks.md`.
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::watch;
+use tracing::info;
+
+/// Where a server is in its life.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerState {
+    /// The port is not open yet.
+    #[default]
+    Starting,
+    /// It serves reads and writes.
+    Active,
+    /// It no longer takes requests.
+    Stopping,
+    /// `serve` has returned, or its future was dropped.
+    Stopped,
+}
+
+/// Stops the server from application code. From [`ArcAppBuilder::server_handle`]; clones are the
+/// same handle.
+///
+/// [`ArcAppBuilder::server_handle`]: crate::ArcAppBuilder::server_handle
+#[derive(Clone)]
+pub struct ServerHandle {
+    control: Arc<Control>,
+}
+
+impl ServerHandle {
+    pub(crate) fn taken(control: &Arc<Control>) -> Self {
+        control.handle_taken.store(true, Ordering::SeqCst);
+        Self {
+            control: control.clone(),
+        }
+    }
+
+    /// Stop the server the way SIGTERM does: no new requests, requests in progress get up to 30
+    /// seconds, then Arc drains its own work. Before the port is open it cancels the start. In both
+    /// cases `serve` returns `Ok(())`.
+    ///
+    /// It only asks, and returns at once, so a request handler can call it. Calling it again, or
+    /// after the server ended, does nothing; calling it before `serve` counts.
+    ///
+    /// Requests in progress can still write until they end. Use a write guard
+    /// (`PostgresEventStore::with_write_guard`) where that must not happen.
+    pub fn stop(&self) {
+        self.control.stop_with(StopKind::Handle);
+    }
+
+    /// Where the server is now.
+    pub fn state(&self) -> ServerState {
+        *self.control.state.borrow()
+    }
+}
+
+impl fmt::Debug for ServerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerHandle")
+            .field("state", &self.state())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Who asked the server to stop, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopKind {
+    Handle,
+    /// SIGTERM.
+    Graceful,
+    /// SIGINT or SIGQUIT: requests in progress are cut off.
+    Forced,
+}
+
+/// What the handles and the running server share.
+#[derive(Default)]
+pub(crate) struct Control {
+    /// The first request to stop; later ones change nothing.
+    stop: watch::Sender<Option<StopKind>>,
+    state: watch::Sender<ServerState>,
+    handle_taken: AtomicBool,
+}
+
+impl Control {
+    fn stop_with(&self, kind: StopKind) {
+        self.stop.send_if_modified(|stop| {
+            let first = stop.is_none();
+            if first {
+                *stop = Some(kind);
+            }
+            first
+        });
+    }
+
+    pub(crate) fn stop_requested(&self) -> Option<StopKind> {
+        *self.stop.borrow()
+    }
+
+    /// Wait for a request to stop.
+    pub(crate) async fn stopped(&self) -> StopKind {
+        let mut stop = self.stop.subscribe();
+        loop {
+            if let Some(kind) = *stop.borrow_and_update() {
+                return kind;
+            }
+            if stop.changed().await.is_err() {
+                // Not while `self` holds the sender.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Run `work`, or drop it and return `None` when a stop is requested before it finished.
+    pub(crate) async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        if self.stop_requested().is_some() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            done = work => Some(done),
+            _ = self.stopped() => None,
+        }
+    }
+
+    pub(crate) fn handle_taken(&self) -> bool {
+        self.handle_taken.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn enter(&self, state: ServerState) {
+        self.state.send_replace(state);
+    }
+}
+
+/// Turns the signals that end a server into a stop, until it is dropped.
+pub(crate) struct SignalListener(tokio::task::JoinHandle<()>);
+
+impl SignalListener {
+    /// Listening starts before this returns.
+    pub(crate) fn start(control: Arc<Control>) -> io::Result<Self> {
+        #[cfg(unix)]
+        let received = {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut quit = signal(SignalKind::quit())?;
+            async move {
+                tokio::select! {
+                    _ = terminate.recv() => ("SIGTERM", StopKind::Graceful),
+                    _ = interrupt.recv() => ("SIGINT", StopKind::Forced),
+                    _ = quit.recv() => ("SIGQUIT", StopKind::Forced),
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let received = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            ("Ctrl-C", StopKind::Forced)
+        };
+        Ok(Self(tokio::spawn(async move {
+            let (signal, kind) = received.await;
+            info!("{signal} received; stopping");
+            control.stop_with(kind);
+        })))
+    }
+}
+
+impl Drop for SignalListener {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// How the end of the server went: what did not finish in the time that Arc gives it.
 ///
@@ -13,6 +190,10 @@ pub struct ShutdownReport {
     /// The publication relay or the projection catch-up did not finish its pass within ten
     /// seconds and was aborted.
     pub background_timed_out: bool,
+    /// Something was cut off instead of ending by itself: the start, or requests that were still
+    /// running after 30 seconds or at a SIGINT or SIGQUIT. A database statement of it can still be
+    /// running.
+    pub work_cut_off: bool,
 }
 
 impl ShutdownReport {
@@ -26,6 +207,7 @@ impl ShutdownReport {
         self.deliveries_timed_out.is_empty()
             && self.flush_failures.is_empty()
             && !self.background_timed_out
+            && !self.work_cut_off
     }
 }
 
