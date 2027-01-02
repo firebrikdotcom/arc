@@ -28,6 +28,7 @@ crates/arc-mobile-rune/
     AndroidManifest.xml   com.firebrik.arc.mobile, minSdk 26, dev.rune.lib_name
     src/lib.rs            spec(), view(), app(), start(), android_main!, iOS factory
     src/main.rs           desktop entry point
+    src/session.rs        keeps the session in the platform's credential store
     src/screens/          mobile shell and sign in; dashboard, profile, settings and gallery
                           are the desktop sample's files (#[path])
     src/flows.rs          phone-size headless flow tests
