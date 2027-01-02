@@ -1,10 +1,10 @@
 //! Dashboard: the CLI scaffold's `admin/dashboard.html` (status, metrics, recent events).
 
-use arc_workbench_rune::components::{
+use arc_desktop_rune::components::{
     badge, empty_state, metric_grid, mono_inline, page_head, panel, panel_head,
 };
-use arc_workbench_rune::data::Metric;
-use arc_workbench_rune::{Tone, Ui};
+use arc_desktop_rune::data::Metric;
+use arc_desktop_rune::{Tone, Ui};
 use rune::El;
 
 /// Never fabricated: unconfigured telemetry shows "-" and says so.

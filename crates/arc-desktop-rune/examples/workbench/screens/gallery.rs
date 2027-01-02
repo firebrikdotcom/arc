@@ -1,13 +1,13 @@
 //! Component gallery: every Workbench component and tone on one page, for design review.
 
-use arc_workbench_rune::components::{
+use arc_desktop_rune::components::{
     actions, alert, badge, body, button, button_state, data_table, empty_state, error_code,
     eyebrow, field, filter_bar, flow, h2, lede, margins, page_head, panel, panel_body, panel_head,
     setting_row, status_dot, text_link, text_links, toast,
 };
-use arc_workbench_rune::data::{FieldKind, FieldSpec};
-use arc_workbench_rune::tokens::gap;
-use arc_workbench_rune::{Tone, Ui, Variant};
+use arc_desktop_rune::data::{FieldKind, FieldSpec};
+use arc_desktop_rune::tokens::gap;
+use arc_desktop_rune::{Tone, Ui, Variant};
 use rune::{El, row};
 
 use crate::model::App;
