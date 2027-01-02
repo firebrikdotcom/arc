@@ -48,16 +48,23 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 Without `Ui::frame` the app draws the system focus ring instead of the Workbench one.
 
+## Shared with mobile
+
+The library is also the design system of [Workbench on Mobile (Rune)](mobile-rune.md): `arc-mobile-rune` depends on it by path and adds the safe area, the soft keyboard, touch targets and mobile shells. The crate keeps its name, which reflects its first target. Three additions serve touch screens and leave the desktop rendering unchanged:
+
+- `Ui::min_target` is the smallest side of a pressable control: 24 pt (`size::MIN_TARGET`) by default. `Ui::with_min_target` raises it, and buttons, text links, breadcrumbs, rail links, the rail toggle, fields, the filter bar and the toast's Dismiss grow to it. The collapsed rail widens past 72 pt only when its links would not fit (`layout::collapsed_rail_w`), and the first breadcrumb keeps its text at the content edge inside a wider target. `hit_target_min` is `hit_target` with an explicit minimum; `components::MIN_TARGET` stays the 24 pt desktop floor. `Ui` has a new public field, so code that builds a `Ui { .. }` literal needs it; `Ui::new`, `Ui::frame` and `Ui::sized` set it.
+- Email fields also set the email keyboard (`InputMode::Email`), and `FieldSpec::enter_key` sets the label of a virtual keyboard's Enter key, such as Next or Go. Hardware keyboards ignore both. `FieldSpec` has a new public field, `enter_key`, which `FieldSpec::new` and `FieldSpec::password` set to `None`.
+- `layout::focused_body` and `layout::stacked_body` are the sign-in and compact workbench columns without their scroll viewports. `focused_shell` and `workbench_shell` wrap them as before.
+
 ## Use it from git
 
 The crate is not on crates.io: it is `publish = false`, and crates.io refuses crates with git-only dependencies such as Rune. A Rust app outside this repository depends on it through git instead. Cargo finds the package by name anywhere in the repository, so no path is needed:
 
 ```toml
 [dependencies]
-# a release tag
 arc-desktop-rune = { git = "https://github.com/firebrikdotcom/arc", tag = "vX.Y.Z" }
-# or an exact commit
-arc-desktop-rune = { git = "https://github.com/firebrikdotcom/arc", rev = "<commit>" }
+# or pin an exact commit instead:
+# arc-desktop-rune = { git = "https://github.com/firebrikdotcom/arc", rev = "<commit>" }
 ```
 
 ```rust

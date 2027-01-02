@@ -34,6 +34,7 @@ Operational guide for agents working in this repository. Keep changes aligned wi
   - `crates/arc-ffi`: native async runtime and shared core registry for UniFFI consumers.
   - `crates/arc-laravel`: event store and event bus on a Laravel for Rust connection (SQLite or Postgres). Outside the workspace, with its own lockfile and Rust 1.99; run its cargo commands inside the directory. Guide: `docs/laravel.md`.
   - `crates/arc-desktop-rune`: the Workbench design system for native desktop apps on the Rune UI framework (tokens, components, layout, fonts, a sample app in `examples/workbench`). Outside the workspace, with its own lockfile and Rust 1.99; run its cargo commands inside the directory. Guide: `docs/desktop-rune.md`.
+  - `crates/arc-mobile-rune`: the Workbench on Android and iOS with Rune (safe-area and keyboard insets, touch targets, mobile shells, Android Back), over `crates/arc-desktop-rune` by path, with a sample app in `app/` (package `arc-mobile-workbench`) that reuses the desktop sample's files. Outside the workspace, with its own lockfile and Rust 1.99; run its cargo commands inside the directory. Token parity stays in `arc-desktop-rune`, and both crates pin the same Rune revision. Guide: `docs/mobile-rune.md`.
   - `crates/arc-app`: Actix Web application, Tera templates, Vite assets, auth, API/admin routes, user domain wiring.
 - Backend framework: Actix Web.
 - Write model: command handlers and aggregates through `CommandBus`.

@@ -12,6 +12,10 @@ pub struct Ui {
     pub bp: Breakpoint,
     pub width: f32,
     pub height: f32,
+    /// The smallest side of a pressable control, in points: [`size::MIN_TARGET`] (24, WCAG
+    /// 2.5.8) by default. Buttons, links, breadcrumbs, rail links, the rail toggle, fields and
+    /// the toast's Dismiss grow to it. Touch apps raise it with [`Ui::with_min_target`].
+    pub min_target: f32,
 }
 
 impl Ui {
@@ -37,7 +41,15 @@ impl Ui {
             bp: Breakpoint::of(width),
             width,
             height,
+            min_target: size::MIN_TARGET,
         }
+    }
+
+    /// This context with a different [`Ui::min_target`] (for example 44 or 48 pt on a touch
+    /// screen). Values below [`size::MIN_TARGET`] are raised to it.
+    pub fn with_min_target(mut self, min_target: f32) -> Self {
+        self.min_target = min_target.max(size::MIN_TARGET);
+        self
     }
 
     /// A hard offset shadow in `--border` (`box-shadow: Npx Npx 0 var(--border)`).

@@ -84,6 +84,8 @@ Generated applications use published crates; they do not depend on an Arc reposi
 
 `arc-desktop-rune`, the Workbench design system for native Rune apps, is a preview and is not
 published; use it from git (see [Workbench Design System (Rune)](desktop-rune.md#use-it-from-git)).
+`arc-mobile-rune`, the same design system for Android and iOS apps built with Rune, is a preview
+too and is not published; use it from git (see [Workbench on Mobile (Rune)](mobile-rune.md#use-it-from-git)).
 
 > The in-process event bus remains the zero-dependency default and is read-after-write
 > consistent. For distributed delivery, select `EVENT_BUS=nats`; Benthos (Redpanda Connect)

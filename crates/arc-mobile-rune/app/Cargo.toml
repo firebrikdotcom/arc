@@ -1,0 +1,24 @@
+[package]
+name = "arc-mobile-workbench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Sample mobile app: Arc's admin Workbench on Android and iOS with arc-mobile-rune."
+
+[lib]
+# Android loads libarc_mobile_workbench.so (AndroidManifest.xml `dev.rune.lib_name`).
+name = "arc_mobile_workbench"
+# cdylib for `rune android build`; add "staticlib" for the iOS XCFramework embedding path.
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+# Desktop preview, headless `--snap`, and the iOS bundle built by Rune's scripts/ios-app.
+name = "arc-mobile-workbench"
+path = "src/main.rs"
+
+[dependencies]
+arc-desktop-rune = { path = "../../arc-desktop-rune" }
+arc-mobile-rune = { path = ".." }
+rune = { git = "https://github.com/anomalyco/rune", rev = "770d5997031ed8b092f0b4903035e06f94d26528" }

@@ -7,6 +7,11 @@ uppercase labels as the web Workbench, as native Rune elements.
 The library is `src/`. `examples/workbench` is a sample consumer (a desktop Workbench with sign
 in, dashboard, profile and settings over a mock backend); it is not part of the library.
 
+This crate holds the shared Workbench tokens and components; the name reflects its first target.
+`crates/arc-mobile-rune` builds the Android and iOS Workbench on it, and its sample app includes
+`examples/workbench`'s backend, model, keys and content screens. `Ui::min_target` (24 pt here)
+is how mobile raises every control to touch size.
+
 ## Layout
 
 ```
@@ -22,7 +27,8 @@ crates/arc-desktop-rune/
   assets/fonts/           Inter and IBM Plex Mono (SIL OFL 1.1, licenses alongside)
   tests/token_parity.rs   fails when tokens drift from the web stylesheet
   examples/workbench/     sample app
-    main.rs               spec(), view(), element keys, main()
+    main.rs               spec(), view(), main()
+    keys.rs               element keys (shared with the mobile sample)
     model.rs              App state, Screen, every transition
     backend.rs            Backend trait and MockBackend
     screens/              signin, dashboard, profile, settings, gallery, shared shell
