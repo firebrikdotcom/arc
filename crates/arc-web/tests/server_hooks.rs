@@ -3,7 +3,7 @@ use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::web;
 use arc_core::command_bus::SnapshotPolicy;
 use arc_web::helpers::config::DatabaseDriver;
-use arc_web::helpers::es_stack::{build_stores_with, StoreOptions};
+use arc_web::{build_stores_with, StoreOptions};
 use arc_web::{ArcApp, ArcAppBuilder, ArcPlugin, Ready, ServerState};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

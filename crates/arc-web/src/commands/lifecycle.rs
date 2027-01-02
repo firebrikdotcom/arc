@@ -8,7 +8,6 @@ use crate::commands::serve::{
 use crate::commands::standby::{self, Activator, StandbySessionStore};
 use crate::helpers::access_log_config::AccessLogSettings;
 use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
-use crate::helpers::es_stack::{self, SchemaSetup};
 use crate::helpers::rate_limit;
 use crate::http::middlewares::{
     rate_limit_middleware::GlobalRateLimit, security_headers::SecurityHeaders,
@@ -18,7 +17,7 @@ use crate::server::{
     ShutdownHook, ShutdownReport, SignalListener, StopKind,
 };
 use crate::websocket::server::WsServer;
-use crate::{AppState, ArcAppBuilder, ArcPlugin, UiRegistry};
+use crate::{check_store_settings, AppState, ArcAppBuilder, ArcPlugin, SchemaSetup, UiRegistry};
 use actix::prelude::*;
 use actix_session::storage::CookieSessionStore;
 use actix_session::{config::PersistentSession, SessionMiddleware};
@@ -132,7 +131,7 @@ impl Settings {
             )
         };
         if !app.aggregates.iter().all(|a| a.supplied_stores) {
-            es_stack::check_store_settings(database.driver)?;
+            check_store_settings(database.driver)?;
         }
         Ok(Self {
             aggregates: AggregateSetup {

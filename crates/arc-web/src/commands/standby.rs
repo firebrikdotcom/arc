@@ -3,8 +3,9 @@
 use crate::commands::serve::{build_session_store, sync_projections, BuiltAggregateRuntime};
 use crate::helpers::access_log_config::AccessLogSettings;
 use crate::helpers::config::DatabaseConfig;
-use crate::helpers::es_stack::{EsStores, SchemaSetup};
+use crate::helpers::es_stack::EsStores;
 use crate::server::{panic_text, Control};
+use crate::SchemaSetup;
 use arc_core::event_store::EventStoreError;
 use arc_core::projection::{ForcedRebuild, SyncFailure};
 use arc_core::session::{SessionRecord, SessionStore, SessionStoreError};

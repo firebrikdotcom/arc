@@ -61,6 +61,9 @@ pub struct AppState {
     pub app_name: Mutex<String>,
 }
 
+#[cfg(feature = "postgres")]
+pub use arc_stack::es_stack::WriteGuard;
+pub use arc_stack::es_stack::{build_stores_with, check_store_settings, SchemaSetup, StoreOptions};
 pub use arc_stack::ProjectorReg;
 
 /// Entry point to the framework. Applications register one or more aggregate
@@ -268,7 +271,7 @@ impl ArcAppBuilder {
     ///     let (url, guard) = (url.clone(), guard.clone());
     ///     Box::pin(async move {
     ///         let options = StoreOptions::new().with_schema(schema).with_write_guard(guard);
-    ///         es_stack::build_stores_with(DatabaseDriver::Postgres, &url, options).await
+    ///         arc_web::build_stores_with(DatabaseDriver::Postgres, &url, options).await
     ///     })
     /// })
     /// ```
@@ -281,7 +284,7 @@ impl ArcAppBuilder {
     /// durable publication stops the start.
     pub fn register_aggregate_with_stores<A: Aggregate + 'static>(
         self,
-        factory: impl Fn(helpers::es_stack::SchemaSetup) -> StoresFuture + Send + Sync + 'static,
+        factory: impl Fn(SchemaSetup) -> StoresFuture + Send + Sync + 'static,
     ) -> Self {
         self.add_aggregate::<A>(AggregateRegistration::new::<A>(Some(Arc::new(factory))))
     }

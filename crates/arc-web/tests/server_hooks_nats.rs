@@ -4,8 +4,8 @@
 use arc_core::audit::AuditMetadata;
 use arc_core::event_store::{EventStore, VersionCheck};
 use arc_core::publication::DEFAULT_PUBLICATION_GRACE;
-use arc_web::helpers::{config::DatabaseDriver, es_stack};
-use arc_web::ArcApp;
+use arc_web::helpers::config::DatabaseDriver;
+use arc_web::{build_stores_with, ArcApp, StoreOptions};
 use std::time::Duration;
 
 #[path = "support/app.rs"]
@@ -59,8 +59,8 @@ async fn supplied_stores_publish_to_nats() {
         .register_aggregate_with_stores::<Item>(move |schema| {
             let url = url.clone();
             Box::pin(async move {
-                let options = es_stack::StoreOptions::new().with_schema(schema);
-                es_stack::build_stores_with(DatabaseDriver::Sqlite, &url, options).await
+                let options = StoreOptions::new().with_schema(schema);
+                build_stores_with(DatabaseDriver::Sqlite, &url, options).await
             })
         })
         .register_projector(Items::default(), "items")

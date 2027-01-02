@@ -123,7 +123,7 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
   `ShutdownReport`). `server_handle().stop()` stops the server from code. Arc has no writer lock: it
   belongs to the application. Nothing changes without them. See docs/server-hooks.md and ADR 0011.
 - **Supplied stores.** `ArcAppBuilder::register_aggregate_with_stores` takes stores that the application
-  builds, and keeps projectors, the snapshot policy and NATS. `es_stack::build_stores_with` and
+  builds, and keeps projectors, the snapshot policy and NATS. `arc_web::build_stores_with` and
   `StoreOptions` build Arc's stores with a PostgreSQL write guard.
 - **Refusing writes.** `CommandBus::with_write_refusal` and `ArcAppBuilder::refuse_writes_when` refuse
   commands while a check says so; reads go on. New `CommandBusError::WritesRefused`,

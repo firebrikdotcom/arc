@@ -208,7 +208,7 @@ INSERT INTO writer VALUES (0);
 
 ```rust
 use arc_core::event_store::{EventStoreError, EventStoreResult};
-use arc_web::helpers::{config::DatabaseDriver, es_stack::{build_stores_with, StoreOptions, WriteGuard}};
+use arc_web::{build_stores_with, helpers::config::DatabaseDriver, StoreOptions, WriteGuard};
 
 /// The number that this copy got when it became the writer, and -1 before that.
 struct Epoch(Arc<AtomicI64>);

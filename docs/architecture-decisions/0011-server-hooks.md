@@ -87,7 +87,7 @@ This order applies to every application. Before, the relay still ran during the 
 
 `register_aggregate_with_stores::<A>(factory)` takes a function that returns `EsStores`, and keeps
 projectors, snapshot policy and NATS. The factory is told whether to set up the schema or only
-to check it (`SchemaSetup`). `es_stack::build_stores_with` builds Arc's own stores with a PostgreSQL
+to check it (`SchemaSetup`). `arc_web::build_stores_with` builds Arc's own stores with a PostgreSQL
 write guard, so that an application does not have to repeat the signing and append-only settings.
 
 Stores without durable publication are refused with `EVENT_BUS=nats` before anything is synced.

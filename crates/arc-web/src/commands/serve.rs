@@ -1,8 +1,8 @@
 use crate::commands::standby;
 use crate::helpers::config::{DatabaseConfig, DatabaseDriver};
-use crate::helpers::es_stack::{self, EsStores, SchemaSetup, StoreOptions};
+use crate::helpers::es_stack::{self, EsStores};
 use crate::server::{FlushFailure, ShutdownReport};
-use crate::{AggregateRegistration, ProjectorReg};
+use crate::{build_stores_with, AggregateRegistration, ProjectorReg, SchemaSetup, StoreOptions};
 use actix_web::web;
 use actix_web::web::ServiceConfig;
 use futures::future::BoxFuture;
@@ -537,7 +537,7 @@ fn arc_stores(database: DatabaseConfig) -> Arc<StoreFactory> {
         let database = database.clone();
         Box::pin(async move {
             let options = StoreOptions::new().with_schema(schema);
-            es_stack::build_stores_with(database.driver, &database.url, options).await
+            build_stores_with(database.driver, &database.url, options).await
         })
     })
 }

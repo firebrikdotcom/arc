@@ -7,8 +7,8 @@ use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext, Snapsho
 use arc_core::event::{Event, NewEvent};
 use arc_core::event_store::{EventStoreError, EventStoreResult, VersionCheck};
 use arc_web::helpers::config::DatabaseDriver;
-use arc_web::helpers::es_stack::{build_stores_with, StoreOptions, WriteGuard};
 use arc_web::http::errors::AppError;
+use arc_web::{build_stores_with, StoreOptions, WriteGuard};
 use arc_web::{ArcApp, ArcAppBuilder};
 use sqlx_core::{connection::Connection as _, query_scalar::query_scalar};
 use sqlx_postgres::PgConnection;
