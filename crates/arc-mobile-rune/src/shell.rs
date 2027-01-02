@@ -1,8 +1,8 @@
 //! The two page shells inside the safe area.
 //!
 //! Both fill the whole screen with the Workbench canvas, so the status bar band and the home
-//! indicator area are light (the same on every screen, because Android picks the bar-icon
-//! colour from the system colour scheme, not per screen). Content sits inside the safe area and
+//! indicator area are light on every screen, and the app asks for dark bar icons once (on Android
+//! with a light `ColorScheme`, or dark mode would put white icons on the canvas). Content sits inside the safe area and
 //! above the soft keyboard; the scroll viewport (keyed [`SCROLL_KEY`]) ends where the keyboard or
 //! the home indicator begins.
 

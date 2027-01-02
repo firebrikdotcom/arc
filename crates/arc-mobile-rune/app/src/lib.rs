@@ -29,7 +29,7 @@ mod flows;
 use arc_mobile_rune::back::back_to;
 use arc_mobile_rune::{FAMILIES, FONTS, MobileUi};
 use rune::prefs::Prefs;
-use rune::{AppSpec, Cx, El, KeyEvent, StatusBarStyle, SystemChrome, Tx, col};
+use rune::{AppSpec, ColorScheme, Cx, El, KeyEvent, StatusBarStyle, SystemChrome, Tx, col};
 
 use backend::MockBackend;
 use model::{App, Screen};
@@ -134,10 +134,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(page)
 }
 
-/// The app with its system chrome: dark status-bar icons over the light canvas band (applied
-/// on iOS; Android follows the system colour scheme).
+/// The app with its system chrome: dark system-bar icons over the light canvas bands, also when
+/// the device is in dark mode. iOS reads the status-bar style. Android ignores it and picks the
+/// icons from the colour scheme, which is fixed to light because Workbench has no dark theme.
 pub fn app() -> rune::App<App> {
-    rune::App::new(spec()).system_chrome(SystemChrome::new().status_bar_style(StatusBarStyle::Dark))
+    let app = rune::App::new(spec())
+        .system_chrome(SystemChrome::new().status_bar_style(StatusBarStyle::Dark));
+    app.handle().set_color_scheme(ColorScheme::Light);
+    app
 }
 
 /// Runs the app: a window on desktop, the Activity's surface on Android, a UIKit scene on iOS.
