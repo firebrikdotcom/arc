@@ -34,7 +34,11 @@ fn safe_root(m: &MobileUi) -> El {
 /// A scroll viewport that takes the rest of the safe area. When the keyboard opens, Rune
 /// scrolls the focused field's caret into view; the scroll margin (a field's padding and
 /// border) keeps the whole field above the keyboard, not only its text line.
-fn safe_scroll(dismiss: KeyboardDismissMode) -> El {
+///
+/// A drag scrolls and leaves the keyboard open, so content under it can be reached; dragging
+/// down across the keyboard's top edge pulls it away. Not `KeyboardDismissMode::OnDrag`: that
+/// closes the keyboard on every drag, which makes a form that fits the screen unscrollable.
+fn safe_scroll() -> El {
     col()
         .key(SCROLL_KEY)
         .w_full()
@@ -42,13 +46,12 @@ fn safe_scroll(dismiss: KeyboardDismissMode) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .scroll_margin(pad::FIELD_INPUT + stroke::BORDER)
-        .keyboard_dismiss_mode(dismiss)
+        .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
 }
 
 /// The signed-in frame. Phones (compact and narrow) stack the rail above the topbar and the
-/// workspace in one scrolling column; dragging down across the keyboard's top edge pulls it
-/// away. Tablets (over 850 pt usable) get the desktop workbench with the collapsible rail,
-/// inset by the safe area.
+/// workspace in one scrolling column. Tablets (over 850 pt usable) get the desktop workbench with
+/// the collapsible rail, inset by the safe area.
 pub fn mobile_workbench(m: &MobileUi, rail: El, topbar: El, workspace: El) -> El {
     let ui = &m.ui;
     let root = safe_root(m);
@@ -61,21 +64,13 @@ pub fn mobile_workbench(m: &MobileUi, rail: El, topbar: El, workspace: El) -> El
                 .child(workbench_shell(ui, rail, topbar, workspace)),
         )
     } else {
-        root.child(
-            safe_scroll(KeyboardDismissMode::Interactive)
-                .child(stacked_body(rail, topbar, workspace)),
-        )
+        root.child(safe_scroll().child(stacked_body(rail, topbar, workspace)))
     }
 }
 
-/// The sign-in frame: the focused panel in a scroll viewport; a drag closes the keyboard.
+/// The sign-in frame: the focused panel in a scroll viewport.
 pub fn mobile_focused(m: &MobileUi, brand: El, panel_children: Vec<El>, build_mark: El) -> El {
-    safe_root(m).child(safe_scroll(KeyboardDismissMode::OnDrag).child(focused_body(
-        &m.ui,
-        brand,
-        panel_children,
-        build_mark,
-    )))
+    safe_root(m).child(safe_scroll().child(focused_body(&m.ui, brand, panel_children, build_mark)))
 }
 
 #[cfg(test)]

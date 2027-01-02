@@ -348,6 +348,63 @@ fn a_focused_field_stays_above_the_keyboard() {
     );
 }
 
+/// With the keyboard open, a drag that starts outside the fields scrolls the sign-in form and
+/// leaves the keyboard open, so everything under it can be reached.
+#[test]
+fn sign_in_scrolls_under_an_open_keyboard() {
+    let mut rt = boot();
+    tap(&mut rt, keys::SIGNIN_EMAIL);
+    rt.set_keyboard_inset(KEYBOARD);
+    settle(&mut rt);
+    let visible_bottom = PHONE.1 - KEYBOARD;
+    let mark = |rt: &Runtime<App>| {
+        let e = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("INSTRUMENT")));
+        e.expect("the build mark").rect
+    };
+    let before = mark(&rt);
+    assert!(
+        before[1] + before[3] > visible_bottom,
+        "precondition: the end of the form {before:?} starts under the keyboard"
+    );
+
+    // Drag up from the lede: plain text, outside both fields.
+    let (x, y) = rt.find(keys::SIGNIN_LEDE).expect("lede");
+    let t = next_touch_time();
+    rt.touch(1, TouchPhase::Started, x, y, t);
+    rt.frame(DT);
+    for i in 1..=20 {
+        let i = i as f32;
+        rt.touch(
+            1,
+            TouchPhase::Moved,
+            x,
+            y - 15.0 * i,
+            t + 0.016 * f64::from(i),
+        );
+        rt.frame(DT);
+    }
+    rt.touch(1, TouchPhase::Ended, x, y - 300.0, t + 0.5);
+    settle(&mut rt);
+
+    assert!(
+        !rt.take_keyboard_dismiss_request(),
+        "the drag asked to close the keyboard"
+    );
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(keys::SIGNIN_EMAIL),
+        "the field keeps focus"
+    );
+    let after = mark(&rt);
+    assert!(
+        after[1] + after[3] <= visible_bottom + 0.5,
+        "the end of the form {after:?} is still under the keyboard"
+    );
+}
+
 /// Runs the app's real `on_key` with Back (Escape) on the current state: `true` keeps the app.
 fn back_consumed(rt: &mut Runtime<App>) -> bool {
     let on_key = spec().on_key.expect("the app handles Back");
