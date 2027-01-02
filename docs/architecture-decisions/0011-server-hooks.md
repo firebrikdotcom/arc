@@ -192,6 +192,9 @@ The four open points of #62:
   with the current schema during a handover.
 - **Two things are still created in standby**, neither in the application's database: the NATS
   streams when they are missing, and the file of `ACCESS_LOG_DRIVER=sqlite`.
+- **A PostgreSQL flush is cut off after 30 seconds.** A cursor move that always needs longer, for example
+  over very many events, is tried again and again and never ends. Each try locks `events`, so
+  writes wait for it. The acknowledgements are saved before, so nothing is lost; the cursor stays behind.
 - **Without standby, a deploy must stop the old copy first.** A new copy that waits for the lock in
   a startup hook never becomes ready.
 

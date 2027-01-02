@@ -345,7 +345,7 @@ stay the same:
 - At shutdown, the publication relay and the projection catch-up finish their pass before the last
   acknowledgements are saved. A stop can take up to ten seconds longer when one of them hangs.
 - Saving the last acknowledgements is given up after ten seconds for each aggregate, with a warning. Their
-  events are delivered again.
+  events may be delivered again.
 - Dropping the future of `serve` closes the port. Before, Actix went on serving.
 - At startup, the relay and the periodic catch-up start when the port is open, no longer while the
   other aggregates are still being prepared. A start that fails publishes nothing.

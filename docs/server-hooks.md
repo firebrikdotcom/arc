@@ -76,7 +76,11 @@ use tokio::sync::oneshot;
 /// How long the database may take to answer.
 const ANSWER: Duration = Duration::from_secs(5);
 
-/// Waits until no other copy has the lock. The lock lives as long as the connection.
+/// PostgreSQL ends the session, and with it the lock, 25 seconds after it last heard from a lost host.
+const KEEPALIVE: &str = "SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; \
+    SET tcp_keepalives_count = 3; SET tcp_user_timeout = 25000";
+
+/// Waits until no other copy has the lock. The lock lives as long as its session in PostgreSQL.
 async fn take_lock(url: &str) -> PgConnection {
     loop {
         match tokio::time::timeout(ANSWER, try_lock(url)).await {
@@ -92,6 +96,7 @@ async fn take_lock(url: &str) -> PgConnection {
 /// Asks once, on a new connection.
 async fn try_lock(url: &str) -> Result<Option<PgConnection>, sqlx::Error> {
     let mut connection = PgConnection::connect(url).await?;
+    sqlx::raw_sql(KEEPALIVE).execute(&mut connection).await?;
     let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(4217)")
         .fetch_one(&mut connection)
         .await?;
@@ -147,6 +152,53 @@ the copy that has the lock builds such an index, which Arc's own schema setup ca
 other. A new connection for every attempt, with a time limit, also gets past a connection that died
 without an error.
 
+**When the host of the writer is lost.** A process that ends closes its connection, and the lock is free
+at once. A host that dies or is cut off closes nothing: PostgreSQL keeps the session, and so the lock,
+until TCP gives the connection up. With the defaults of Linux that takes over two hours. With `KEEPALIVE`
+it takes about 25 seconds, and the waiting copy asks every second, so it has the lock within about half a
+minute. `tcp_user_timeout` (PostgreSQL 12 or later, on Linux) is for an answer that was on its way to the
+lost host: keepalive does not run then, and TCP would send it again for about 15 minutes. Keep the time
+longer than the 10 seconds in which `hold` notices a dead connection, so that the old copy stops first.
+
+Set the same for the connections of `DATABASE_URL`. One that was lost in the middle of a write keeps its
+row locks, and with a [write guard](#only-one-writer-for-certain) the next writer waits for them. Either
+for every connection of the role, from its next connection on:
+
+```sql
+ALTER ROLE app SET tcp_keepalives_idle = 10;
+ALTER ROLE app SET tcp_keepalives_interval = 5;
+ALTER ROLE app SET tcp_keepalives_count = 3;
+ALTER ROLE app SET tcp_user_timeout = 25000;
+```
+
+or in `postgresql.conf` for the whole server, or in the URL:
+
+```text
+DATABASE_URL=postgres://.../app?options=-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D25000
+```
+
+**No pooler in transaction mode.** `lock_url` must lead directly to PostgreSQL, or to a pooler in session
+mode. In transaction mode, PgBouncer and others give one server connection to several clients in turn.
+The lock belongs to that connection, so two copies can both get `true`. Behind any pooler, PostgreSQL
+sees only the pooler's host: set the keepalive of the pooler too (`tcp_keepidle`, `tcp_keepintvl`,
+`tcp_keepcnt` and `tcp_user_timeout` in PgBouncer).
+
+**Restart after a lost lock.** After `stop()`, `serve` returns `Ok(())`, so the process ends with exit
+code 0, and a restart policy "on failure" does not start it again. Use "always" (`Restart=always` in
+systemd, `restart: always` in Docker Compose; the pods of a Kubernetes Deployment always restart), or
+return an error from `main`. Set a flag before each `server.stop()` of your own, here `failed`, an
+`Arc<AtomicBool>`:
+
+```rust
+app.serve(host, port).await?;
+if failed.load(Ordering::SeqCst) {
+    return Err(std::io::Error::other("this copy is not the writer any more"));
+}
+Ok(())
+```
+
+The same applies to a failed activation in [standby](#hand-over-without-stopping-reads).
+
 **Deploy order.** A copy that waits in `on_startup` does not open its port. Stop the old copy first. If
 your platform waits for the new copy to be ready before it stops the old one, both wait for ever: use
 [standby](#hand-over-without-stopping-reads) then.
@@ -161,7 +213,8 @@ cancelled, and a panic.
   accept that its counterpart did not run.
 - A startup hook that fails or is cancelled cleans up by itself what it took.
 - It does not run when the process is killed or exits, or when you drop the future of `serve` (that
-  closes the port and cuts off the requests). Use a lock that ends with its connection or after a time.
+  closes the port and cuts off the requests). Use a lock that ends with its
+  session, with [keepalive](#hold-a-lock-while-the-server-runs) for a lost host, or after a time.
 - Arc sets no time limit for it. If your platform kills the process after some time, put
   `tokio::time::timeout` around slow work in the hook. Saving the acknowledgements before it takes at
   most 10 seconds for each aggregate.
@@ -171,7 +224,7 @@ The `ShutdownReport` says what did not end in time:
 | Field | Meaning |
 |---|---|
 | `deliveries_timed_out` | Aggregate types whose after-response deliveries still ran after 10 seconds |
-| `flush_failures` | Aggregate types whose publication acknowledgements could not be saved, or not within 10 seconds, with the error. Their events are delivered again |
+| `flush_failures` | Aggregate types whose last save of publication acknowledgements failed, or did not end within 10 seconds, with the error. Their events may be delivered again |
 | `background_timed_out` | The relay or the catch-up did not end within 10 seconds and was aborted |
 | `work_cut_off` | The start or an activation was cancelled half way, or requests were cut off: after 30 seconds, or by SIGINT or SIGQUIT |
 
@@ -292,7 +345,7 @@ later one of the old writer is refused, with a 503.
 - The guard covers events, snapshots and publication acknowledgements. It does **not** cover read
   models, JWT sessions, the access log, `arc-auth-db` or your own connections.
 - The guard of a copy that is no longer the writer also refuses its acknowledgements. Its last report
-  then has `flush_failures`, and the new writer publishes those events again. Its relay pauses while the
+  then has `flush_failures`, and the new writer may publish those events again. Its relay pauses while the
   guard answers `WritesRefused`.
 - SQLite has no write guard. `build_stores_with` refuses one.
 
