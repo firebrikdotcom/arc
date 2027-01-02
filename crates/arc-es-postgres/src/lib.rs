@@ -13,7 +13,8 @@ use arc_core::integrity::{
 };
 use arc_core::personal::{not_enabled, validate_records, ErasureReport, PersonalLookup};
 use arc_core::publication::{
-    FlushOutcome, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL, DEFAULT_PUBLICATION_GRACE,
+    FlushOutcome, FlushTurn, PublicationLedger, DEFAULT_ACK_FLUSH_INTERVAL,
+    DEFAULT_PUBLICATION_GRACE,
 };
 use arc_core::snapshot::Snapshot;
 use async_trait::async_trait;
@@ -445,6 +446,10 @@ async fn initialize_locked(
 /// How long (50 ms) a flush waits for its `LOCK TABLE events` before giving up. A constant
 /// statement, so sqlx 0.9 accepts it without an `AssertSqlSafe` wrapper.
 const FLUSH_LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '50ms'";
+
+/// How long a flush may hold its turn. Long, because a flush that is only slow (many
+/// acknowledgements after an outage) would otherwise never end.
+const FLUSH_LIMIT: Duration = Duration::from_secs(30);
 
 /// What [`PostgresEventStore::check_schema`] looks for.
 const REQUIRED: [schema_check::Table; 4] = [
@@ -956,6 +961,8 @@ pub struct PostgresEventStore {
     unmoved: Arc<Mutex<BTreeSet<String>>>,
     grace: Duration,
     ack_flush: Duration,
+    /// [`FLUSH_LIMIT`].
+    flush_limit: Duration,
     /// How [`Self::initialize_schema`] waits for the schema lock; `None` reads
     /// [`SCHEMA_LOCK_TIMEOUT_ENV`] when setup starts.
     schema_lock: Option<SchemaLockPolicy>,
@@ -1370,6 +1377,7 @@ impl PostgresEventStore {
             unmoved: Arc::default(),
             grace: DEFAULT_PUBLICATION_GRACE,
             ack_flush: DEFAULT_ACK_FLUSH_INTERVAL,
+            flush_limit: FLUSH_LIMIT,
             schema_lock: None,
             append_only: None,
             forgettable: false,
@@ -1431,6 +1439,9 @@ impl PostgresEventStore {
     /// the move is skipped and the next flush retries it; the acknowledgements are already
     /// committed, so delivered events are never pending again. `pending_publications` leaves
     /// acknowledged events out either way, so the cursor only compacts.
+    ///
+    /// Flushes of one process take turns. One that gets no answer from the database for 30 seconds
+    /// fails, and keeps its acknowledgements for the next.
     pub async fn flush_publication_cursor(&self) -> EventStoreResult<()> {
         self.flush_cursors(None).await.map(drop)
     }
@@ -1439,19 +1450,54 @@ impl PostgresEventStore {
         self.unmoved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The background flush after an acknowledgement. Without one left to persist it does nothing,
+    /// also not for a cursor whose move was skipped: after the last flush of a server, which
+    /// persisted them all, this must not write any more. The relay's next pass, or the flush of the
+    /// next acknowledgement, moves that cursor.
+    async fn flush_in_background(&self) -> EventStoreResult<()> {
+        let turn = self.publication.flush_turn().await;
+        if self.publication.flush_types(None).is_empty() {
+            return Ok(());
+        }
+        self.flush_in_turn(turn, None).await.map(drop)
+    }
+
     /// Flush (`only` one type, or every type with work) and return `only`'s cursor.
     async fn flush_cursors(&self, only: Option<&str>) -> EventStoreResult<Option<i64>> {
-        let _turn = self.publication.flush_turn().await;
+        let turn = self.publication.flush_turn().await;
+        self.flush_in_turn(turn, only).await
+    }
+
+    /// [`Self::flush_cursors`] with the turn, for at most [`FLUSH_LIMIT`]: a connection that is
+    /// dead without an error never answers, and every other flush waits for the turn. What was cut
+    /// off stays in memory for the next flush.
+    async fn flush_in_turn(
+        &self,
+        _turn: FlushTurn,
+        only: Option<&str>,
+    ) -> EventStoreResult<Option<i64>> {
+        tokio::time::timeout(self.flush_limit, self.flush_now(only))
+            .await
+            .unwrap_or_else(|_| {
+                Err(EventStoreError::database(format!(
+                    "the publication flush got no answer within {:?}",
+                    self.flush_limit
+                )))
+            })
+    }
+
+    async fn flush_now(&self, only: Option<&str>) -> EventStoreResult<Option<i64>> {
         let plans = self.publication.flush_types(only);
-        // Also the types whose earlier cursor move was skipped.
-        let skipped: BTreeSet<String> = {
-            let mut unmoved = self.unmoved();
+        // Also the types whose earlier cursor move was skipped. They stay in `unmoved` until the
+        // move has committed, also when this future is dropped.
+        let mut types: BTreeSet<String> = {
+            let unmoved = self.unmoved();
             match only {
-                Some(aggregate_type) => unmoved.take(aggregate_type).into_iter().collect(),
-                None => std::mem::take(&mut *unmoved),
+                Some(aggregate_type) => unmoved.get(aggregate_type).cloned().into_iter().collect(),
+                None => unmoved.clone(),
             }
         };
-        if plans.is_empty() && skipped.is_empty() {
+        if plans.is_empty() && types.is_empty() {
             // Nothing to write: no lock, no transaction.
             return match only {
                 Some(aggregate_type) => self.stored_cursor(aggregate_type).await,
@@ -1460,31 +1506,21 @@ impl PostgresEventStore {
         }
         let mut only_cursor = None;
         if !plans.is_empty() {
-            match self.persist_buffered_acks(&plans, only).await {
-                Ok(cursor) => only_cursor = cursor,
-                Err(error) => {
-                    self.unmoved().extend(skipped);
-                    return Err(error);
-                }
-            }
+            only_cursor = self.persist_buffered_acks(&plans, only).await?;
         }
-        let mut types = skipped;
-        types.extend(plans);
-        match self.advance_cursors(&types, only).await {
-            Ok(Some(cursor)) => Ok(cursor),
-            Ok(None) => {
-                // The lock was not available: the acknowledgements are persisted, only the
-                // cursor move waits for the next flush.
-                self.unmoved().extend(types);
-                match (only, only_cursor) {
-                    (Some(aggregate_type), None) => self.stored_cursor(aggregate_type).await,
-                    (_, cursor) => Ok(cursor),
-                }
+        types.extend(plans.iter().cloned());
+        self.unmoved().extend(plans);
+        match self.advance_cursors(&types, only).await? {
+            Some(cursor) => {
+                self.unmoved().retain(|unmoved| !types.contains(unmoved));
+                Ok(cursor)
             }
-            Err(error) => {
-                self.unmoved().extend(types);
-                Err(error)
-            }
+            // The lock was not available: the acknowledgements are persisted, only the cursor move
+            // waits for the next flush.
+            None => match (only, only_cursor) {
+                (Some(aggregate_type), None) => self.stored_cursor(aggregate_type).await,
+                (_, cursor) => Ok(cursor),
+            },
         }
     }
 
@@ -2162,7 +2198,8 @@ impl EventStore for PostgresEventStore {
 
     /// Events of the type after its cursor without an acknowledgement, in append order,
     /// stopping at the first one inside the grace window. Flushes this process's buffered
-    /// acknowledgements of the type first.
+    /// acknowledgements of the type first. None while the write guard answers that flush with
+    /// [`EventStoreError::WritesRefused`].
     async fn pending_publications(
         &self,
         aggregate_type: &str,
@@ -2173,6 +2210,12 @@ impl EventStore for PostgresEventStore {
         // delivered again (at least once).
         let cursor = match self.flush_cursors(Some(aggregate_type)).await {
             Ok(cursor) => cursor,
+            // This process is not the writer. It can never store what it acknowledges, so it would
+            // publish the same events again in every pass. They are the writer's to publish.
+            Err(EventStoreError::WritesRefused) => {
+                tracing::debug!(%aggregate_type, "the write guard refuses writes; nothing is relayed");
+                return Ok(Vec::new());
+            }
             Err(error) => {
                 tracing::warn!(%error, %aggregate_type, "publication flush failed; relaying from the stored cursor");
                 self.stored_cursor(aggregate_type).await?
@@ -2242,7 +2285,7 @@ impl EventStore for PostgresEventStore {
         let store = self.clone();
         arc_core::publication::schedule_ack_flush(&self.publication, self.ack_flush, move || {
             let store = store.clone();
-            async move { store.flush_publication_cursor().await }
+            async move { store.flush_in_background().await }
         })
         .await;
         Ok(())
@@ -4247,6 +4290,133 @@ mod tests {
         assert_eq!(cursor, 0);
         assert_eq!(b.pending_publications("Order", 10).await.unwrap().len(), 2);
         b.pool().close().await;
+    }
+
+    /// A connection that is dead without an error: the first write never gets an answer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_flush_without_an_answer_gives_its_turn_back() {
+        struct HangsOnce(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl WriteGuard for HangsOnce {
+            async fn check(&self, _: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+                if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let Some(base) = setup_test_store().await else {
+            return;
+        };
+        let event = stamped_event("User", "dead", 1, "Created", json!({}));
+        base.append_to_with_publication("User", "dead", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+        let mut store = base
+            .with_write_guard(Arc::new(HangsOnce(true.into())))
+            .with_ack_flush_interval(Duration::from_secs(3600));
+        store.flush_limit = Duration::from_millis(300);
+        store.acknowledge_publication(event.event_id).await.unwrap();
+
+        let (first, second) = tokio::join!(
+            store.flush_publication_cursor(),
+            store.flush_publication_cursor()
+        );
+        let error = first.unwrap_err().to_string();
+        assert!(error.contains("no answer within 300ms"), "{error}");
+        second.unwrap();
+        assert!(!store.publication.has_unpersisted());
+        assert!(store
+            .pending_publications("User", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The last flush of a server can skip a cursor. A background flush that waited for its turn
+    /// must not move it later, when the server has reported that it writes no more.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_background_flush_writes_nothing_after_the_last_one() {
+        let Some(store) = setup_test_store().await else {
+            return;
+        };
+        let store = store.with_ack_flush_interval(Duration::from_secs(3600));
+        let event = stamped_event("User", "last", 1, "Created", json!({}));
+        store
+            .append_to_with_publication("User", "last", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+        store.acknowledge_publication(event.event_id).await.unwrap();
+        let before = store.stored_cursor("User").await.unwrap();
+        let mut vacuum = store.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE events IN SHARE UPDATE EXCLUSIVE MODE")
+            .execute(&mut *vacuum)
+            .await
+            .unwrap();
+        store.flush_publication_cursor().await.unwrap();
+        vacuum.rollback().await.unwrap();
+
+        store.flush_in_background().await.unwrap();
+        assert_eq!(store.stored_cursor("User").await.unwrap(), before);
+        // The relay does move it.
+        store.pending_publications("User", 10).await.unwrap();
+        assert!(store.stored_cursor("User").await.unwrap() > before);
+    }
+
+    /// A copy that is no longer the writer cannot store its acknowledgements: it stops relaying
+    /// instead of publishing the same events in every pass.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_live_refused_flush_pauses_the_relay() {
+        struct Fence(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl WriteGuard for Fence {
+            async fn check(&self, _: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(EventStoreError::WritesRefused);
+                }
+                Ok(())
+            }
+        }
+        struct Published(Mutex<Vec<String>>);
+        #[async_trait]
+        impl arc_core::event_bus::EventBus for Published {
+            async fn publish(&self, events: Vec<Event>) -> arc_core::event_bus::EventBusResult<()> {
+                let ids = events.into_iter().map(|event| event.aggregate_id);
+                self.0.lock().unwrap().extend(ids);
+                Ok(())
+            }
+            async fn subscribe(
+                &mut self,
+                _: Box<dyn arc_core::event_bus::EventHandler>,
+            ) -> arc_core::event_bus::EventBusResult<()> {
+                Ok(())
+            }
+        }
+        let Some(base) = setup_test_store().await else {
+            return;
+        };
+        for id in ["p1", "p2", "p3"] {
+            let event = stamped_event("User", id, 1, "Created", json!({}));
+            base.append_to_with_publication("User", id, VersionCheck::New, vec![event])
+                .await
+                .unwrap();
+        }
+        let fence = Arc::new(Fence(true.into()));
+        let store = base
+            .with_write_guard(fence.clone())
+            .with_ack_flush_interval(Duration::from_secs(3600));
+        let bus = Published(Mutex::default());
+        let relay = || arc_core::publication::relay_pending_publications(&store, &bus, "User", 2);
+        // The first pass has nothing to store yet, so it does not know.
+        assert_eq!(relay().await.unwrap(), 2);
+        assert_eq!(relay().await.unwrap(), 0);
+        assert_eq!(relay().await.unwrap(), 0);
+        fence.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(relay().await.unwrap(), 1);
+        assert_eq!(*bus.0.lock().unwrap(), ["p1", "p2", "p3"]);
     }
 
     #[tokio::test]

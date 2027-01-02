@@ -106,7 +106,8 @@ pub async fn relay_pending_publications(
 /// acknowledgements in one statement, moves the cursor to the last event before the first
 /// unacknowledged one, deletes the acknowledgements it passed, and after the commit reports
 /// what it persisted with [`Self::flushed`]. Flushes of one process take turns
-/// ([`Self::flush_turn`]), so the last flush of a server ends after every one before it.
+/// ([`Self::flush_turn`]), so the last flush of a server ends after every one before it. A store
+/// whose database can stay silent for ever bounds the time that a flush holds its turn.
 #[derive(Default)]
 pub struct PublicationLedger {
     state: Mutex<LedgerState>,
