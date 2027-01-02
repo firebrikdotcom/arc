@@ -430,6 +430,31 @@ impl ArcAppBuilder {
         self
     }
 
+    /// Run `hook` once Arc's own work has stopped, for example to release a writer lock. It gets a
+    /// report of what did not end in time. Guide: `docs/server-hooks.md`.
+    ///
+    /// By then the HTTP server, the publication relay and the projection catch-up have ended, the
+    /// deliveries are done and the publication acknowledgements are stored.
+    ///
+    /// It runs on every return of [`Self::serve`] after at least one startup hook succeeded
+    /// ([`Self::on_startup`]), or, without startup hooks, after the settings were found valid: also
+    /// when the start failed or was cancelled, and after a panic. It does not run when the future of
+    /// `serve` is dropped.
+    ///
+    /// Several hooks run in reverse registration order, each one even when another failed. `serve`
+    /// returns the error that stopped the server, or else the first one of a shutdown hook. Arc sets
+    /// no time limit for a hook.
+    pub fn on_shutdown<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce(ShutdownReport) -> Fut + Send + 'static,
+        Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+    {
+        self.hooks
+            .shutdown
+            .push(Box::new(|report| Box::pin(hook(report))));
+        self
+    }
+
     /// Boot the HTTP server with every registered aggregate and the
     /// application's routes.
     ///

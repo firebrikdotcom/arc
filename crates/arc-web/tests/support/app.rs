@@ -127,6 +127,7 @@ impl Projector for Items {
             gate.pass().await;
         }
         if self.fail_for == Some(event.aggregate_id.as_str()) {
+            assert_ne!(event.aggregate_id, "panic", "a projector with a bug");
             return Err(ProjectionError::other("cannot project this aggregate"));
         }
         store

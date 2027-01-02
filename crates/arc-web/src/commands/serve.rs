@@ -70,7 +70,7 @@ pub(crate) struct BackgroundTask {
 impl BackgroundTask {
     /// Run `pass` at every tick until stopped. A stop is seen only between passes: a pass that was
     /// cut off could leave a statement running on a blocking thread, which outlives its future.
-    fn every<F, Fut>(mut interval: tokio::time::Interval, mut pass: F) -> Self
+    pub(crate) fn every<F, Fut>(mut interval: tokio::time::Interval, mut pass: F) -> Self
     where
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -230,6 +230,17 @@ impl BuiltAggregateRuntime {
                     .app_data(projection_engine_data.clone());
             }),
         }
+    }
+
+    /// Relay the pending publications of `command_bus`, which publishes durably, while serving.
+    pub(crate) fn with_relay<A: Aggregate + 'static>(
+        mut self,
+        command_bus: Arc<CommandBus<A>>,
+    ) -> Self {
+        self.relay = Some(Arc::new(move || {
+            start_publication_relay(command_bus.clone())
+        }));
+        self
     }
 
     fn configure(&self, cfg: &mut ServiceConfig) {
@@ -568,9 +579,7 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     let mut runtime =
         BuiltAggregateRuntime::new(command_bus.clone(), read_model_store, projection_engine);
     if event_bus_mode == EventBusMode::Nats {
-        runtime.relay = Some(Arc::new(move || {
-            start_publication_relay(command_bus.clone())
-        }));
+        runtime = runtime.with_relay(command_bus);
     }
     Ok((runtime, sync_failures))
 }

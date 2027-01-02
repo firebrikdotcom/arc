@@ -1,6 +1,6 @@
 //! The server hooks of `ArcAppBuilder` (ADR 0010), on SQLite.
 use actix_web::web;
-use arc_web::ServerState;
+use arc_web::{ArcAppBuilder, ArcPlugin, ServerState};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -289,4 +289,184 @@ async fn stop_cancels_a_waiting_startup_hook() {
 #[actix_web::test]
 async fn sigterm_cancels_a_waiting_startup_hook() {
     cancels_a_waiting_startup_hook(|_| signal("TERM")).await;
+}
+
+// ---- the shutdown hook (#57)
+
+/// Adds "startup" and "shutdown", with the state of the report, to `journal`.
+fn journaled(app: ArcAppBuilder, journal: &Journal) -> ArcAppBuilder {
+    let (startup, shutdown) = (journal.clone(), journal.clone());
+    app.on_startup(move || async move {
+        startup.add("startup");
+        Ok(())
+    })
+    .on_shutdown(move |report| async move {
+        shutdown.add(format!("shutdown, clean: {}", report.is_clean()));
+        Ok(())
+    })
+}
+
+const CLEAN: [&str; 2] = ["startup", "shutdown, clean: true"];
+
+async fn runs_the_shutdown_hook(stop: impl FnOnce(&arc_web::ServerHandle)) {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let journal = Journal::default();
+    let app = journaled(app(Items::default()), &journal);
+    let handle = app.server_handle();
+    let (serving, address) = start_on_port(app).await;
+    assert_eq!(status(address, "POST", "/items/1").await, 201);
+    assert_eq!(journal.entries(), ["startup"]);
+    stop(&handle);
+    end(serving).await.unwrap();
+    assert_eq!(journal.entries(), CLEAN);
+}
+
+#[actix_web::test]
+async fn shutdown_hook_runs_after_stop() {
+    runs_the_shutdown_hook(|handle| handle.stop()).await;
+}
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn shutdown_hook_runs_after_sigterm() {
+    runs_the_shutdown_hook(|_| signal("TERM")).await;
+}
+
+/// A start that fails with `app` after its startup hook; returns the error.
+async fn fails_after_the_startup_hook(app: ArcAppBuilder, port: u16) -> io::Error {
+    let journal = Journal::default();
+    let serve = journaled(app, &journal).serve("127.0.0.1".into(), port);
+    let error = soon("serve", serve).await.unwrap_err();
+    assert_eq!(journal.entries(), CLEAN, "{error}");
+    error
+}
+
+#[actix_web::test]
+async fn shutdown_hook_runs_when_a_plugin_check_fails() {
+    struct Refuses;
+    #[async_trait::async_trait]
+    impl ArcPlugin for Refuses {
+        fn name(&self) -> &'static str {
+            "refuses"
+        }
+        fn register(&self, builder: ArcAppBuilder) -> ArcAppBuilder {
+            builder
+        }
+        async fn check(&self) -> io::Result<()> {
+            Err(io::Error::other("no table"))
+        }
+    }
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let app = app(Items::default()).register_plugin(Refuses);
+    let error = fails_after_the_startup_hook(app, 0).await;
+    assert_eq!(error.to_string(), "plugin refuses cannot start: no table");
+}
+
+#[actix_web::test]
+async fn shutdown_hook_runs_when_the_port_is_taken() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let error = fails_after_the_startup_hook(app(Items::default()), port).await;
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+}
+
+#[actix_web::test]
+async fn shutdown_hook_runs_when_the_database_file_is_missing() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::missing();
+    let _env = settings(database.url(), &[]);
+    let error = fails_after_the_startup_hook(app(Items::default()), 0).await;
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains(database.url()), "{error}");
+}
+
+#[actix_web::test]
+async fn shutdown_hook_runs_when_the_second_startup_hook_fails() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let journal = Journal::default();
+    let error = journaled(app(Items::default()), &journal)
+        .on_startup(|| async { Err(io::Error::other("second")) })
+        .serve("127.0.0.1".into(), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "second");
+    assert_eq!(journal.entries(), CLEAN);
+}
+
+#[actix_web::test]
+async fn a_failed_first_startup_hook_runs_no_shutdown_hook() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let journal = Journal::default();
+    let app = app(Items::default()).on_startup(|| async { Err(io::Error::other("first")) });
+    let error = journaled(app, &journal)
+        .serve("127.0.0.1".into(), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "first");
+    assert!(journal.entries().is_empty());
+}
+
+#[actix_web::test]
+async fn hooks_run_in_order_and_shutdown_in_reverse() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let journal = Journal::default();
+    let mut app = app(Items::default());
+    for name in ["a", "b", "c"] {
+        let (startup, shutdown) = (journal.clone(), journal.clone());
+        app = app
+            .on_startup(move || async move {
+                startup.add(format!("{name} starts"));
+                Ok(())
+            })
+            .on_shutdown(move |_| async move {
+                shutdown.add(format!("{name} ends"));
+                match name {
+                    "a" => Err(io::Error::other("a failed")),
+                    "b" => Err(io::Error::other("b failed")),
+                    _ => panic!("c failed"),
+                }
+            });
+    }
+    let handle = app.server_handle();
+    let (serving, _) = start_on_port(app).await;
+    handle.stop();
+    // Every hook ran, and the first failure is the result.
+    let error = end(serving).await.unwrap_err();
+    assert_eq!(error.to_string(), "shutdown hook panicked: c failed");
+    assert_eq!(
+        journal.entries(),
+        ["a starts", "b starts", "c starts", "c ends", "b ends", "a ends"]
+    );
+}
+
+/// A projector that panics stops the start with a panic, as before; the hook still runs.
+#[actix_web::test]
+async fn shutdown_hook_runs_when_the_start_panics() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    database.append("1").await;
+    let _env = settings(database.url(), &[]);
+    let journal = Journal::default();
+    let app = app(Items {
+        fail_for: Some("panic"),
+        ..Items::default()
+    });
+    database.append("panic").await;
+    let serve = journaled(app, &journal).serve("127.0.0.1".into(), 0);
+    let panic = actix_web::rt::spawn(serve).await.unwrap_err();
+    assert!(panic.is_panic());
+    assert_eq!(journal.entries(), CLEAN);
 }

@@ -105,10 +105,18 @@ pub async fn relay_pending_publications(
 /// type of [`Self::flush_types`]: it reads the cursor, persists [`Self::take_above`] as
 /// acknowledgements in one statement, moves the cursor to the last event before the first
 /// unacknowledged one, deletes the acknowledgements it passed, and after the commit reports
-/// what it persisted with [`Self::flushed`].
+/// what it persisted with [`Self::flushed`]. Flushes of one process take turns
+/// ([`Self::flush_turn`]), so the last flush of a server ends after every one before it.
 #[derive(Default)]
 pub struct PublicationLedger {
     state: Mutex<LedgerState>,
+    flushing: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A flush's turn, from [`PublicationLedger::flush_turn`]; dropping it lets the next one run.
+#[must_use = "the next flush starts as soon as the turn drops"]
+pub struct FlushTurn {
+    _turn: tokio::sync::OwnedMutexGuard<()>,
 }
 
 #[derive(Default)]
@@ -136,6 +144,16 @@ pub struct FlushOutcome {
 impl PublicationLedger {
     fn lock(&self) -> MutexGuard<'_, LedgerState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait for the flush that is running, if any, and keep others out until the returned turn
+    /// drops. A store takes it before [`Self::flush_types`] and holds it until its transaction has
+    /// ended and [`Self::flushed`] was called, also when the caller is cancelled: a flush that
+    /// writes on a blocking thread moves the turn there.
+    pub async fn flush_turn(&self) -> FlushTurn {
+        FlushTurn {
+            _turn: Arc::clone(&self.flushing).lock_owned().await,
+        }
     }
 
     /// Whether this process still has to seed the type's cursor in its next durable append

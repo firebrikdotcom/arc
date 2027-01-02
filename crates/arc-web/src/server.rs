@@ -82,16 +82,18 @@ pub(crate) enum StopKind {
 
 pub(crate) type HookFuture = BoxFuture<'static, io::Result<()>>;
 pub(crate) type StartupHook = Box<dyn FnOnce() -> HookFuture + Send>;
+pub(crate) type ShutdownHook = Box<dyn FnOnce(ShutdownReport) -> HookFuture + Send>;
 
 /// The hooks of the application, in registration order.
 #[derive(Default)]
 pub(crate) struct Hooks {
     pub(crate) startup: Vec<StartupHook>,
+    pub(crate) shutdown: Vec<ShutdownHook>,
 }
 
 impl Hooks {
     pub(crate) fn is_empty(&self) -> bool {
-        self.startup.is_empty()
+        self.startup.is_empty() && self.shutdown.is_empty()
     }
 }
 
@@ -218,9 +220,12 @@ impl Drop for SignalListener {
     }
 }
 
-/// How the end of the server went: what did not finish in the time that Arc gives it.
+/// How the end of the server went, for [`ArcAppBuilder::on_shutdown`]: what did not finish in the
+/// time that Arc gives it.
 ///
-/// Work that timed out can still be running.
+/// Work that timed out can still be running, so even a clean report does not replace a write guard.
+///
+/// [`ArcAppBuilder::on_shutdown`]: crate::ArcAppBuilder::on_shutdown
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownReport {

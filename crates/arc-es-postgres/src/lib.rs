@@ -1398,6 +1398,7 @@ impl PostgresEventStore {
 
     /// Flush (`only` one type, or every type with work) and return `only`'s cursor.
     async fn flush_cursors(&self, only: Option<&str>) -> EventStoreResult<Option<i64>> {
+        let _turn = self.publication.flush_turn().await;
         let plans = self.publication.flush_types(only);
         // Also the types whose earlier cursor move was skipped.
         let skipped: BTreeSet<String> = {

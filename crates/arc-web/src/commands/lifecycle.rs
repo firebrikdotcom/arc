@@ -12,7 +12,7 @@ use crate::http::middlewares::{
     rate_limit_middleware::GlobalRateLimit, security_headers::SecurityHeaders,
 };
 use crate::server::{
-    run_hook, Control, Hooks, ServerState, ShutdownReport, SignalListener, StopKind,
+    run_hook, Control, Hooks, ServerState, ShutdownHook, ShutdownReport, SignalListener, StopKind,
 };
 use crate::websocket::server::WsServer;
 use crate::{AppState, ArcAppBuilder, ArcPlugin, UiRegistry};
@@ -27,8 +27,10 @@ use arc_core::access_log::AccessLogger;
 use arc_core::delivery::Delivery;
 use arc_core::retry::RetryPolicy;
 use arc_core::session::SessionStore;
+use futures::FutureExt;
 use std::env;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 use tracing::{info, warn};
@@ -164,24 +166,18 @@ impl HttpSettings {
 }
 
 /// [`ArcAppBuilder::serve`].
-pub(crate) async fn run(app: ArcAppBuilder, app_url: String, app_port: u16) -> io::Result<()> {
+pub(crate) async fn run(mut app: ArcAppBuilder, app_url: String, app_port: u16) -> io::Result<()> {
     let mut server = Lifecycle::new(app.control.clone(), &app.hooks);
     let _signals = server
         .hooked
         .then(|| SignalListener::start(app.control.clone()))
         .transpose()?;
     let settings = Settings::read(&app)?;
-    let served = server
-        .start_and_serve(app, settings, (app_url, app_port))
+    server.shutdown_hooks = std::mem::take(&mut app.hooks.shutdown);
+    let served = AssertUnwindSafe(server.start_and_serve(app, settings, (app_url, app_port)))
+        .catch_unwind()
         .await;
-    server.drain().await;
-    // Last, because this can end the process: Actix does the same when it handles the signals.
-    if server.stopped_by_signal {
-        if let Some(system) = System::try_current() {
-            system.stop();
-        }
-    }
-    served
+    server.finish(served).await
 }
 
 /// How long requests in progress get to finish (Actix's default).
@@ -198,6 +194,9 @@ struct Lifecycle {
     background: Vec<BackgroundTask>,
     /// Whether this copy has accepted commands.
     was_active: bool,
+    shutdown_hooks: Vec<ShutdownHook>,
+    /// Whether the shutdown hooks run: a startup hook may have taken something, or there is none.
+    shutdown_due: bool,
     /// Whether a signal ended the serving phase.
     stopped_by_signal: bool,
     report: ShutdownReport,
@@ -218,6 +217,8 @@ impl Lifecycle {
             runtimes: Vec::new(),
             background: Vec::new(),
             was_active: false,
+            shutdown_hooks: Vec::new(),
+            shutdown_due: hooks.startup.is_empty(),
             stopped_by_signal: false,
             report: ShutdownReport::new(),
         }
@@ -237,6 +238,7 @@ impl Lifecycle {
                 Some(done) => done?,
                 None => return Ok(()),
             }
+            self.shutdown_due = true;
         }
         match control.unless_stopped(check_plugins(&app.plugins)).await {
             Some(checked) => checked?,
@@ -322,6 +324,31 @@ impl Lifecycle {
         // Server-side JWT session registry, kept in the application's one database.
         let session_store = build_session_store(&database).await?;
         Ok((access_logger, session_store))
+    }
+
+    /// End the server after the serving phase, or after a start that failed or was cancelled:
+    /// drain, then run the shutdown hooks. Returns the error that stopped the server, or else the
+    /// first one of a hook.
+    async fn finish(mut self, served: std::thread::Result<io::Result<()>>) -> io::Result<()> {
+        self.drain().await;
+        let mut hooks = Ok(());
+        if self.shutdown_due {
+            for hook in std::mem::take(&mut self.shutdown_hooks).into_iter().rev() {
+                let report = self.report.clone();
+                hooks = hooks.and(run_hook("shutdown", || hook(report)).await);
+            }
+        }
+        self.control.enter(ServerState::Stopped);
+        // Last, because this can end the process: Actix does the same when it handles the signals.
+        if self.stopped_by_signal {
+            if let Some(system) = System::try_current() {
+                system.stop();
+            }
+        }
+        match served {
+            Ok(served) => served.and(hooks),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     /// Stop the background loops, then drain every aggregate.
@@ -432,4 +459,270 @@ async fn check_plugins(plugins: &[Arc<dyn ArcPlugin>]) -> io::Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::FlushFailure;
+    use arc_core::aggregate::{Aggregate, Command};
+    use arc_core::command_bus::{CommandBus, CommandContext};
+    use arc_core::event::{Event, NewEvent};
+    use arc_core::event_bus::{EventBus, EventBusResult, EventHandler, InProcessEventBus};
+    use arc_core::event_store::{
+        EventStore, EventStoreError, EventStoreResult, InMemoryEventStore, VersionCheck,
+    };
+    use arc_core::projection::ProjectionEngine;
+    use arc_core::read_model_store::InMemoryReadModelStore;
+    use async_trait::async_trait;
+    use tokio::sync::Semaphore;
+
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    struct Item;
+    #[derive(Clone)]
+    struct Create;
+    impl Command for Create {
+        fn aggregate_id(&self) -> &str {
+            "1"
+        }
+    }
+    fn created() -> Event {
+        Event::new(NewEvent {
+            aggregate_type: "Item",
+            aggregate_id: "1",
+            sequence: 1,
+            event_type: "Created",
+            payload: serde_json::json!({}),
+        })
+    }
+    #[async_trait]
+    impl Aggregate for Item {
+        type Command = Create;
+        type Event = ();
+        type Error = std::fmt::Error;
+        fn aggregate_type() -> &'static str {
+            "Item"
+        }
+        fn version(&self) -> i64 {
+            0
+        }
+        async fn handle(&self, _: Create) -> Result<Vec<Event>, Self::Error> {
+            Ok(vec![created()])
+        }
+        fn apply(&mut self, _: &Event) {}
+    }
+
+    #[derive(Clone, Default)]
+    struct Journal(Arc<Mutex<Vec<&'static str>>>);
+    impl Journal {
+        fn add(&self, entry: &'static str) {
+            self.0.lock().unwrap().push(entry);
+        }
+        fn entries(&self) -> Vec<&'static str> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A store with one event to relay, whose flush is written down and can fail.
+    struct Store {
+        inner: InMemoryEventStore,
+        journal: Journal,
+        flush_fails: bool,
+    }
+    #[async_trait]
+    impl EventStore for Store {
+        async fn append(
+            &self,
+            id: &str,
+            version: VersionCheck,
+            events: Vec<Event>,
+        ) -> EventStoreResult<()> {
+            self.inner.append(id, version, events).await
+        }
+        async fn load(&self, id: &str) -> EventStoreResult<Vec<Event>> {
+            self.inner.load(id).await
+        }
+        async fn load_from(&self, id: &str, from: i64) -> EventStoreResult<Vec<Event>> {
+            self.inner.load_from(id, from).await
+        }
+        async fn stream_all(&self, from: i64) -> EventStoreResult<Vec<Event>> {
+            self.inner.stream_all(from).await
+        }
+        async fn get_version(&self, id: &str) -> EventStoreResult<i64> {
+            self.inner.get_version(id).await
+        }
+        async fn pending_publications(&self, _: &str, _: usize) -> EventStoreResult<Vec<Event>> {
+            Ok(vec![created()])
+        }
+        async fn acknowledge_publications(&self, _: &[uuid::Uuid]) -> EventStoreResult<()> {
+            self.journal.add("the pass ends");
+            Ok(())
+        }
+        async fn flush_publications(&self) -> EventStoreResult<()> {
+            self.journal.add("flush");
+            if self.flush_fails {
+                return Err(EventStoreError::database("the disk is full"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Every publish waits until the test lets it go on.
+    #[derive(Clone)]
+    struct HeldBus {
+        entered: Arc<Semaphore>,
+        opened: Arc<Semaphore>,
+    }
+    impl HeldBus {
+        fn new() -> Self {
+            Self {
+                entered: Arc::new(Semaphore::new(0)),
+                opened: Arc::new(Semaphore::new(0)),
+            }
+        }
+    }
+    #[async_trait]
+    impl EventBus for HeldBus {
+        async fn publish(&self, _: Vec<Event>) -> EventBusResult<()> {
+            self.entered.add_permits(1);
+            self.opened.acquire().await.unwrap().forget();
+            Ok(())
+        }
+        async fn subscribe(&mut self, _: Box<dyn EventHandler>) -> EventBusResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A server in its serving phase with one aggregate, whose shutdown hook writes itself down and
+    /// sends its report.
+    fn serving(
+        journal: &Journal,
+        bus: impl EventBus + 'static,
+        flush_fails: bool,
+    ) -> (
+        Lifecycle,
+        Arc<CommandBus<Item>>,
+        std::sync::mpsc::Receiver<ShutdownReport>,
+    ) {
+        let store = Store {
+            inner: InMemoryEventStore::new(),
+            journal: journal.clone(),
+            flush_fails,
+        };
+        let bus = Arc::new(
+            CommandBus::<Item>::new(Box::new(store), Box::new(bus))
+                .with_delivery(Delivery::AfterResponse),
+        );
+        let runtime = BuiltAggregateRuntime::new(
+            bus.clone(),
+            Arc::new(InMemoryReadModelStore::new()),
+            Arc::new(ProjectionEngine::new(Box::new(InMemoryEventStore::new()))),
+        );
+        let mut server = Lifecycle::new(Arc::default(), &Hooks::default());
+        server.runtimes.push(runtime.with_relay(bus.clone()));
+        server.was_active = true;
+        let (reports, received) = std::sync::mpsc::channel();
+        let hook = journal.clone();
+        server.shutdown_hooks.push(Box::new(move |report| {
+            Box::pin(async move {
+                hook.add("hook");
+                reports.send(report).unwrap();
+                Ok(())
+            })
+        }));
+        (server, bus, received)
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_a_running_relay_pass_before_the_flush() {
+        let journal = Journal::default();
+        let bus = HeldBus::new();
+        let (mut server, _, report) = serving(&journal, bus.clone(), false);
+        server.background = server.runtimes[0].start_background(None);
+        bus.entered.acquire().await.unwrap().forget();
+        let mut finish = Box::pin(server.finish(Ok(Ok(()))));
+        // Long enough for a drain that does not wait.
+        for _ in 0..100 {
+            assert!((&mut finish).now_or_never().is_none());
+            tokio::task::yield_now().await;
+        }
+        assert!(journal.entries().is_empty(), "{:?}", journal.entries());
+        bus.opened.add_permits(1);
+        finish.await.unwrap();
+        assert_eq!(journal.entries(), ["the pass ends", "flush", "hook"]);
+        assert!(report.recv().unwrap().is_clean());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_reports_a_pass_that_does_not_end() {
+        let journal = Journal::default();
+        let (mut server, _, report) = serving(&journal, InProcessEventBus::new(), false);
+        let started = Arc::new(Semaphore::new(0));
+        let pass = started.clone();
+        let interval = tokio::time::interval(StdDuration::from_secs(1));
+        server
+            .background
+            .push(BackgroundTask::every(interval, move || {
+                pass.add_permits(1);
+                std::future::pending()
+            }));
+        started.acquire().await.unwrap().forget();
+        let asked = tokio::time::Instant::now();
+        server.finish(Ok(Ok(()))).await.unwrap();
+        assert_eq!(asked.elapsed().as_secs(), 10);
+        let report = report.recv().unwrap();
+        assert!(report.background_timed_out);
+        assert!(!report.is_clean());
+        assert!(report.deliveries_timed_out.is_empty());
+        assert_eq!(Arc::strong_count(&started), 1, "the loop is gone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn report_names_timed_out_deliveries_and_failed_flushes() {
+        let journal = Journal::default();
+        let (server, bus, report) = serving(&journal, HeldBus::new(), true);
+        bus.dispatch(Create, CommandContext::for_actor("test"))
+            .await
+            .unwrap();
+        server.finish(Ok(Ok(()))).await.unwrap();
+        let report = report.recv().unwrap();
+        assert_eq!(report.deliveries_timed_out, ["Item"]);
+        assert_eq!(
+            report.flush_failures,
+            [FlushFailure::new(
+                "Item",
+                "Database error: the disk is full"
+            )]
+        );
+        assert!(!report.background_timed_out && !report.work_cut_off);
+        assert!(!report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn shutdown_hook_runs_after_a_server_error() {
+        let journal = Journal::default();
+        let (server, _, _report) = serving(&journal, InProcessEventBus::new(), false);
+        let control = server.control.clone();
+        let error = server
+            .finish(Ok(Err(io::Error::other("accept failed"))))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "accept failed");
+        assert_eq!(journal.entries(), ["flush", "hook"]);
+        assert_eq!(
+            crate::ServerHandle::taken(&control).state(),
+            ServerState::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_hook_runs_after_a_panic_which_goes_on() {
+        let journal = Journal::default();
+        let (server, _, _report) = serving(&journal, InProcessEventBus::new(), false);
+        let finished = AssertUnwindSafe(server.finish(Err(Box::new("a bug"))))
+            .catch_unwind()
+            .await;
+        assert_eq!(*finished.unwrap_err().downcast::<&str>().unwrap(), "a bug");
+        assert_eq!(journal.entries(), ["flush", "hook"]);
+    }
 }

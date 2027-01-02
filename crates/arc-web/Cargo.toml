@@ -83,6 +83,8 @@ libsqlite3-sys.workspace = true
 [dev-dependencies]
 arc-core = { path = "../arc-core", version = "0.13.1", features = ["test-utils"] }
 serial_test.workspace = true
+# The paused clock, for the time limits of the shutdown.
+tokio = { workspace = true, features = ["test-util"] }
 # Live Postgres session-store tests isolate themselves in a fresh schema.
 sqlx-core.workspace = true
 sqlx-postgres.workspace = true

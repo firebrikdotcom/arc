@@ -537,6 +537,7 @@ impl SqliteEventStore {
 
     /// Flush (`only` one type, or every type with work) and return `only`'s cursor.
     async fn flush_cursors(&self, only: Option<&str>) -> EventStoreResult<Option<i64>> {
+        let turn = self.publication.flush_turn().await;
         let plans = self.publication.flush_types(only);
         let pool = self.pool.clone();
         let gate = self.gate.clone();
@@ -568,7 +569,9 @@ impl SqliteEventStore {
             .map_err(|e| EventStoreError::other(e.to_string()))?;
         }
         let ledger = self.publication.clone();
-        let (outcome, cursor) = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
+            // Here, so that a caller that is cancelled does not end the turn of a flush that runs.
+            let _turn = turn;
             let permit = gate.write(&pool);
             let mut conn = pool.get().map_err(|e| database_error(e.to_string()))?;
             let result =
@@ -576,12 +579,12 @@ impl SqliteEventStore {
                     flush_plans(conn, &ledger, plans, only.as_deref())
                 });
             permit.finish(&result);
-            result
+            let (outcome, cursor) = result?;
+            ledger.flushed(&outcome);
+            Ok(cursor)
         })
         .await
-        .map_err(|e| EventStoreError::other(e.to_string()))??;
-        self.publication.flushed(&outcome);
-        Ok(cursor)
+        .map_err(|e| EventStoreError::other(e.to_string()))?
     }
 
     pub async fn new(database_url: &str) -> EventStoreResult<Self> {
@@ -2370,6 +2373,51 @@ mod tests {
         })
         .await
         .expect("a background flush persists the acknowledgement");
+    }
+
+    /// Shutdown flushes once more and then tells the application that Arc is done. A background
+    /// flush whose future was dropped meanwhile still writes on its thread: the last flush waits.
+    #[tokio::test]
+    async fn a_flush_waits_for_one_whose_caller_was_cancelled() {
+        /// What `future` returns, if it does not have to wait.
+        async fn now<T>(future: impl std::future::Future<Output = T>) -> Option<T> {
+            tokio::time::timeout(Duration::ZERO, future).await.ok()
+        }
+        let store = setup_test_store()
+            .await
+            .with_ack_flush_interval(Duration::from_secs(3600));
+        let event = stamped_event("User", "turns", 1, "UserCreated", json!({}));
+        store
+            .append_to_with_publication("User", "turns", VersionCheck::New, vec![event.clone()])
+            .await
+            .unwrap();
+        store
+            .acknowledge_publications(&[event.event_id])
+            .await
+            .unwrap();
+
+        // The pool's only connection: the flush cannot go on without it.
+        let connection = store.pool.get().unwrap();
+        let background = tokio::spawn({
+            let store = store.clone();
+            async move { store.flush_publications().await }
+        });
+        while now(store.publication.flush_turn()).await.is_some() {
+            tokio::task::yield_now().await;
+        }
+        background.abort();
+        assert!(background.await.unwrap_err().is_cancelled());
+
+        let mut last = Box::pin(store.flush_publications());
+        assert!(now(&mut last).await.is_none());
+        assert!(
+            now(store.publication.flush_turn()).await.is_none(),
+            "the cancelled flush still has the turn"
+        );
+        drop(connection);
+        last.await.unwrap();
+        assert!(!store.publication.has_unpersisted());
+        assert!(store.publication.flush_types(None).is_empty());
     }
 
     #[tokio::test]
