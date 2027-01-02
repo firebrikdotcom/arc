@@ -142,7 +142,11 @@ async fn sigint_cuts_requests_off() {
     let slow = actix_web::rt::spawn(async move { try_request(address, "GET", "/slow").await });
     gate.entered().await;
     signal("INT");
-    end(serving).await.unwrap();
+    // A stop that waits for the request ends after 30 seconds, when Actix drops it.
+    tokio::time::timeout(std::time::Duration::from_secs(15), end(serving))
+        .await
+        .expect("SIGINT waited for the request")
+        .unwrap();
     let cut_off = soon("the connection to end", slow).await.unwrap();
     assert!(!cut_off.is_ok_and(|answer| answer.contains("finished")));
 }
