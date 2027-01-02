@@ -12,27 +12,30 @@ The number 0009 is used by the open pull request #54.
 Arc keeps every event for ever. Some applications must remove old records after a fixed time, and all
 of them pay for an `events` table that only grows. Three features stand in the way of removing an event:
 
-1. **The append-only trigger** (`ARC_EVENTS_APPEND_ONLY`) refuses every `UPDATE`, `DELETE` and `TRUNCATE`
-   on `events`. Today the ways around it are to turn it off, restart every process, make the change and
-   turn it on again, or, on PostgreSQL, that the owner of `events` disables it inside one transaction.
-   Both open the whole table.
+1. **The append-only trigger** (`ARC_EVENTS_APPEND_ONLY`) refuses every `UPDATE`, `DELETE` and
+   `TRUNCATE` on `events`. Today the ways around it are to turn it off, restart every process, make the
+   change and turn it on again, or, on PostgreSQL, that the owner of `events` disables it inside one
+   transaction. Both open the whole table.
 2. **The integrity chain.** Each signature covers the signature before it, and a stream is verified from
    its event number 1. Without the first events, the rest cannot be verified. The guide says: "Delete a
    whole stream, never only its first events."
 3. **Snapshots** would be the only record of what was removed. But a snapshot is a cache today: there is
    one for each stream, it is overwritten, and it is ignored and written again when its MAC or its
-   revision does not fit. A projection rebuild does not use it at all; it reads the events from number 1.
+   revision does not fit. A projection rebuild does not use it at all; it reads the events from number
+   1.
 
 In this ADR a **stream** is all events of one aggregate instance (`aggregate_type`, `aggregate_id`).
 
 ## Decision
 
-Retention is opt-in, with `ARC_EVENT_RETENTION`. It has two steps, and both work on **one whole, closed
-stream**:
+Retention is opt-in, with `ARC_EVENT_RETENTION`. It has two steps, and an optional one between them. All
+work on **one whole, closed stream**:
 
 1. **Archive**: move the stream's events from `events` to `event_archive`, with a signed checkpoint.
-2. **Expire**: delete the archived events when their retention period has ended and no hold applies. The
-   checkpoint stays.
+2. **Move to a colder tier** (optional): copy the archived stream to a storage driver, for example S3,
+   verify the copy, and only then delete it from `event_archive`.
+3. **Expire**: delete the archived events, in whichever tier they are, when their retention period has
+   ended and no hold applies. The checkpoint stays.
 
 ### The rule belongs to the aggregate type, the unit is the stream
 
@@ -56,10 +59,10 @@ format.
 
 ### Closed
 
-An aggregate says when it is closed: `Aggregate::is_closed(&self) -> bool`, `false` unless it is written.
-Closed is final. The command bus refuses every command for a closed stream itself, before `handle`, with
-`StreamClosed`, so no aggregate has to remember it. The time of the last event is the stream's
-`closed_at`.
+An aggregate says when it is closed: `Aggregate::is_closed(&self) -> bool`, `false` unless it is
+written. Closed is final. The command bus refuses every command for a closed stream itself, before
+`handle`, with `StreamClosed`, so no aggregate has to remember it. The time of the last event is the
+stream's `closed_at`.
 
 This changes one promise of [safe retries](../command-bus.md#safe-retries): a resend of the command that
 closed the stream gets `StreamClosed`, and later `StreamArchived`, not `DuplicateEvent`. The application
@@ -72,12 +75,12 @@ records of "a customer who left" closes that customer's streams with a command.
 
 Events leave `events` in one way only: a move to `event_archive` in one transaction, in the same
 database (ADR 0005). The archive has the same columns and keeps the `id`, so the order over all streams
-is still known. Deleting happens later, and only in the archive. The final state of each stream is in
+is still known. Deleting happens later, and never in `events`. The final state of each stream is in
 `event_archive_states`.
 
-The two steps answer two different needs. "Keep it for seven years" needs the events, but not in the
-table that every command reads. "Do not keep it longer" needs a real delete. An event that was removed
-in one step could not be checked before it is gone, and a wrong rule would lose data at once.
+Archiving and expiring answer two different needs. "Keep it for seven years" needs the events, but not
+in the table that every command reads. "Do not keep it longer" needs a real delete. An event that was
+removed in one step could not be checked before it is gone, and a wrong rule would lose data at once.
 
 Before it archives a stream, Arc checks that:
 
@@ -114,18 +117,64 @@ This holds only when every writer follows it:
 After that:
 
 - `append`, `load` and a command for this stream fail with `StreamArchived`.
-- `load_archived` returns the events and the final state, verified. After the second step it fails with
+- `load_archived` returns the events and the final state, verified. After it expires it fails with
   `StreamExpired`.
-- A projection rebuild reads `events` and `event_archive` in the order of `id`. So archiving changes no
-  read model. A projection can leave the archive out (`includes_archive`), which makes its rebuild
-  faster.
+- A projection rebuild reads `events` and `event_archive` together, in the order of `id`. So archiving
+  changes no read model. A projection can leave the archive out (`includes_archive`), which makes its
+  rebuild faster.
 - The fields of [forgettable payloads](../forgettable-payloads.md) stay in `event_personal_data`.
   `erase_subject` works on archived events as before: the archive holds only markers.
 
+### Colder tiers are drivers
+
+The database is always the hot tier, and it always holds the log. `event_archive` is the first archive
+tier, and it is built in, because the move out of `events` must be one transaction. Every colder tier is
+an `ArchiveDriver` that the application registers by name:
+
+- `put(key, bytes)`, `get(key)` and `delete(key)`, and nothing else. A driver does not know events,
+  periods or holds. `delete` of a key that is not there succeeds, so it can be repeated.
+- One stream is one object. It holds the rows of `event_archive`, with every column, and the final
+  state. The format has a version number. The key is a random id, so it reveals no aggregate id.
+
+A move must not need a transaction over two systems. So the order makes it safe:
+
+1. Write a `moving` row with the driver's name and the key. A stream has at most one. A repeated move
+   uses the same driver and key, also when the settings have changed or are gone since.
+2. `put` the object.
+3. `get` it again, and check it against the `archived` row: the count, the hash, the last signature and
+   the MAC of the final state. With a key, also verify the whole chain.
+4. In one database transaction, with the lock for the stream: check that the newest row of the stream is
+   `moving`, write a `moved` row, and delete the stream from `event_archive` and `event_archive_states`.
+   The `moved` row holds a SHA-256 hash of the object's bytes, which also covers the audit fields that
+   no signature covers.
+
+A crash before step 4 leaves the stream in the database. Its object, if there is one, is known from the
+`moving` row: the next move writes it again, or the purge deletes it. Until the stream expires, there is
+always a verified copy.
+
+Only one retention command that changes data runs on a database at a time; a second one stops at once.
+So a move cannot meet an expire or another move. If step 4 still finds an `expired` row, because the
+command lost its lock, it deletes the object.
+
+- `load_archived` reads the log, gets the object from its driver, checks it and returns the same result,
+  only slower. It reads the log and the rows in one statement, so it sees a move whole or not at all.
+  `append`, `load` and commands need only the log, so they never wait for a driver.
+- A rebuild reads the cold streams first, one after the other, then the database in the order of `id`.
+  So across tiers it does not follow `id`; within a stream it always follows the sequence. A projection
+  that needs the order of several streams keeps their categories in the database. A driver that cannot
+  be reached stops the rebuild; a stream is never left out silently.
+- A projection without checkpoints is built again at every start, and must not fetch the cold tier each
+  time. So the command refuses to move a stream when such a projection handles one of its event types,
+  unless the projection leaves the archive out. For the same reason a start refuses such a projection
+  when a stream that it would read has moved and not expired. `includes_archive` covers all tiers.
+- Forgettable fields stay in `event_personal_data`, in the database. An object holds only markers, so
+  `erase_subject` never has to change one.
+- A stored object is encrypted by the driver or its service. Arc adds no encryption of its own.
+
 ### The final state is a record, not a cache
 
-`event_archive_states` keeps one sealed state for each stream, built from the verified events at the
-moment of the move. It uses the existing snapshot MAC (`arc.snapshot.v1`), which covers the signature of
+`event_archive_states` keeps one sealed state for each stream, built from the verified events when the
+stream is archived. It uses the existing snapshot MAC (`arc.snapshot.v1`), which covers the signature of
 the last event. It is not in `snapshots`, where it could be overwritten. It is deleted with the events,
 because it can hold what the period says must go. With forgettable payloads it holds markers, like every
 state.
@@ -134,13 +183,14 @@ state.
 
 `event_retention_log` gets one row for each step. It is never changed. A row holds:
 
-- its number, its kind (`archived` or `expired`) and the time;
+- its number, its kind (`archived`, `moving`, `moved`, `expired` or `purged`) and the time;
 - the stream, its first and last sequence number, the number of events and `closed_at`;
 - the stored signature text of the last event, and the MAC of the final state;
 - a SHA-256 hash over the events: for each event in order, the fields that the `v2` signature covers and
   its stored signature text (empty when it has none), each with its length. It is the same for unsigned,
   `v1` and `v2` events, and it is there also when no key is set;
 - the category and the period that were applied, and the key id;
+- from the `moving` row on: the driver's name and the object's key, and from `moved` on its hash;
 - the MAC of the row before it, and its own MAC:
   `HMAC-SHA256(key, "arc.retention.v1" || 0x00 || MAC of the row before || fields)`, each field with
   its length.
@@ -154,12 +204,13 @@ stream with one value. What can be verified:
 | State | Check |
 |---|---|
 | Archived | The events verify from number 1 as before; the last signature, the count and the hash are those of the checkpoint; the final state fits its MAC; the log verifies from its first row. |
+| Moved | The object fits the hash in the `moved` row, and then everything as for an archived stream. |
 | Expired | The log verifies. It shows that a stream with this many events, this last signature and this final state existed, and which rule removed it and when. |
 
-The integrity chain cannot see a deleted stream. The log can: an archived stream without its events and
-without an `expired` row is `Missing`, and that is an error. As in ADR 0008, removed is recorded, not
-guessed. The log has the limits of the chain itself: its newest rows can be deleted unseen, and someone
-who has the key can sign anything.
+The integrity chain cannot see a deleted stream. The log can: an archived stream without its events, or
+a moved one without its object, and without an `expired` row is `Missing`, and that is an error. As in
+ADR 0008, removed is recorded, not guessed. The log has the limits of the chain itself: its newest rows
+can be deleted unseen, and someone who has the key can sign anything.
 
 Without a key, the log has hashes and no MACs. It then finds damage, not tampering.
 
@@ -179,12 +230,12 @@ With `ARC_EVENTS_APPEND_ONLY` on, the new tables are protected too:
 | Table | `UPDATE` | `DELETE` |
 |---|---|---|
 | `events` | refused | only a row that is in the archive |
-| `event_archive`, `event_archive_states` | refused | only when the log has an `expired` row for the stream |
+| `event_archive`, `event_archive_states` | refused | only when the log has a `moved` or `expired` row for the stream |
 | `event_retention_log` | refused | refused |
 
-So the database allows "delete what was archived" and "delete what has expired", and nothing else. A
-session flag that the trigger trusts, or `DISABLE TRIGGER` inside the command, would open the whole
-table to everyone who can write to it. That is the thing the setting exists to stop.
+So the database allows "delete what was archived" and "delete what has moved or expired", and nothing
+else. A session flag that the trigger trusts, or `DISABLE TRIGGER` inside the command, would open the
+whole table to everyone who can write to it. That is the thing the setting exists to stop.
 
 What this does not stop: someone with write access can insert a false log row and then delete. Without
 the key that row has no valid MAC, so the next verification reports it. They can remove it again only
@@ -212,14 +263,24 @@ This ADR gives issue #46 the mechanism. It sets no period.
   (`ARC_EVENT_RETENTION_ARCHIVE_AFTER_<CATEGORY>`, 0 when not set) and `delete_after`
   (`ARC_EVENT_RETENTION_DELETE_AFTER_<CATEGORY>`), with the category in upper case. Without
   `delete_after` nothing expires. A value that cannot be read stops the command.
+- **A colder tier** is chosen for each category too: `ARC_EVENT_RETENTION_COLD_AFTER_<CATEGORY>` in days
+  from `closed_at`, and `ARC_EVENT_RETENTION_COLD_DRIVER_<CATEGORY>` with the driver's name. Without
+  them the stream stays in the database. One without the other, or an unknown name, stops the command.
+  Only an archived stream can move, and one that is due to expire is not moved.
 - **The clock starts** at `closed_at`, not at the time of the archive. A job that runs late does not
   make the period longer. `delete_after` counts from `closed_at` too.
 - **A hold** is a row in `event_retention_holds` for one stream, one category or everything, with a
-  reference to its reason. Expiring checks the holds in its own transaction. A hold stops the second
-  step only: archiving loses nothing. A hold does not stop the clock. When it is released, what is past
+  reference to its reason. Expiring checks the holds in its own transaction. A hold stops expiring only:
+  archiving and moving lose nothing. A hold does not stop the clock. When it is released, what is past
   its period expires at the next run. Placing and releasing are recorded.
 - **Expiring** writes the `expired` row first, because the trigger asks for it, and then deletes the
   archived events, the final state and the stream's rows in `event_personal_data`, in one transaction.
+  From then on the stream is `StreamExpired`. If it has a `moving` row, the driver then deletes the
+  object, and a `purged` row records it. Each run repeats this for every `expired` stream that has a
+  `moving` row and no `purged` one. `verify` lists those streams, and checks that the objects of
+  `purged` rows are gone. A hold that is placed after the `expired` row has no effect.
+- **Write-once storage**, such as S3 Object Lock, is the driver's setting. Its lock must end before
+  `delete_after`; otherwise the delete is refused until it ends, and the stream stays on that list.
 
 Left to issue #46: whether a hold also stops `erase_subject` (today it does not), holds for a person
 instead of a stream, and the audit and access records, which are not events. They should use the same
@@ -228,16 +289,16 @@ holds table and the same job.
 ### The command
 
 The command needs the aggregate types and the projections, so it belongs to the application's binary,
-not to the `arc` tool: `cargo run -- retention archive`, and later `expire`, `verify` and `hold`, each
-with `--dry-run` where it changes data. `arc-web` provides it, and it is registered like `serve`. A new
-app has it; an existing app adds one arm to its `main.rs`, as the upgrade guide will say. The same steps
-are methods on the store.
+not to the `arc` tool: `cargo run -- retention archive`, and later `move`, `expire`, `verify` and
+`hold`, each with `--dry-run` where it changes data. `arc-web` provides it, and it is registered like
+`serve`. A new app has it; an existing app adds one arm to its `main.rs`, as the upgrade guide will say.
+The same steps are methods on the store.
 
 To find its work, the command takes the streams of each aggregate type with a rule whose last event is
 older than `archive_after`, loads each one and asks `is_closed`.
 
 Arc starts nothing by itself: the application's scheduler runs the command. One stream is one
-transaction, so a run that stops half-way leaves every stream whole.
+step at a time, so a run that stops half-way leaves every stream whole.
 
 ## Consequences
 
@@ -246,8 +307,8 @@ transaction, so a run that stops half-way leaves every stream whole.
 - A process with retention off and `ARC_EVENTS_APPEND_ONLY=true` puts the old trigger back at its
   start, and archiving then fails until a process with retention on starts. This is one more reason
   for the same value everywhere.
-- These guides change with the code: `append-only-events.md` (the two triggers, the rights of
-  `arc_app`, no `arc-laravel` on such a database), `integrity-chain.md`, `command-bus.md` (safe retries),
+- These guides change with the code: `append-only-events.md` (the two triggers, the rights of `arc_app`,
+  no `arc-laravel` on such a database), `integrity-chain.md`, `command-bus.md` (safe retries),
   `forgettable-payloads.md`, `configuration.md` and `upgrading.md`.
 - The trigger has a new form. An older Arc process that starts with `ARC_EVENTS_APPEND_ONLY=true` would
   put the old one back. So: upgrade every process first, then turn retention on, as with
@@ -261,6 +322,8 @@ transaction, so a run that stops half-way leaves every stream whole.
 - Backups, copies in a broker and read models of an expired stream stay the application's work (issue
   #50). A projection is told that a stream expired, so it can remove its rows; a later rebuild no longer
   sees the stream.
+- Versions, replicas and backups that a storage service keeps of an object are outside Arc. A `purged`
+  row says only that the driver's delete succeeded (issue #50).
 - The doctor command of issue #65 should also check the archive and the log.
 
 ## Not chosen
@@ -276,8 +339,10 @@ transaction, so a run that stops half-way leaves every stream whole.
 - **Replacing old payloads by their hash in place**: an `UPDATE` of signed events.
 - **Partitions by date that are dropped**: a stream lies in many partitions, and the trigger does not
   see statements on a partition.
-- **Writing the archive to files or object storage**: it cannot be one transaction with the delete. An
-  application can export `event_archive` itself (issue #50).
+- **Moving events from `events` straight to a driver**: the trigger could not check that the copy
+  exists, because it sees only the database.
+- **Tiering below Arc**, where the store reads old data from S3 by itself: it needs a storage engine of
+  its own, and works by age, not by stream.
 - **Opening an archived stream again**: closed is final. A later log kind could allow it.
 
 ## Open for the owner
@@ -301,5 +366,6 @@ Archive closed streams:
 - `retention archive` with `--dry-run` in the application's binary.
 
 Its tests run with the trigger on. An `archived` row records the `delete_after` of that moment, empty
-when none is set; the `expired` row records the one that was applied. Expiring, `delete_after` and holds
-follow, after issue #46 has its answers.
+when none is set; the `expired` row records the one that was applied. The log's format has the fields
+for drivers from the start. `ArchiveDriver` and the move follow as the second code task. Expiring,
+`delete_after` and holds follow after issue #46 has its answers.
