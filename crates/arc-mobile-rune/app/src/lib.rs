@@ -22,24 +22,34 @@ pub mod keys;
 #[path = "../../../arc-desktop-rune/examples/workbench/model.rs"]
 pub mod model;
 pub mod screens;
+pub mod session;
 
 #[cfg(test)]
 mod flows;
 
+use std::time::Duration;
+
 use arc_mobile_rune::back::back_to;
 use arc_mobile_rune::{FAMILIES, FONTS, MobileUi};
+use rune::credentials::Credentials;
 use rune::prefs::Prefs;
 use rune::{AppSpec, ColorScheme, Cx, El, KeyEvent, StatusBarStyle, SystemChrome, Tx, col};
 
 use backend::MockBackend;
 use model::{App, Screen};
+use session::RememberingBackend;
 
 /// The preferences namespace (Android files dir, iOS Application Support), separate from the
 /// desktop sample's `com.firebrik.arc.desktop`.
 pub const PREFS_APP_ID: &str = "com.firebrik.arc.mobile";
 
+/// How long a sign-in lasts when the app is closed and reopened, counted from sign in: `None`
+/// keeps it until sign out. For 30 days, use `Some(Duration::from_secs(30 * 24 * 60 * 60))`.
+pub const SESSION_LIFETIME: Option<Duration> = None;
+
 /// The app over the mock backend. Preferences persist on the device and stay in memory in
-/// headless runs (`--snap`, tests) or when `ARC_MOBILE_MEMORY_PREFS` is set.
+/// headless runs (`--snap`, tests) or when `ARC_MOBILE_MEMORY_PREFS` is set. The session persists
+/// on Android and iOS only ([`session`]); the desktop preview always starts signed out.
 ///
 /// Do not use `App::new()` or `App::default()` here: those are the desktop sample's, with the
 /// desktop preferences namespace.
@@ -50,7 +60,14 @@ pub fn init() -> App {
     } else {
         Prefs::open(PREFS_APP_ID)
     };
-    App::with(Box::new(MockBackend::default()), prefs)
+    let on_device = cfg!(any(target_os = "android", target_os = "ios"));
+    let credentials = if memory || !on_device {
+        Credentials::memory()
+    } else {
+        Credentials::system()
+    };
+    let backend = RememberingBackend::new(MockBackend::default(), credentials, SESSION_LIFETIME);
+    session::resume(App::with(Box::new(backend), prefs))
 }
 
 /// Pages Back leaves for the dashboard. Back on the dashboard or sign in leaves the app.

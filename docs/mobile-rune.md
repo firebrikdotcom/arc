@@ -122,6 +122,14 @@ Not verified: no macOS machine was available. `CARGO_TARGET_DIR` matters because
 
 The headless runtime cannot show device-only behaviour: IME composition, autofill, real keyboard animation, edge-to-edge insets on a real cutout, rotation, TalkBack and VoiceOver, GPU backends, or status-bar icon contrast. The first run on a device may find issues that need a Rune update, which also moves `arc-desktop-rune`, since they share a pin.
 
+## Staying signed in
+
+The sample keeps the operator signed in when the app is closed and reopened. `app/src/session.rs` wraps the backend: signing in saves a session token in the platform's credential store through `rune::credentials` (an Android Keystore key, the iOS Keychain), launch resumes it, and signing out or a refused token erases it. The password is never stored. The desktop preview and headless runs do not persist it.
+
+A session lasts until sign out. To limit it, set `SESSION_LIFETIME` in `app/src/lib.rs`, for example `Some(Duration::from_secs(30 * 24 * 60 * 60))` for 30 days from sign in. Launch checks the limit, so it does not sign out an app that is already open. A server that expires its own tokens ends the session sooner.
+
+A backend takes part by implementing `ResumableBackend` (`token` and `resume`). The mock uses a fixed token and starts each launch with the sample operator, so edits to the profile or password are lost when the app closes. An HTTP backend would return Arc's JWT and check it with `GET /api/v1/protected/profile`.
+
 ## How this relates to `arc new --android`
 
 [Your first Android app](android.md) is a different path. `arc new --android` creates a Kotlin app (Gradle, `cargo-ndk`) that owns its UI and calls an event store on the device (`arc-core`, `arc-stack`) through UniFFI bindings from [`arc-ffi`](ffi.md). `arc-mobile-rune` is a UI drawn in Rust by Rune, with no Gradle project and no Kotlin UI of its own, behind the same `Backend` seam as the desktop sample, meant to talk to an Arc server's JSON API. Neither depends on the other, and neither syncs data between a device and a server.
