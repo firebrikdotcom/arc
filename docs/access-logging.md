@@ -223,6 +223,9 @@ Debug-printable; do not dump them into general diagnostics.
 `ACCESS_LOG_SQLITE_PATH` to a dedicated persistent disk file. Invalid or unavailable
 configured sinks abort startup. See the [operations guide](access-logging-production-review.md)
 for migration, acknowledgement, metadata flags, lock bounds and retention hooks.
+A server in [standby](server-hooks.md#hand-over-without-stopping-reads) logs its reads too. With
+`postgres`, it needs the `access_log` table, which a normal start creates. With `sqlite`, the file must
+not be the application's database.
 An application can supply its own implementation through the existing builder
 state registration seam, using the **trait-object type**:
 

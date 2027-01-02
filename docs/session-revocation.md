@@ -66,6 +66,11 @@ This is the **opposite** of `AccessLogger`'s `FailOpenWarn` default:
 | `SessionStore::record_session` at login | **always** fail closed (503) |
 | `SessionStore::revoke` at logout | warn-and-continue (idempotent goal) |
 
+A server in [standby](server-hooks.md#hand-over-without-stopping-reads) checks tokens as usual, and
+refuses to record or revoke a session with `SessionStoreError::Sink`, because another server is the
+writer. Arc's login and logout handlers answer 503 then. Tell the user to try the logout again: the
+token still works.
+
 Revocation is a security control — when the store can't prove a token is
 *not* revoked, the only sound default is to refuse the request.
 

@@ -84,6 +84,19 @@ every read model at every start. PostgreSQL applications create the table themse
 runs with `EVENT_BUS=nats` too: `arc serve` syncs projections at startup in both bus modes,
 before it connects to NATS.
 
+## The database schema does not fit this version of Arc
+
+```
+the database schema does not fit this version of Arc: missing events.integrity_key_id, jwt_sessions. Nothing was changed. Run the migrations, or start one server without standby
+```
+
+A server that [starts in standby](server-hooks.md#hand-over-without-stopping-reads) does not change the
+database, so everything it reads must be there. The message names all tables and columns that are not.
+
+- **SQLite:** run `make migrate`.
+- **PostgreSQL:** start one server without standby. It creates or upgrades Arc's tables.
+- `standby cannot read view ...` is about a table of your application: run its migrations.
+
 ## A projection reports `VersionAhead`
 
 A checkpoint row, or the projection's marker row (`aggregate_type = ''`, written by the last

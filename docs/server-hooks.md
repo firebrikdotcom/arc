@@ -1,0 +1,360 @@
+# Server Hooks
+
+`ArcAppBuilder::serve` runs the whole server: it checks the settings, opens the database, syncs the
+projections, opens the port and stops. Hooks run your own code at fixed points of that, for example to
+allow only one writer, or to hand over from an old copy to a new one during a deploy.
+
+Everything here is optional. An application that uses none of it behaves as before. Arc has no writer
+lock of its own: which lock to use depends on your platform, so it belongs to your application. The
+reasons are in [ADR 0010](architecture-decisions/0010-server-hooks.md).
+
+| Builder method | What it does |
+|---|---|
+| `on_startup` | Runs your code before Arc opens the database or the port |
+| `on_ready` | Runs your code once, when the server answers requests |
+| `on_shutdown` | Runs your code after Arc's own work has stopped |
+| `server_handle` | Gives you a handle to stop the server, or to activate it |
+| `refuse_writes_when` | Refuses commands while your check says so; reads go on |
+| `register_aggregate_with_stores` | Uses event and read-model stores that you build |
+| `start_in_standby` | Opens the port for reads, and refuses writes until you activate the server |
+
+## What happens when
+
+| Step | What runs | If it fails |
+|---|---|---|
+| 1 | Every check that needs no connection: the settings, the registrations | `serve` returns the error. No hook runs |
+| 2 | The startup hooks, in registration order | `on_shutdown` runs if an earlier startup hook succeeded |
+| 3 | The plugin checks, and whether the SQLite file exists | `on_shutdown` runs |
+| 4 | Stores, projection sync, NATS, access log, JWT sessions | `on_shutdown` runs |
+| 5 | The port opens; the relay and the projection catch-up start | `on_shutdown` runs |
+| 6 | The ready hooks, in registration order, while the server answers requests | The server stops as with SIGTERM |
+| 7 | **Stopping:** requests in progress finish (up to 30 seconds), then the relay and the catch-up, then the deliveries, then the publication acknowledgements are saved | It is in the report |
+| 8 | The shutdown hooks, in **reverse** registration order, all of them | `serve` returns the error, if there was none before |
+
+A hook is an `async` function that returns `std::io::Result<()>`. A panic in it counts as an error.
+
+- Hooks run in the same task as the server. Never block the thread in one (`std::thread::sleep`, a
+  blocking lock): the server could not even see a signal then.
+- Plugins can add hooks in `ArcPlugin::register`.
+
+## Stop the server
+
+```rust
+let app = ArcApp::builder() /* aggregates, routes */;
+let server = app.server_handle();
+tokio::spawn(async move {
+    writer_lock_lost().await;
+    server.stop();
+});
+app.serve(host, port).await
+```
+
+`stop()` does what SIGTERM does, and `serve` returns `Ok(())`. It only asks and returns at once, so a
+request handler can call it. You can call it more than once. Before the port is open, it cancels the
+start: a startup hook that is waiting is dropped.
+
+Requests in progress can still write for up to 30 seconds after `stop()`. See
+[Only one writer, for certain](#only-one-writer-for-certain).
+
+**Signals.** With a hook, a handle or standby, Arc listens for the signals from the first step on.
+Before the port is open, any of them cancels the start. After that SIGTERM stops as above, and SIGINT
+and SIGQUIT cut off the requests in progress. Without any of these, Actix handles the signals as
+before, and a signal during the start ends the process at once.
+
+## Hold a lock while the server runs
+
+This application takes a PostgreSQL advisory lock before Arc opens anything, stops when it loses the
+lock, and gives it back at the very end. The PostgreSQL examples in this guide need `sqlx` 0.9 in your own
+`Cargo.toml`, with the features `postgres` and `runtime-tokio`:
+
+```rust
+use arc_web::ServerHandle;
+use sqlx::{Connection, PgConnection};
+use tokio::sync::oneshot;
+
+/// Waits until no other copy has the lock. The lock lives as long as the connection.
+async fn take_lock(url: &str) -> std::io::Result<PgConnection> {
+    let mut connection = PgConnection::connect(url).await.map_err(std::io::Error::other)?;
+    sqlx::query("SELECT pg_advisory_lock(4217)")
+        .execute(&mut connection)
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(connection)
+}
+
+/// Stops the server when the connection, and with it the lock, is lost.
+async fn hold(mut lock: PgConnection, server: ServerHandle, mut release: oneshot::Receiver<()>) {
+    loop {
+        tokio::select! {
+            _ = &mut release => break,
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                if sqlx::query("SELECT 1").execute(&mut lock).await.is_err() {
+                    server.stop();
+                    return;
+                }
+            }
+        }
+    }
+    let _ = lock.close().await;
+}
+
+let app = ArcApp::builder() /* aggregates, routes */;
+let server = app.server_handle();
+let (release, released) = oneshot::channel();
+app.on_startup(move || async move {
+    let lock = take_lock(&lock_url).await?;
+    tokio::spawn(hold(lock, server, released));
+    Ok(())
+})
+.on_shutdown(move |report| async move {
+    if !report.is_clean() {
+        tracing::warn!(?report, "some work had not ended");
+    }
+    let _ = release.send(());
+    Ok(())
+})
+.serve(host, port)
+.await
+```
+
+**Deploy order.** A copy that waits in `on_startup` does not open its port. Stop the old copy first. If
+your platform waits for the new copy to be ready before it stops the old one, both wait for ever: use
+[standby](#hand-over-without-stopping-reads) then.
+
+### When `on_shutdown` runs
+
+It runs on every return of `serve` after at least one startup hook succeeded, or after step 1 when
+there is no startup hook: after a signal, `stop()`, a server error, a start that failed or was
+cancelled, and a panic.
+
+- With two startup hooks of which the second failed, **all** shutdown hooks run. A shutdown hook must
+  accept that its counterpart did not run.
+- A startup hook that fails or is cancelled cleans up by itself what it took.
+- It does not run when the process is killed or exits, or when you drop the future of `serve`. Use a
+  lock that ends with its connection or after a time.
+- Arc sets no time limit for it, nor for saving the acknowledgements before it. If your platform kills
+  the process after some time, put `tokio::time::timeout` around slow work in the hook.
+
+The `ShutdownReport` says what did not end in time:
+
+| Field | Meaning |
+|---|---|
+| `deliveries_timed_out` | Aggregate types whose after-response deliveries still ran after 10 seconds |
+| `flush_failures` | Aggregate types whose publication acknowledgements could not be saved, with the error. Their events are delivered again |
+| `background_timed_out` | The relay or the catch-up did not end within 10 seconds and was aborted |
+| `work_cut_off` | The start or an activation was cancelled half way, or requests were cut off: after 30 seconds, or by SIGINT or SIGQUIT |
+
+`is_clean()` is `true` when all of them are empty or `false`. When it is not clean, a write can still
+be running, and then a lock that you release does not protect the database.
+
+## Say that the server is ready
+
+```rust
+app.on_ready(|ready| async move {
+    register_with_load_balancer(ready.addresses()).await
+})
+```
+
+The hook can call the server itself over HTTP. It gets:
+
+- `addresses()`: where the server listens, with the real port when you started it with port 0;
+- `projection_failures()`: projections that the start could not bring up to date. Arc logs them and
+  starts anyway; return an error when your application must not run like that;
+- `handle()`, the server handle, and `state()`.
+
+It never runs when the start fails. An error stops the server, and `serve` returns it. A hook that is
+still running when the server stops is dropped. Start a task of your own for work that goes on as long
+as the server runs.
+
+## Refuse writes
+
+```rust
+let read_only = Arc::new(AtomicBool::new(false));
+let check = read_only.clone();
+app.refuse_writes_when(move || check.load(Ordering::SeqCst))
+```
+
+While the check returns `true`, every command fails with `CommandBusError::WritesRefused` before its
+aggregate is loaded, and `erase_subject` with `EventStoreError::WritesRefused`. Nothing is saved and
+nothing is retried. Reads go on. `arc-web`'s `AppError` answers with 503:
+
+```json
+{"error":"WritesRefused","message":"This server accepts no changes at the moment. Nothing was saved."}
+```
+
+- The check runs for each attempt of a command, so let it read a flag and do no slow work in it.
+- It stops commands. The relay, the projection catch-up, JWT sessions, `arc-auth-db` and your own
+  database connections go on.
+- An aggregate of `register_aggregate_with_stack` has its command bus already. Give that bus the same
+  check with `CommandBus::with_write_refusal`, or `serve` refuses to start.
+- A handler that turns every command error into 400 needs a line for this:
+  see [Upgrading](upgrading.md#server-hooks-and-refused-writes).
+
+## Only one writer, for certain
+
+Neither a lock nor `refuse_writes_when` is enough to be certain. A copy can lose the lock after the
+check and before it saves. Only the database can refuse that write.
+
+On PostgreSQL, give the event store a **write guard**. It runs in the transaction of every write. Here
+the number of the current writer is in a table of your own with one row:
+
+```sql
+CREATE TABLE writer (epoch BIGINT NOT NULL);
+INSERT INTO writer VALUES (0);
+```
+
+```rust
+use arc_core::event_store::{EventStoreError, EventStoreResult};
+use arc_web::helpers::{config::DatabaseDriver, es_stack::{build_stores_with, StoreOptions, WriteGuard}};
+
+/// The number that this copy got when it became the writer.
+struct Epoch(Arc<AtomicI64>);
+
+#[async_trait::async_trait]
+impl WriteGuard for Epoch {
+    async fn check(&self, conn: &mut sqlx::PgConnection) -> EventStoreResult<()> {
+        let current: i64 = sqlx::query_scalar("SELECT epoch FROM writer FOR SHARE")
+            .fetch_one(conn)
+            .await
+            .map_err(|error| EventStoreError::database(error.to_string()))?;
+        if current == self.0.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(EventStoreError::WritesRefused)
+        }
+    }
+}
+
+let guard: Arc<dyn WriteGuard> = Arc::new(Epoch(epoch.clone()));
+app.register_aggregate_with_stores::<Order>(move |schema| {
+    let (url, guard) = (database_url.clone(), guard.clone());
+    Box::pin(async move {
+        let options = StoreOptions::new().with_schema(schema).with_write_guard(guard);
+        build_stores_with(DatabaseDriver::Postgres, &url, options).await
+    })
+})
+```
+
+A copy that got the lock takes the next number, before it writes anything:
+
+```rust
+let mine: i64 = sqlx::query_scalar("UPDATE writer SET epoch = epoch + 1 RETURNING epoch")
+    .fetch_one(&pool)
+    .await?;
+epoch.store(mine, Ordering::SeqCst);
+```
+
+`FOR SHARE` holds the row until the write has committed. The `UPDATE` waits for those writes, and every
+later one of the old writer is refused, with a 503.
+
+- The guard covers events, snapshots and publication acknowledgements. It does **not** cover read
+  models, JWT sessions, the access log, `arc-auth-db` or your own connections.
+- The guard of a copy that is no longer the writer also refuses its acknowledgements. Its last report
+  then has `flush_failures`, and the new writer publishes those events again.
+- SQLite has no write guard. `build_stores_with` refuses one.
+
+**Supplied stores.** `register_aggregate_with_stores` keeps projectors, the snapshot policy and
+`EVENT_BUS=nats`. Pass `schema` on to `build_stores_with`. It also applies the event signing,
+append-only and forgettable settings. Use the database of `DATABASE_URL`, because the JWT sessions are
+there. Give every aggregate the same `Arc` of the guard, or a
+[transaction over several aggregates](command-bus.md#several-aggregates-in-one-transaction) is refused.
+With `EVENT_BUS=nats`, a store without durable publication stops the start.
+
+## Hand over without stopping reads
+
+With `start_in_standby`, a new copy answers reads next to the old one, and becomes the writer when the
+old one is gone:
+
+```rust
+app.start_in_standby()
+    .on_ready(move |ready| async move {
+        let server = ready.handle();
+        tokio::spawn(async move {
+            // Waits until the old copy has released it.
+            let lock = match take_lock(&lock_url).await {
+                Ok(lock) => lock,
+                Err(error) => {
+                    tracing::error!(%error, "no writer lock");
+                    return server.stop();
+                }
+            };
+            // With a write guard: take the next epoch here.
+            if let Err(error) = server.activate().await {
+                tracing::error!(%error, "not activated");
+                server.stop();
+            }
+            // Also after an error: another copy gets the lock when this server has ended.
+            hold(lock, server, released).await;
+        });
+        Ok(())
+    })
+    .on_shutdown(move |_| async move {
+        let _ = release.send(());
+        Ok(())
+    })
+```
+
+The deploy order is now the other way round: start the new copy, wait until it is ready, then stop the
+old one. Between the two, commands are refused for a moment, and reads are not.
+
+### What standby does not do
+
+| In standby | |
+|---|---|
+| Database schema | Only checked. A missing table or column, or a view that cannot be read, stops the start; see [Troubleshooting](troubleshooting.md#the-database-schema-does-not-fit-this-version-of-arc) |
+| Projections | Not synced and not caught up. What the old copy writes is visible as usual |
+| Publication relay | Does not run |
+| Commands and erasures | Refused with 503 |
+| JWT login and logout (`arc-auth-jwt`, sample API) | Refused with 503. Tokens that exist still work |
+| Projection endpoint for Benthos, rebuilds | Refused. The endpoint answers 503, and Benthos tries again |
+| Access log | Written as usual. Reads are logged in standby too |
+
+Plugins and handlers that write with their own connection are **not** stopped. `arc-auth-db` is one:
+changing users or roles writes at once. Ask `state()` in such handlers.
+
+Two things are created in standby, neither of them in the application's database: missing NATS streams,
+and the file of `ACCESS_LOG_DRIVER=sqlite`. That file must not be the application's database.
+
+### `activate()`
+
+It sets up the schema, syncs the projections, starts the relay and the catch-up, and only then accepts
+writes. It returns when all of that is done.
+
+- **When it fails**, the server stays in standby and goes on answering reads. You can call it again.
+- One projection that could not be brought up to date is no failure: see
+  `Activation::projection_failures`.
+- When the server stops first, the error is `ErrorKind::Interrupted`. A task that waits for it ends
+  then.
+- It goes on when you drop its future. `stop()` ends it.
+- Do not await it in `on_startup`: the port opens only after that hook.
+
+A supplied stack (`register_aggregate_with_stack`) cannot start in standby, because its schema is set up
+before `serve`.
+
+### A readiness route
+
+`state()` is `Starting`, `Standby`, `Activating`, `Active`, `Stopping` or `Stopped`. What counts as ready
+depends on the traffic that you send:
+
+```rust
+let server = app.server_handle();
+app.register_routes(move |cfg| {
+    let server = server.clone();
+    cfg.route("/ready/writes", web::get().to(move || {
+        let active = server.state() == ServerState::Active;
+        async move {
+            if active { HttpResponse::Ok() } else { HttpResponse::ServiceUnavailable() }
+        }
+    }));
+})
+```
+
+For a deploy that waits for the new copy, a route that answers 200 in `Standby` too is right.
+
+## Limits
+
+- **The old and the new version share the database during a handover.** Both must work with the schema
+  as it is, and the activation upgrades it only after the old writer has stopped.
+- **Migrations and plugin setup** (`make migrate`, `make setup`) run outside `serve`. No hook covers them.
+- **A cancelled start or activation** can leave a database statement running for a moment. The report
+  says `work_cut_off`.

@@ -336,6 +336,27 @@ stay the same:
 - in `config`: `web::scope("")` becomes `web::scope("/customers")`;
 - above the handlers: `"/customers"` becomes `""`, and `"/customers/{id}"` becomes `"/{id}"`.
 
+### Server hooks and refused writes
+
+[Server hooks](server-hooks.md) are off until you use them. Two things change for every application:
+
+- All settings are checked before the plugins and the database. When two things are wrong, another error
+  than before can come first. `EVENT_BUS=nats` in a build without the `nats` feature is reported there.
+- At shutdown, the publication relay and the projection catch-up finish their pass before the last
+  acknowledgements are saved. A stop can take up to ten seconds longer when one of them hangs.
+
+Only when you use `refuse_writes_when`, standby or a write guard that returns
+`EventStoreError::WritesRefused`: resource handlers that `arc generate resource --api` made earlier answer
+every command error with 400. Answer a refused write with 503, in the three `Err` arms of
+`src/domain/<resource>/api.rs`:
+
+```rust
+Err(error) if error.is_writes_refused() => HttpResponse::ServiceUnavailable().json(json!({ "error": error.to_string() })),
+Err(error) => HttpResponse::BadRequest().json(json!({ "error": error.to_string() })),
+```
+
+Handlers that return `AppError` need no change.
+
 ### Android and offline work
 
 Documentation only; nothing to change. See [Sending offline work](offline-queue.md) if your app

@@ -203,6 +203,7 @@ The projection's checkpoint for the event's aggregate is read, and then:
 | **Version ahead**: the checkpoint (or, for an aggregate with none yet, the projection's marker) was written by a newer projector version | Nothing is written; Benthos retries (500 is in `backoff_on`), then dead-letters it; the next periodic catch-up pass of an up-to-date instance (`ARC_PROJECTIONS_CATCH_UP_SECS`, default 60 s), the aggregate's next event, or the next start of an up-to-date instance applies it | 500 |
 | Conflict that survives three attempts, or a projector error | Nothing is written; Benthos retries | 500 |
 | Missing or mismatched event | Rejected before any read-model or checkpoint write | 400 |
+| The server is [in standby](server-hooks.md#hand-over-without-stopping-reads) | Nothing is read or written; Benthos retries | 503 |
 
 Gaps are normal on this path: manifests select event types and failures go to the DLQ, so the next
 delivered event of an aggregate repairs what was missed. Redeliveries are skipped by sequence, not
@@ -236,8 +237,9 @@ succeeds even if its broker publication fails; the event remains pending. By def
 runs before the command returns; `ARC_EVENT_DELIVERY=after_response` moves it to a background task
 (see [Delivery timing](command-bus.md#delivery-timing)). An aggregate-scoped relay runs
 immediately at startup and every second thereafter, retrying batches of up to 100 events that are
-older than the 5-second grace window. Each relay pass has a ten-second deadline, and shutdown
-cancels the relay without losing pending events. A crash between the broker acknowledgement and
+older than the 5-second grace window. Each relay pass has a ten-second deadline. Shutdown
+waits for the running pass, and a pass that is cut off loses no pending events. A server in
+[standby](server-hooks.md#hand-over-without-stopping-reads) relays nothing until it is activated. A crash between the broker acknowledgement and
 the persisted acknowledgement can produce duplicates, always with the original event ID, so
 handlers must remain idempotent. Run migrations before starting an existing SQLite application
 (`2026-12-06-000001_convert_publication_markers` carries markers left by earlier versions over to

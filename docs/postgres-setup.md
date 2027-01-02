@@ -88,6 +88,11 @@ finds all of them and lacks at most an index. arc-laravel's PostgreSQL migration
 lock (see [Laravel for Rust](laravel.md#postgresql)), on a session it first checks; when that fails,
 see [Troubleshooting](troubleshooting.md#arc-laravel-cannot-open-a-schema-lock-session).
 
+A server that [starts in standby](server-hooks.md#hand-over-without-stopping-reads) only checks that the
+tables and columns are there (`PostgresEventStore::check_schema()`), and runs this setup when it is
+activated. To check every write in its own transaction, build the stores with a
+[write guard](server-hooks.md#only-one-writer-for-certain).
+
 This "self-healing" schema boundary ensures that the database is always ready for use without requiring manual migration steps during initial setup or testing.
 
 ### Locks and index builds during `initialize_schema()`

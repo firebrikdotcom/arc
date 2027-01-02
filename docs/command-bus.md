@@ -413,8 +413,10 @@ Trade-offs of `after_response`:
   them later (at least once). Handlers must be idempotent.
 - **Shutdown.** `CommandBus::wait_for_deliveries()` (one bus) and
   `arc_core::delivery::wait_for_deliveries()` (the whole process) wait for queued
-  deliveries; `arc-web` waits up to ten seconds after the server stops, then
-  flushes buffered acknowledgements. Do not call either from a handler. An event
+  deliveries. After the server stops, `arc-web` first lets the relay and the
+  projection catch-up finish their pass (up to ten seconds), then waits for the
+  deliveries (up to ten seconds), then flushes buffered acknowledgements. To run
+  code after that, see [Server Hooks](server-hooks.md). Do not call either from a handler. An event
   bus that finishes delivery in a task of its own after `publish` returns (as
   arc-laravel's does) registers it with `arc_core::delivery::track`, so the
   process-wide wait and the relay's in-flight check see it.
@@ -454,6 +456,22 @@ in this process. Several processes can share one database. Acknowledgements lost
 in a crash are only delivered again, never skipped. Call
 `CommandBus::flush_publications()` (or the store's `flush_publication_cursor()`)
 before a process stops.
+
+## Refusing writes
+
+`CommandBus::with_write_refusal(check)` refuses every command while `check` returns `true`. The command
+fails with `CommandBusError::WritesRefused` before its aggregate is loaded: `handle` does not run,
+nothing is saved and nothing is retried. Loading, relaying and flushing go on.
+
+The check runs at the start of each attempt, for each command of a
+[transaction](#several-aggregates-in-one-transaction) and again before its commit, and for
+`erase_subject`, which fails with `EventStoreError::WritesRefused`. `is_writes_refused()` is `true` for
+both, and for a PostgreSQL write guard that returns `EventStoreError::WritesRefused`. `arc-web`'s
+`AppError` answers all of them with 503.
+
+A server sets it for all its aggregates with `ArcAppBuilder::refuse_writes_when`: see
+[Server Hooks](server-hooks.md#refuse-writes). The check is not a lock. To be certain, use a
+[write guard](server-hooks.md#only-one-writer-for-certain).
 
 ## Snapshots
 
@@ -556,6 +574,8 @@ let app = ArcApp::builder()
 ```
 
 A supplied stack uses the in-process event bus only: every `arc_stack::es_stack` builder wires one. If `EVENT_BUS` selects another bus (for example `EVENT_BUS=nats`), `serve` returns an `InvalidInput` error naming the aggregate and `EVENT_BUS` before it binds. Use `register_aggregate::<A>()` for a NATS deployment.
+
+`ArcAppBuilder::refuse_writes_when` cannot add its check to the command bus of a supplied stack. Build that bus with `CommandBus::with_write_refusal` and the same check, or `serve` returns an `InvalidInput` error. A supplied stack cannot [start in standby](server-hooks.md#hand-over-without-stopping-reads). To give Arc only your own stores, use [`register_aggregate_with_stores`](server-hooks.md#only-one-writer-for-certain).
 
 The stack and `DATABASE_URL`/`DATABASE_DRIVER` must name the same database. The server resolves those variables (and the backend pinned with `ArcAppBuilder::database`) before anything starts, and its health check and JWT session store use them, not the database the stack was built on. `es_stack::build(url, ..)` resolves the backend from `url` and the optional `DATABASE_DRIVER` assertion, rejecting a disagreement ([ADR 0005](architecture-decisions/0005-single-database-backend-per-app.md)).
 

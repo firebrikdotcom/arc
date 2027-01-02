@@ -117,6 +117,23 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
     `sign_event_with_actor`.
   - New in `arc_core::integrity`: `verify_event`, `sign_next_event`, `SignatureFormat`,
     `EventSignature::format` and `parse_sign_actor`.
+- **Server hooks.** An application can run its own code in the life of the server:
+  `ArcAppBuilder::on_startup` (before the database and the port), `on_ready` (the server answers requests;
+  it gets the real addresses) and `on_shutdown` (after Arc's own work has stopped, with a
+  `ShutdownReport`). `server_handle().stop()` stops the server from code. Arc has no writer lock: it
+  belongs to the application. Nothing changes without them. See docs/server-hooks.md and ADR 0010.
+- **Supplied stores.** `ArcAppBuilder::register_aggregate_with_stores` takes stores that the application
+  builds, and keeps projectors, the snapshot policy and NATS. `es_stack::build_stores_with` and
+  `StoreOptions` build Arc's stores with a PostgreSQL write guard.
+- **Refusing writes.** `CommandBus::with_write_refusal` and `ArcAppBuilder::refuse_writes_when` refuse
+  commands while a check says so; reads go on. New `CommandBusError::WritesRefused`,
+  `EventStoreError::WritesRefused` and `CommandBusError::is_writes_refused`. `arc-web`'s `AppError` answers
+  them with 503, and so do the handlers of new `arc generate resource --api` resources. `AppError`
+  implements `From<EventStoreError>`.
+- **Standby.** `ArcAppBuilder::start_in_standby` serves reads without changing the database, until
+  `ServerHandle::activate` makes the server the writer: for a deploy without a break in reads. The stores
+  have a new `check_schema`, `SchemaSetup::CheckOnly` asks for it, and
+  `ProjectionEngine::with_delivery_refusal` refuses deliveries from outside.
 - **Append-only events table.** `ARC_EVENTS_APPEND_ONLY=true` makes the database refuse `UPDATE` and
   `DELETE` on the `events` table (and `TRUNCATE` on PostgreSQL), with an error that names the setting.
   Off by default, for new and existing apps. Saving events and Arc's own schema upgrades work either
@@ -182,6 +199,10 @@ compiler error and its fix: [Migrating to 0.14](docs/migrating-to-0.14.md).
 
 ### Changed
 
+- **Startup and shutdown order of `arc-web`.** Every setting is checked before the plugins and the
+  database, so another error than before can come first. At shutdown, the publication relay and the
+  projection catch-up finish their pass (up to ten seconds) before the last acknowledgements are saved;
+  before, the relay still ran during that.
 - **Breaking, `arc-laravel` 0.14: it requires Laravel for Rust 0.7.0** (`laravel-rust = "=0.7.0"`) and
   no longer runs on 0.4.0. Arc's tables and existing settings do not change. After a lost
   connection Laravel now runs a query outside a transaction once more, writes included: Arc's events

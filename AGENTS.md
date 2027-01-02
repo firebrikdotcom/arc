@@ -55,6 +55,8 @@ Important: older planning docs can lag behind code. If docs conflict, prefer cur
 - `crates/arc-es-sqlite/src/`: SQLite implementations.
 - `crates/arc-es-nats/src/`: NATS JetStream event bus (publish side).
 - `crates/arc-es-postgres/src/`: Postgres event/read-model/snapshot stores.
+- `crates/arc-web/src/server.rs` and `src/commands/{lifecycle,standby}.rs`: what `ArcAppBuilder::serve`
+  does in order, the server hooks, and standby (ADR 0010). Guide: `docs/server-hooks.md`.
 - `crates/arc-app/src/main.rs`: app entrypoint and command dispatch.
 - `crates/arc-app/src/commands/`: serve, migrate, seed, develop commands.
 - `crates/arc-app/src/routes.rs`: HTML/API/admin scopes, static asset serving, middleware wiring.

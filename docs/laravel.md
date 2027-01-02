@@ -385,6 +385,8 @@ fn domain_error(error: laravel::Error) -> laravel::Error {
         Some(CommandBusError::AppendFailed { source: EventStoreError::DuplicateEvent { .. }, .. }) => {
             laravel::abort_with(409, "this event id is already used")
         }
+        // Optional, for a bus built with `with_write_refusal`: this server must not write now.
+        Some(error) if error.is_writes_refused() => laravel::abort_with(503, "no changes at the moment"),
         // Everything else, including a busy database that ran out of retries
         // (`arc_laravel::is_retryable`), stays a 500.
         _ => error,

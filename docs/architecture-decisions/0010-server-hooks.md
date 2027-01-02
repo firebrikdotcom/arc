@@ -32,7 +32,7 @@ server that waits for the handler.
 
 ### Signals
 
-Without a hook or a server handle, Actix keeps handling the signals, and a signal before the port
+Without a hook, a server handle or standby, Actix keeps handling the signals, and a signal before the port
 opens ends the process, as before.
 
 With one, `serve` listens for signals itself from its first step until it returns, and turns
@@ -45,8 +45,8 @@ without draining, as with Actix. A startup that was cancelled by a signal or `st
 1. Every check that needs no connection: settings, registrations, event bus, retries, access log.
 2. The startup hooks, one after another, in registration order.
 3. The plugin checks, which can open the database.
-4. Stores, projection sync, NATS, access log, JWT sessions, catch-up and relay.
-5. The port, then the ready hook.
+4. Stores, projection sync, NATS, access log, JWT sessions.
+5. The port, then the catch-up and the relay, then the ready hook.
 
 An invalid setting therefore fails before a hook takes a lock. When two things are wrong, another
 one than before can be reported first. The missing-database-file check stays after the startup hooks,
@@ -73,6 +73,13 @@ for them. They finish the pass that they are in, up to ten seconds, and are then
 alone would not do: a SQLite statement runs on a blocking thread and outlives its cancelled future.
 Then Arc waits for deliveries, flushes the acknowledgements and calls the hooks with a
 `ShutdownReport` of what did not end in time.
+
+Flushes of one process take turns. A flush whose caller was cancelled keeps its turn until its SQLite
+statement has ended, so the last flush never overlaps one of the relay. The last flush has no time limit
+of its own. When it fails, the report says so.
+
+Requests that did not end within 30 seconds, or were cut off by SIGINT or SIGQUIT, are in the report too
+(`work_cut_off`).
 
 This order applies to every application. Before, the relay still ran during the flush.
 
@@ -107,6 +114,8 @@ relay, and only then accepts writes.
 - **Same objects.** Handlers keep the same command buses, engines and stores. For the schema setup, the
   store factory runs a second time with `SchemaSetup::Run`, and its stores are dropped. The code
   that sets up a schema is then the same as in a normal start.
+- **One switch.** Commands, deliveries from outside and JWT sessions are released together, at the end
+  of the activation. They stay released while the server stops, so requests in progress can finish.
 - **Failure.** When schema setup or sync fails, writes stay refused, no loop was started, reads go on
   and `activate()` returns the error. Every step can be repeated, so the application can call it
   again. A single projection that cannot sync does not fail the activation, as it does not fail a

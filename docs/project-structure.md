@@ -115,6 +115,9 @@ This line is the boundary between your application and the framework:
 2. `routes::config` tells Arc which application routes to mount.
 3. `serve` creates the Actix server and inserts framework data into it.
 
+To run code of your own before the start, when the server is ready, or after it stopped, see
+[Server Hooks](server-hooks.md).
+
 Handlers can then request:
 
 ```rust

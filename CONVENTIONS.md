@@ -96,6 +96,7 @@ mapping handle it.
 | `AppendFailed(ConcurrencyConflict)`    | 409         |
 | `AppendFailed(DuplicateEvent)`         | 409         |
 | `AppendFailed(CommitUnknown)`          | 500, `"error": "CommitUnknown"` |
+| `WritesRefused`, `AppendFailed(WritesRefused)` | 503, `"error": "WritesRefused"` |
 | `LoadFailed`                           | 404         |
 | Everything else                        | 500         |
 

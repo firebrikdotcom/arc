@@ -15,6 +15,7 @@
   * [Sending offline work](offline-queue.md)
   * [Laravel for Rust](laravel.md)
   * [Configuration](configuration.md)
+  * [Server Hooks](server-hooks.md)
   * [Testing](testing.md)
   * [Application Console](console.md)
 
