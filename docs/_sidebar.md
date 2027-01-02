@@ -59,6 +59,7 @@
   * [ADR 0006: Projection Checkpoints](architecture-decisions/0006-projection-checkpoints.md)
   * [ADR 0007: Multi-aggregate Transactions](architecture-decisions/0007-multi-aggregate-transactions.md)
   * [ADR 0008: Forgettable Payloads](architecture-decisions/0008-forgettable-payloads.md)
+  * [ADR 0010: Event Retention](architecture-decisions/0010-event-retention.md)
 
 * Help
   * [Troubleshooting](troubleshooting.md)
