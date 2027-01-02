@@ -65,5 +65,6 @@ area and keyboard in headless renders (`--snap`, `--tree`) on desktop builds onl
 them.
 
 Android (`rune android build`) and iOS (Rune's `scripts/ios-app`) packaging are described in
-[docs/mobile-rune.md](../../docs/mobile-rune.md#android). Neither has been run on a device,
-emulator or Simulator yet.
+[docs/mobile-rune.md](../../docs/mobile-rune.md#android). The Android APK has been checked by
+hand on one phone; no emulator, and nothing on iOS, has been run yet. See
+[Verification status](../../docs/mobile-rune.md#verification-status).

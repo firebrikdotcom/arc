@@ -131,9 +131,12 @@ again. The new settings are off by default. Steps for each item:
 - **`arc-mobile-rune` (preview)**: Arc's Workbench design system on Android and iOS apps built with
   Rune, over `arc-desktop-rune`: safe-area and soft-keyboard insets, 48 pt (Android) and 44 pt (iOS)
   touch targets, mobile shells and Android Back, plus a sample app with an Android manifest and
-  phone-size tests. Its own workspace and CI job; not on crates.io, see
-  [Workbench on Mobile (Rune)](docs/mobile-rune.md#use-it-from-git). Not yet run on a device,
-  emulator or Simulator.
+  phone-size tests. The sample stays signed in after it is closed: the session token, never the
+  password, is kept in the platform's credential store until sign out or an optional lifetime. Its
+  own workspace and CI job; not on crates.io, see
+  [Workbench on Mobile (Rune)](docs/mobile-rune.md#use-it-from-git). Sign in and the session were
+  checked by hand on one Android phone; not yet run on an emulator or on iOS, see
+  [Verification status](docs/mobile-rune.md#verification-status).
 
 ### Changed
 

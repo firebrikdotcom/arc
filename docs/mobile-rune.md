@@ -2,7 +2,7 @@
 
 `crates/arc-mobile-rune` brings the admin Workbench design system to Android and iOS apps built with [Rune](https://github.com/anomalyco/rune). It is a thin layer over [`arc-desktop-rune`](desktop-rune.md): the tokens, components and layouts are that crate's, so a phone shows the same square corners, dark borders, amber primary and ink rail as the web and desktop Workbench. `arc-desktop-rune` holds the shared Workbench tokens and components; the name reflects its first target.
 
-This is a preview. The crate is a library of mobile shells and helpers. A sample app in `app/` uses it for sign in, the dashboard, profile and settings against the same in-memory mock backend as the desktop sample. It does not talk to a running Arc server and does not sync: nothing is stored on the device except the rail preference.
+This is a preview. The crate is a library of mobile shells and helpers. A sample app in `app/` uses it for sign in, the dashboard, profile and settings against the same in-memory mock backend as the desktop sample. It does not talk to a running Arc server and does not sync. It stores two things on the device: the rail preference and, on Android and iOS only, the session (a token, the sign-in time and the account email) in the platform's credential store. The password is never stored; see [Staying signed in](#staying-signed-in).
 
 ## Layout
 
@@ -17,7 +17,7 @@ This is a preview. The crate is a library of mobile shells and helpers. A sample
 
 The library depends on `../arc-desktop-rune` by path and re-exports it (`arc_mobile_rune::workbench`, plus `components`, `data`, `layout`, `tokens`, `Ui`, `FONTS`, `FAMILIES` and the rest), so an app needs one dependency. Both crates pin the same Rune revision; two revisions would put two `rune` crates in one build. The crate needs Rust 1.99 or newer.
 
-The sample's state, validation, mock backend, element keys and the dashboard, profile, settings and gallery pages are the desktop sample's files, included with `#[path]`. The mobile sample owns only its shell, sign in, root view and tests, so a change to the desktop sample also reaches the mobile build, and the `arc-mobile-rune` CI job checks it.
+The sample's state, validation, mock backend, element keys and the dashboard, profile, settings and gallery pages are the desktop sample's files, included with `#[path]`. The mobile sample owns only its shell, sign in, root view, session handling (`app/src/session.rs`) and tests, so a change to the desktop sample also reaches the mobile build, and the `arc-mobile-rune` CI job checks it.
 
 ## What it adds
 
@@ -33,8 +33,8 @@ Touch target size and the safe-area behaviour have no stylesheet counterpart, so
 | Usable width | Layout |
 |---|---|
 | 520 pt and below (a phone in portrait) | Rail stacked above the topbar with two navigation columns, one metric column, stacked page head, 3 pt panel shadow |
-| 521 to 850 pt (a phone in landscape) | Rail stacked above the topbar, two metric columns |
-| Over 850 pt (a tablet) | Desktop layout: the rail beside the content, with the collapse toggle |
+| 521 to 850 pt (most phones in landscape) | Rail stacked above the topbar, two metric columns |
+| Over 850 pt (tablets, and large phones in landscape) | Desktop layout: the rail beside the content, with the collapse toggle |
 
 ## Use it from git
 
@@ -77,9 +77,11 @@ ARC_MOBILE_PREVIEW_INSETS=59,0,34,0 target/debug/arc-mobile-workbench --snap das
 cargo test --offline --workspace
 ```
 
-Scenes: `signin`, `signin-error`, `dashboard`, `dashboard-collapsed` (the collapsed rail; tablets only, so use `--size 1024x1366`), `profile`, `profile-saved`, `profile-invalid`, `settings` and `gallery`. A desktop host has no safe area or keyboard, so in headless renders on desktop builds (`--snap`, `--tree`) `ARC_MOBILE_PREVIEW_INSETS="top,right,bottom,left"` and `ARC_MOBILE_PREVIEW_KEYBOARD=<pt>` stand in for them (for example `59,0,34,0` for a notched phone in portrait, `0,47,21,47` in landscape). Tests and windowed runs ignore the variables; tests set insets with `Runtime::set_safe_area` and `Runtime::set_keyboard_inset`. Preferences stay in memory in headless runs or with `ARC_MOBILE_MEMORY_PREFS=1`; otherwise they use the namespace `com.firebrik.arc.mobile`.
+Scenes: `signin`, `signin-error`, `dashboard`, `dashboard-collapsed` (the collapsed rail; wide layout only, so use `--size 1024x1366`), `profile`, `profile-saved`, `profile-invalid`, `settings` and `gallery`. A desktop host has no safe area or keyboard, so in headless renders on desktop builds (`--snap`, `--tree`) `ARC_MOBILE_PREVIEW_INSETS="top,right,bottom,left"` and `ARC_MOBILE_PREVIEW_KEYBOARD=<pt>` stand in for them (for example `59,0,34,0` for a notched phone in portrait, `0,47,21,47` in landscape). Tests and windowed runs ignore the variables; tests set insets with `Runtime::set_safe_area` and `Runtime::set_keyboard_inset`. Preferences stay in memory in headless runs or with `ARC_MOBILE_MEMORY_PREFS=1`; otherwise they use the namespace `com.firebrik.arc.mobile`.
 
-The flow tests use touch input: sign in with taps, Next and Go, the stacked layout (390 x 844 and 844 x 390), safe-area padding, a focused field above a 336 pt keyboard, Back, profile and password forms and sign out at 390 x 844; the wide layout at 1024 x 1366; an accessibility audit of every scene at 390 x 844, 844 x 390 and 1024 x 1366; and a touch-target audit of every scene at 390 x 844, 360 x 800, 844 x 390 and 1024 x 1366. The touch audit runs Rune's `a11y_audit_with` with a 48 pt minimum (every enabled, visible focusable or pressable control; Rune skips disabled ones) and also checks every focusable element, scrolled out of view or not.
+The flow tests use touch input: sign in with taps, Next and Go, the stacked layout (390 x 844 and 844 x 390), safe-area padding, a focused field above a 336 pt keyboard, a drag that scrolls the sign-in form under that keyboard without closing it or moving focus, Back, profile and password forms and sign out at 390 x 844; the wide layout at 1024 x 1366; an accessibility audit of every scene at 390 x 844, 844 x 390 and 1024 x 1366; and a touch-target audit of every scene at 390 x 844, 360 x 800, 844 x 390 and 1024 x 1366. The touch audit runs Rune's `a11y_audit_with` with a 48 pt minimum (every enabled, visible focusable or pressable control; Rune skips disabled ones) and also checks every focusable element, scrolled out of view or not.
+
+The session tests in `app/src/session.rs` use an in-memory credential store and build the app again over it to stand in for a relaunch. They check that a session survives closing the app and ends at sign out, that the stored value holds the token and not the password, that a refused token or a malformed entry is erased, and that a session has no time limit unless a lifetime is set.
 
 ## Android
 
@@ -116,19 +118,30 @@ Not verified: no macOS machine was available. `CARGO_TARGET_DIR` matters because
 | `arc-desktop-rune` format, build, Clippy, tests (token parity included); desktop snapshots unchanged | Locally | Pass |
 | Headless phone snapshots | Locally | Rendered and reviewed |
 | `cargo clippy` of the library and the sample for `aarch64-linux-android` and `x86_64-linux-android` | Locally without an NDK; CI with the runner's NDK | Pass locally |
-| APK build and install | Not run | Not verified |
-| Android emulator or device | Not run | Not verified |
+| Release APK for `arm64-v8a`: `rune android build --release --abi arm64-v8a`, install with `adb` | Locally, 2027-01-02 | Pass |
+| Android device, by hand: the app opens; sign in by typing; with the keyboard open, a drag scrolls the sign-in form and the keyboard stays; dark status-bar icons; the session survives a force stop; after sign out it does not (checked on a build just before the final one) | Nothing Phone 3 (A024) in dark mode, 2027-01-02 | Pass |
+| Android emulator, `x86_64` APK, tablet or landscape on a device | Not run | Not verified |
 | iOS compile, Simulator or device | Not run (needs macOS and Xcode) | Not verified |
 
-The headless runtime cannot show device-only behaviour: IME composition, autofill, real keyboard animation, edge-to-edge insets on a real cutout, rotation, TalkBack and VoiceOver, GPU backends, or status-bar icon contrast. The first run on a device may find issues that need a Rune update, which also moves `arc-desktop-rune`, since they share a pin.
+The device check covered only what the table lists, on one phone. Rotation, IME composition, autofill, TalkBack and the profile, settings and gallery pages were not checked on a device, and session expiry is covered by host tests only. The headless runtime cannot show device-only behaviour such as IME composition, autofill, real keyboard animation, edge-to-edge insets on a real cutout, rotation, TalkBack and VoiceOver, GPU backends or status-bar icon contrast. Further device runs may find issues that need a Rune update, which also moves `arc-desktop-rune`, since they share a pin.
 
 ## Staying signed in
 
-The sample keeps the operator signed in when the app is closed and reopened. `app/src/session.rs` wraps the backend: signing in saves a session token in the platform's credential store through `rune::credentials` (an Android Keystore key, the iOS Keychain), launch resumes it, and signing out or a refused token erases it. The password is never stored. The desktop preview and headless runs do not persist it.
+The sample keeps the operator signed in when the app is closed and reopened. This is part of the sample (`app/src/session.rs`), not of the library: an app that wants it copies or adapts that file.
 
-A session lasts until sign out. To limit it, set `SESSION_LIFETIME` in `app/src/lib.rs`, for example `Some(Duration::from_secs(30 * 24 * 60 * 60))` for 30 days from sign in. Launch checks the limit, so it does not sign out an app that is already open. A server that expires its own tokens ends the session sooner.
+Signing in saves the session token and the sign-in time through `rune::credentials`, under the account's email. On iOS they go in the Keychain. On Android they are encrypted with a key held in the Android Keystore, and the result is kept in the app's private `SharedPreferences`; the email is part of the entry's name and is not encrypted. The app never stores the password. The desktop preview and headless runs do not persist the session.
 
-A backend takes part by implementing `ResumableBackend` (`token` and `resume`). The mock uses a fixed token and starts each launch with the sample operator, so edits to the profile or password are lost when the app closes. An HTTP backend would return Arc's JWT and check it with `GET /api/v1/protected/profile`.
+Launch resumes the session. Signing out erases it, and so does a launch that finds it expired, malformed or refused by the backend. If the store fails or takes more than 2 seconds, the app opens on sign in and keeps the entry for the next launch.
+
+A session lasts until sign out. To limit it, set `SESSION_LIFETIME` in `app/src/lib.rs`, for example `Some(Duration::from_secs(30 * 24 * 60 * 60))` for 30 days from sign in. Only launch checks the limit, so it does not sign out an app that is already open.
+
+The manifest does not turn off Android Auto Backup, so a backup can include the encrypted entry and the account email, but not the Keystore key. Restored on another phone, the entry cannot be read and the app opens on sign in. A real app should exclude `dev.rune.credentials.v1.xml` from backup or set `android:allowBackup="false"`. On iOS, Keychain items can outlive the app, so a reinstall may resume the session (not tested).
+
+A backend takes part by implementing `ResumableBackend` (`token` and `resume`). The mock uses a fixed token and starts each launch with the sample operator, so edits to the profile or password are lost when the app closes. An HTTP backend would return Arc's JWT and check it with `GET /api/v1/protected/profile`, and needs more than the trait offers today:
+
+- `resume` answers only yes or no, and no erases the session, so it cannot tell a refused token from a server it could not reach. It also blocks launch.
+- The token is saved only at sign in, so one renewed later is not kept.
+- The server's own expiry applies too: Arc's JWT lasts 24 hours unless `JWT_EXPIRY_HOURS` changes it. The sample does not return a running app to sign in when its token expires.
 
 ## How this relates to `arc new --android`
 
@@ -138,4 +151,4 @@ Use `arc new --android` for a native Android app with Arc's event store on the d
 
 ## Backend seam
 
-The sample uses the desktop sample's `Backend` trait and `MockBackend` (`crates/arc-desktop-rune/examples/workbench/backend.rs`): the mock signs in `admin@example.com` / `password`. That file documents how each call maps to Arc's JSON API (`POST /api/v1/login`, `GET` and `PATCH /api/v1/protected/profile`, `POST /api/v1/protected/logout`). An HTTP backend, or one over an on-device `arc-stack`, is not part of this preview.
+The sample uses the desktop sample's `Backend` trait and `MockBackend` (`crates/arc-desktop-rune/examples/workbench/backend.rs`): the mock signs in `admin@example.com` / `password`. The mobile sample wraps it in `RememberingBackend`, which also needs `ResumableBackend`; see [Staying signed in](#staying-signed-in). `backend.rs` documents how the calls map to Arc's JSON API (`POST /api/v1/login`, `GET` and `PATCH /api/v1/protected/profile`, `POST /api/v1/protected/logout`). Changing the password has no API yet, so an HTTP backend must report it as unsupported. An HTTP backend, or one over an on-device `arc-stack`, is not part of this preview.
