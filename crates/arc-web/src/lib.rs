@@ -81,6 +81,7 @@ impl ArcApp {
             database: None,
             control: Arc::default(),
             hooks: server::Hooks::default(),
+            refuse_writes: Vec::new(),
         }
     }
 }
@@ -109,6 +110,8 @@ struct AggregateRegistration {
     /// Projection names of a supplied stack's engine (its projectors are not
     /// in `projectors`).
     supplied_projections: Vec<String>,
+    /// A supplied stack whose command bus has no write refusal.
+    supplied_without_refusal: bool,
 }
 
 impl AggregateRegistration {
@@ -139,6 +142,7 @@ impl AggregateRegistration {
             supplied_stack: false,
             supplied_stores: factory.is_some(),
             supplied_projections: Vec::new(),
+            supplied_without_refusal: false,
             build: Box::new(|projectors, snapshot_policy, setup| {
                 Box::pin(commands::serve::build_aggregate_runtime::<A>(
                     projectors,
@@ -165,6 +169,7 @@ pub struct ArcAppBuilder {
     database: Option<helpers::config::DatabaseDriver>,
     control: Arc<server::Control>,
     hooks: server::Hooks,
+    refuse_writes: Vec<commands::serve::WriteCheck>,
 }
 
 /// Setup-time inputs shared by installed capability packages.
@@ -324,6 +329,7 @@ impl ArcAppBuilder {
             supplied_stack: true,
             supplied_stores: true,
             supplied_projections: stack.projection_engine.projection_names(),
+            supplied_without_refusal: !stack.command_bus.has_write_refusal(),
             build: Box::new(move |_, _, setup| {
                 Box::pin(async move {
                     commands::serve::force_supplied_rebuilds(
@@ -432,6 +438,22 @@ impl ArcAppBuilder {
         });
         assert!(!registration.supplied_stack, "projectors and snapshot policy cannot be configured on a supplied stack; configure them when building it");
         registration
+    }
+
+    /// Refuse every command while `refuse` returns `true`: the server goes on serving reads. Several
+    /// checks can be added; one that refuses is enough. Guide: `docs/server-hooks.md`.
+    ///
+    /// A refused command fails with
+    /// [`CommandBusError::WritesRefused`](arc_core::command_bus::CommandBusError::WritesRefused),
+    /// which [`AppError`](http::errors::AppError) answers with 503. It applies to every aggregate;
+    /// one with a supplied stack needs the same check on its own command bus
+    /// ([`CommandBus::with_write_refusal`](arc_core::command_bus::CommandBus::with_write_refusal)),
+    /// or [`Self::serve`] refuses to start.
+    ///
+    /// The check runs for every command, so let it read a flag.
+    pub fn refuse_writes_when(mut self, refuse: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.refuse_writes.push(Arc::new(refuse));
+        self
     }
 
     /// A handle that stops the server from application code ([`ServerHandle::stop`]), for example

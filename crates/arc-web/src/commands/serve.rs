@@ -497,7 +497,12 @@ pub(crate) struct AggregateSetup {
     pub(crate) event_bus: EventBusMode,
     pub(crate) delivery: Delivery,
     pub(crate) retry_policy: RetryPolicy,
+    /// [`ArcAppBuilder::refuse_writes_when`](crate::ArcAppBuilder::refuse_writes_when).
+    pub(crate) refuse_writes: Option<WriteCheck>,
 }
+
+/// Whether writes are refused now.
+pub(crate) type WriteCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Builds the stores of one aggregate; called once more for every setup of the schema.
 pub(crate) type StoreFactory = dyn Fn(SchemaSetup) -> StoresFuture + Send + Sync;
@@ -595,6 +600,9 @@ pub(crate) async fn build_aggregate_runtime<A: Aggregate + 'static>(
     // After-response tasks live on the main runtime, which outlives the Actix workers, so
     // shutdown can wait for them.
     .with_delivery_runtime(tokio::runtime::Handle::current());
+    if let Some(refuse) = setup.refuse_writes {
+        command_bus = command_bus.with_write_refusal(move || refuse());
+    }
     if let Some(projections) = projections {
         command_bus = command_bus.with_before_response(Box::new(projections));
     }

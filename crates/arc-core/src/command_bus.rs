@@ -182,6 +182,11 @@ pub enum CommandBusError {
         source: AuditError,
     },
 
+    /// The bus refuses writes now ([`CommandBus::with_write_refusal`]). The command was not
+    /// handled and nothing was saved.
+    #[error("writes are refused by this server at the moment; nothing was saved")]
+    WritesRefused,
+
     #[error("Command bus error: {message}")]
     Other { message: String },
 }
@@ -243,8 +248,25 @@ impl CommandBusError {
                 aggregate_id: aggregate_id.clone(),
                 source: source.clone(),
             },
+            Self::WritesRefused => Self::WritesRefused,
             Self::Other { message } => Self::other(message),
         }
+    }
+
+    /// Whether this server refuses writes at the moment, so that nothing was saved: the command
+    /// bus said so ([`WritesRefused`](Self::WritesRefused)), or the event store
+    /// ([`EventStoreError::WritesRefused`], from a write guard). It is not transient: the command
+    /// is not retried. Another server, or this one later, can accept it.
+    #[must_use]
+    pub fn is_writes_refused(&self) -> bool {
+        matches!(
+            self,
+            CommandBusError::WritesRefused
+                | CommandBusError::AppendFailed {
+                    source: EventStoreError::WritesRefused,
+                    ..
+                }
+        )
     }
 
     /// Whether the command failed only because the database lost a race (a transient store
@@ -334,6 +356,7 @@ impl<A: Aggregate> CommandBus<A> {
                 delivery_runtime: None,
                 lane: Arc::default(),
                 durable_publication: false,
+                refuse_writes: None,
             },
             snapshot_policy: SnapshotPolicy::default(),
             retry_policy: RetryPolicy::default(),
@@ -353,6 +376,30 @@ impl<A: Aggregate> CommandBus<A> {
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.retry_policy = policy;
         self
+    }
+
+    /// Refuse every command while `refuse` returns `true`, for a server that must not write at the
+    /// moment: another one is the writer, or maintenance is going on. A later call replaces the
+    /// check.
+    ///
+    /// A refused command fails with [`CommandBusError::WritesRefused`] before its aggregate is
+    /// loaded: `handle` does not run, nothing is saved and nothing is retried. The check runs at
+    /// the start of every attempt, for every command of a [`transaction`](Self::transaction) and
+    /// again before its commit, and for [`erase_subject`](Self::erase_subject), so let it read a
+    /// flag. Loading, relaying and flushing go on.
+    ///
+    /// It is no lock: a command that passed the check can still be saved after `refuse` starts to
+    /// return `true`. Where that must not happen, use a write guard in the database too
+    /// (`PostgresEventStore::with_write_guard`).
+    #[must_use]
+    pub fn with_write_refusal(mut self, refuse: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.outlet.refuse_writes = Some(Arc::new(refuse));
+        self
+    }
+
+    /// Whether [`Self::with_write_refusal`] was called.
+    pub fn has_write_refusal(&self) -> bool {
+        self.outlet.refuse_writes.is_some()
     }
 
     /// Ask `guard` before each retry; when it returns `false` the transient error is returned
@@ -530,6 +577,7 @@ impl<A: Aggregate> CommandBus<A> {
         command: A::Command,
         context: CommandContext,
     ) -> CommandBusResult<Vec<Event>> {
+        self.outlet.check_writes()?;
         let aggregate_id = command.aggregate_id().to_string();
 
         // Steps 1-4.
@@ -671,9 +719,13 @@ impl<A: Aggregate> CommandBus<A> {
     ///
     /// # Errors
     ///
-    /// When `subject_id` is blank, and as the event store.
+    /// When `subject_id` is blank, [`EventStoreError::WritesRefused`] while this bus refuses writes
+    /// ([`Self::with_write_refusal`]), and as the event store.
     pub async fn erase_subject(&self, subject_id: &str) -> Result<ErasureReport, EventStoreError> {
         crate::personal::validate_subject(subject_id)?;
+        if self.outlet.check_writes().is_err() {
+            return Err(EventStoreError::WritesRefused);
+        }
         self.event_store().erase_subject(subject_id).await
     }
 
@@ -785,6 +837,7 @@ pub(crate) struct Outlet {
     delivery_runtime: Option<tokio::runtime::Handle>,
     lane: Arc<Lane>,
     pub(crate) durable_publication: bool,
+    refuse_writes: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// A batch's place in its bus's deliveries, taken before the append. Dropping it gives the
@@ -795,6 +848,14 @@ pub(crate) struct Place {
 }
 
 impl Outlet {
+    /// See [`CommandBus::with_write_refusal`].
+    pub(crate) fn check_writes(&self) -> CommandBusResult<()> {
+        match &self.refuse_writes {
+            Some(refuse) if refuse() => Err(CommandBusError::WritesRefused),
+            _ => Ok(()),
+        }
+    }
+
     /// Registered before the append, so a relay never takes these events for abandoned
     /// while this process delivers them; the ticket fixes their place in the lane before
     /// a later command of the same aggregate can commit.
@@ -2458,6 +2519,64 @@ mod tests {
                 id: id.into(),
                 increment: 1,
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn refused_writes_are_not_handled_or_retried() {
+            let store = FlakyStore::new(0, 0);
+            let deliveries = Deliveries::default();
+            let refusing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let refuse = refusing.clone();
+            let plain = bus(&store, &deliveries);
+            assert!(!plain.has_write_refusal());
+            let bus = plain.with_write_refusal(move || refuse.load(Ordering::SeqCst));
+            assert!(bus.has_write_refusal());
+            let error = bus.dispatch(command("refused"), ctx()).await.unwrap_err();
+            assert!(matches!(error, CommandBusError::WritesRefused), "{error}");
+            assert!(error.is_writes_refused() && error.replica().is_writes_refused());
+            assert!(!error.is_transient());
+            assert_eq!(
+                (handled("refused"), store.loads(), store.appends()),
+                (0, 0, 0)
+            );
+            refusing.store(false, Ordering::SeqCst);
+            bus.dispatch(command("refused"), ctx()).await.unwrap();
+            assert_eq!((handled("refused"), store.appends()), (1, 1));
+        }
+
+        /// The store's own refusal, from a write guard.
+        #[tokio::test(start_paused = true)]
+        async fn a_refusing_store_is_not_tried_again() {
+            let mut store = FlakyStore::new(0, 1);
+            store.error = |_| EventStoreError::WritesRefused;
+            let error = bus(&store, &Deliveries::default())
+                .dispatch(command("refused-by-store"), ctx())
+                .await
+                .unwrap_err();
+            assert!(error.is_writes_refused(), "{error}");
+            assert_eq!(store.appends(), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_retry_asks_the_check_again() {
+            let store = FlakyStore::new(0, 1);
+            let appends = store.appends.clone();
+            // Allowed until the first append has failed.
+            let error = bus(&store, &Deliveries::default())
+                .with_write_refusal(move || appends.load(Ordering::SeqCst) > 0)
+                .dispatch(command("refused-later"), ctx())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CommandBusError::WritesRefused), "{error}");
+            assert_eq!((handled("refused-later"), store.appends()), (1, 1));
+        }
+
+        #[tokio::test]
+        async fn erasure_is_refused() {
+            let store = FlakyStore::new(0, 0);
+            let bus = bus(&store, &Deliveries::default()).with_write_refusal(|| true);
+            let error = bus.erase_subject("somebody").await.unwrap_err();
+            assert!(matches!(error, EventStoreError::WritesRefused), "{error}");
         }
 
         #[tokio::test(start_paused = true)]

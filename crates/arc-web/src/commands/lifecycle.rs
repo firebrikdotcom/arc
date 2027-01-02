@@ -3,7 +3,7 @@
 use crate::commands::serve::{
     build_session_store, catch_up_interval_from_env, configure_aggregates, drain,
     ensure_distinct_projection_names, ensure_supplied_stack_event_bus, event_bus_mode,
-    forced_rebuild_from_env, AggregateSetup, BackgroundTask, BuiltAggregateRuntime,
+    forced_rebuild_from_env, AggregateSetup, BackgroundTask, BuiltAggregateRuntime, WriteCheck,
 };
 use crate::helpers::access_log_config::AccessLogSettings;
 use crate::helpers::config::DatabaseDriver;
@@ -41,6 +41,11 @@ use tracing::{info, warn};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+/// One check that refuses when any of `checks` does.
+fn any_of(checks: Vec<WriteCheck>) -> Option<WriteCheck> {
+    (!checks.is_empty()).then(|| Arc::new(move || checks.iter().any(|refuse| refuse())) as _)
 }
 
 /// Everything that `serve` reads from the environment, checked without opening a connection.
@@ -94,6 +99,17 @@ impl Settings {
         for aggregate in app.aggregates.iter().filter(|a| a.supplied_stack) {
             ensure_supplied_stack_event_bus(aggregate.aggregate_type, event_bus)?;
         }
+        let refuse_writes = any_of(app.refuse_writes.clone());
+        if refuse_writes.is_some() {
+            if let Some(stack) = app.aggregates.iter().find(|a| a.supplied_without_refusal) {
+                return Err(invalid(format!(
+                    "aggregate {} is registered with register_aggregate_with_stack, and the command \
+                     bus of its stack has no check of its own: refuse_writes_when does not reach it. \
+                     Build the bus with CommandBus::with_write_refusal and the same check",
+                    stack.aggregate_type
+                )));
+            }
+        }
         // A supplied stack has both already.
         let (delivery, retry_policy) = if app.aggregates.iter().all(|a| a.supplied_stack) {
             (Delivery::default(), RetryPolicy::default())
@@ -114,6 +130,7 @@ impl Settings {
                 event_bus,
                 delivery,
                 retry_policy,
+                refuse_writes,
             },
             catch_up_every,
             access_log,

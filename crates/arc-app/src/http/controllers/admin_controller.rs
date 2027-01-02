@@ -5,13 +5,14 @@ use crate::helpers::csrf::{get_csrf_token, validate_csrf_token};
 use crate::helpers::general::gravatar_url;
 use crate::helpers::session::{get_session_user, set_session_user, SessionUser};
 use crate::helpers::template::load_template;
+use crate::http::errors::AppError;
 use crate::services::user_service::{
     prepare_password, validate_user_credentials_es, UserValidationResult,
 };
 use crate::validation::user_validation::UpdateProfileForm;
 use crate::AppState;
 use actix_session::Session;
-use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder, ResponseError};
 use arc_core::command_bus::CommandBus;
 use arc_core::read_model_store::ReadModelStore;
 use serde::{Deserialize, Serialize};
@@ -172,6 +173,9 @@ pub async fn profile_post(
             .dispatch(cmd, audit_context::for_actor(&req, user.id.clone()))
             .await
         {
+            if e.is_writes_refused() {
+                return AppError::from(e).error_response();
+            }
             tracing::error!(error = ?e, "UpdateProfile dispatch failed");
             return HttpResponse::InternalServerError()
                 .json(serde_json::json!({"errors": {"server_error": "Failed to update user"}}));
@@ -187,6 +191,9 @@ pub async fn profile_post(
             .dispatch(cmd, audit_context::for_actor(&req, user.id.clone()))
             .await
         {
+            if e.is_writes_refused() {
+                return AppError::from(e).error_response();
+            }
             tracing::error!(error = ?e, "ChangeEmail dispatch failed");
             return HttpResponse::InternalServerError()
                 .json(serde_json::json!({"errors": {"server_error": "Failed to update user"}}));
@@ -254,6 +261,9 @@ pub async fn profile_password_post(
         .dispatch(cmd, audit_context::for_actor(&req, user.id.clone()))
         .await
     {
+        if e.is_writes_refused() {
+            return AppError::from(e).error_response();
+        }
         tracing::error!(error = ?e, "ChangePassword dispatch failed");
         return HttpResponse::InternalServerError()
             .json(serde_json::json!({"errors": {"server_error": "Failed to update password"}}));
@@ -503,6 +513,63 @@ mod tests {
             crate::services::user_service::UserValidationResult::Valid
         );
     }
+    /// A command bus that refuses writes is not a server error.
+    #[serial]
+    #[actix_web::test]
+    async fn profile_forms_answer_503_while_writes_are_refused() {
+        let _guard = InMemoryTestGuard;
+        let stack = build_stack_with_default_user().await;
+        let refusing = web::Data::new(
+            CommandBus::<UserAggregate>::new(
+                Box::new(arc_core::event_store::InMemoryEventStore::new()),
+                Box::new(arc_core::event_bus::InProcessEventBus::new()),
+            )
+            .with_write_refusal(|| true),
+        );
+        let secret_key = Key::from(env::var("SECRET_KEY").unwrap().as_bytes());
+        let app = build_app!(refusing, stack.read_model_store, secret_key);
+        let cookie = login!(app, "jekyll@example.com", "password");
+        let page = test::TestRequest::get()
+            .cookie(cookie.clone())
+            .uri("/admin/profile");
+        let page = test::call_service(&app, page.to_request()).await;
+        let page = String::from_utf8(test::read_body(page).await.to_vec()).unwrap();
+        let csrf_token = extract_csrf_token(&page);
+        let old = "jekyll@example.com";
+        for (path, fields) in [
+            (
+                "/admin/profile",
+                [("name", "Hyde"), ("email", old), ("", "")],
+            ),
+            (
+                "/admin/profile",
+                [("name", "Jekyll"), ("email", "hyde@example.com"), ("", "")],
+            ),
+            (
+                "/admin/profile-password",
+                [
+                    ("current_email", old),
+                    ("old_password", "password"),
+                    ("new_password", "new-password"),
+                ],
+            ),
+        ] {
+            let mut form = vec![("csrf_token", csrf_token.as_str())];
+            form.extend(fields);
+            let request = test::TestRequest::post()
+                .cookie(cookie.clone())
+                .uri(path)
+                .set_form(form)
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            assert_eq!(
+                response.status(),
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "{path} {fields:?}"
+            );
+        }
+    }
+
     #[serial]
     #[actix_web::test]
     async fn profile_forms_reuse_csrf_and_password_confirmation_is_session_bound() {

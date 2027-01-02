@@ -5,6 +5,7 @@ use arc_web::helpers::config::DatabaseDriver;
 use arc_web::helpers::es_stack::{build_stores_with, StoreOptions};
 use arc_web::{ArcApp, ArcAppBuilder, ArcPlugin, Ready, ServerState};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -706,4 +707,51 @@ async fn a_failing_store_factory_ends_the_start() {
     let error = fails_after_the_startup_hook(app, 0).await;
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(error.to_string(), "failed to initialize stores: no stores");
+}
+
+// ---- refused writes (#61)
+
+#[actix_web::test]
+async fn refused_writes_answer_503_while_reads_succeed() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let flag = Arc::new(AtomicBool::new(false));
+    let refuse = flag.clone();
+    // Two checks: one that refuses is enough.
+    let app = app(Items::default())
+        .refuse_writes_when(move || refuse.load(Ordering::SeqCst))
+        .refuse_writes_when(|| false);
+    let (serving, ready) = start(app).await;
+    let address = ready.addresses()[0];
+    assert_eq!(status(address, "POST", "/items/1").await, 201);
+    flag.store(true, Ordering::SeqCst);
+    for id in ["1", "2"] {
+        let response = request(address, "POST", &format!("/items/{id}")).await;
+        assert_eq!(status_of(&response), 503);
+        assert!(response.contains("WritesRefused"), "{response}");
+    }
+    assert_eq!(status(address, "GET", "/items/1").await, 200);
+    assert_eq!(database.count("events"), 1);
+    ready.handle().stop();
+    end(serving).await.unwrap();
+}
+
+#[actix_web::test]
+async fn writes_resume_when_the_check_allows_them() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let flag = Arc::new(AtomicBool::new(true));
+    let refuse = flag.clone();
+    let app = app(Items::default()).refuse_writes_when(move || refuse.load(Ordering::SeqCst));
+    let (serving, ready) = start(app).await;
+    let address = ready.addresses()[0];
+    assert_eq!(status(address, "POST", "/items/1").await, 503);
+    assert_eq!(database.count("events"), 0);
+    flag.store(false, Ordering::SeqCst);
+    assert_eq!(status(address, "POST", "/items/1").await, 201);
+    assert_eq!(status(address, "GET", "/items/1").await, 200);
+    ready.handle().stop();
+    end(serving).await.unwrap();
 }

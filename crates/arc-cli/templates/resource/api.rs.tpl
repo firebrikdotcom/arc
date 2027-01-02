@@ -2,7 +2,7 @@ use super::aggregate::{{Type}}Aggregate;
 use super::commands::{{Type}}Command;
 use super::projector::{{CONSTANT}}_VIEW;
 use actix_web::{delete, get, post, put, web, HttpResponse, Responder};
-use arc_core::command_bus::{CommandBus, CommandContext};
+use arc_core::command_bus::{CommandBus, CommandBusError, CommandContext};
 use arc_core::read_model_store::{CollectionQuery, ReadModelStore};
 use serde::Deserialize;
 use serde_json::json;
@@ -16,6 +16,16 @@ struct Create{{Type}} {
 #[derive(Deserialize)]
 struct Update{{Type}} {
     name: String,
+}
+
+/// 503 while this server accepts no changes (`ArcAppBuilder::refuse_writes_when`, or standby).
+fn refused(error: &CommandBusError) -> HttpResponse {
+    let mut response = if error.is_writes_refused() {
+        HttpResponse::ServiceUnavailable()
+    } else {
+        HttpResponse::BadRequest()
+    };
+    response.json(json!({ "error": error.to_string() }))
 }
 
 #[post("")]
@@ -35,7 +45,7 @@ async fn create_{{module}}(
             "id": body.id.clone(),
             "name": body.name.clone(),
         })),
-        Err(error) => HttpResponse::BadRequest().json(json!({ "error": error.to_string() })),
+        Err(error) => refused(&error),
     }
 }
 
@@ -85,7 +95,7 @@ async fn update_{{module}}(
         .await
     {
         Ok(_) => HttpResponse::Ok().json(json!({ "name": body.name.clone() })),
-        Err(error) => HttpResponse::BadRequest().json(json!({ "error": error.to_string() })),
+        Err(error) => refused(&error),
     }
 }
 
@@ -104,7 +114,7 @@ async fn delete_{{module}}(
         .await
     {
         Ok(_) => HttpResponse::NoContent().finish(),
-        Err(error) => HttpResponse::BadRequest().json(json!({ "error": error.to_string() })),
+        Err(error) => refused(&error),
     }
 }
 

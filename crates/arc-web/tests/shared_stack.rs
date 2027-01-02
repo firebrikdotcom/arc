@@ -384,3 +384,49 @@ async fn supplied_stack_event_bus_error_is_independent_of_registration_order() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+/// The server cannot put its check into a command bus that exists already.
+#[actix_web::test]
+async fn refuse_writes_when_needs_a_check_on_a_supplied_stack() {
+    let _guard = ENV_LOCK.lock().await;
+    let path = std::env::temp_dir().join(format!("arc-refuse-{}.sqlite", uuid::Uuid::new_v4()));
+    let url = path.to_str().unwrap();
+    let key = "0123456789abcdef".repeat(4);
+    let _env = env_guard::EnvGuard::new(&[
+        ("DATABASE_URL", Some(url)),
+        ("DATABASE_DRIVER", None),
+        ("EVENT_BUS", None),
+        ("SECRET_KEY", Some(&key)),
+    ]);
+    let stack = create_stack(&path).await;
+    let serve = |stack: SharedStack<Item>| {
+        let app = ArcApp::builder()
+            .register_aggregate_with_stack(stack)
+            .register_routes(|_| {})
+            .refuse_writes_when(|| false);
+        // A stop before the start: a valid server ends at once.
+        app.server_handle().stop();
+        app.serve("127.0.0.1".into(), 0)
+    };
+    let error = serve(stack.clone()).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("with_write_refusal"), "{error}");
+
+    let es_stack::EsStores {
+        command_event_store,
+        ..
+    } = es_stack::build_stores(DatabaseDriver::Sqlite, url)
+        .await
+        .unwrap();
+    let bus = CommandBus::new(
+        command_event_store,
+        Box::new(arc_core::event_bus::InProcessEventBus::new()),
+    )
+    .with_write_refusal(|| false);
+    let checked = SharedStack {
+        command_bus: Arc::new(bus),
+        ..stack
+    };
+    serve(checked).await.unwrap();
+    let _ = std::fs::remove_file(&path);
+}

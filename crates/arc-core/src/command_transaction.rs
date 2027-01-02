@@ -88,14 +88,13 @@ impl<A: Aggregate> CommandBus<A> {
         Fut: Future<Output = Result<T, E>>,
         E: From<CommandBusError>,
     {
-        let store = &self.outlet.event_store;
         let outcome = self
             .retry_policy()
             .run(
                 A::aggregate_type(),
                 "(transaction)",
                 || self.retry_allowed(),
-                || attempt(store, &work),
+                || attempt(&self.outlet, &work),
             )
             .await;
         match outcome {
@@ -107,14 +106,13 @@ impl<A: Aggregate> CommandBus<A> {
 
 /// Run `work` once and commit. The outer error is the transaction's own; the inner result is
 /// what `work` returned.
-async fn attempt<T, E, F, Fut>(
-    store: &Arc<dyn EventStore>,
-    work: &F,
-) -> CommandBusResult<Result<T, E>>
+async fn attempt<T, E, F, Fut>(outlet: &Outlet, work: &F) -> CommandBusResult<Result<T, E>>
 where
     F: Fn(CommandTransaction) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
+    outlet.check_writes()?;
+    let store = &outlet.event_store;
     let tx = CommandTransaction::new(Arc::clone(store));
     let result = work(tx.clone()).await;
     // `work`'s future, and with it every handle that it did not give away, is gone by now.
@@ -134,6 +132,9 @@ where
 async fn commit(store: &dyn EventStore, saves: Vec<Save>) -> CommandBusResult<()> {
     if saves.is_empty() {
         return Ok(());
+    }
+    for save in &saves {
+        save.outlet.check_writes()?;
     }
     // Taken before the commit, as for a single command. All of them under one lock, so two
     // transactions are in the same order in every bus's lane and never wait for each other.
@@ -395,6 +396,7 @@ impl Buffer {
     ) -> CommandBusResult<Vec<Event>> {
         let aggregate_type = B::aggregate_type();
         let aggregate_id = command.aggregate_id().to_string();
+        bus.outlet.check_writes()?;
         self.admit(store, bus, &aggregate_id).await?;
 
         let stream = (aggregate_type, aggregate_id.clone());
@@ -556,6 +558,37 @@ mod tests {
 
     async fn stored(store: &InMemoryEventStore) -> usize {
         store.stream_all(0).await.unwrap().len()
+    }
+
+    /// The check is asked at the start, for each command, and at the commit. Each round refuses one
+    /// question later than the round before.
+    #[tokio::test]
+    async fn a_transaction_is_refused_at_its_start_at_a_command_and_at_the_commit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (allowed, commands) in [(0, 0), (1, 0), (2, 1), (3, 2), (4, 2)] {
+            let store = InMemoryEventStore::new();
+            let recorder = Recorder::default();
+            let asked = AtomicUsize::new(0);
+            let bus = &bus(store.clone(), &recorder)
+                .with_write_refusal(move || asked.fetch_add(1, Ordering::SeqCst) >= allowed);
+            let handled = &AtomicUsize::new(0);
+            let error = bus
+                .transaction(|tx| async move {
+                    for id in ["a", "b"] {
+                        // The closure ignores the refusal: the transaction does not.
+                        if tx.dispatch(bus, Add(id), ctx()).await.is_ok() {
+                            handled.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Ok::<_, CommandBusError>(())
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CommandBusError::WritesRefused), "{error}");
+            assert_eq!(handled.load(Ordering::SeqCst), commands, "{allowed}");
+            assert_eq!(stored(&store).await, 0);
+            assert!(lock(&recorder.0).is_empty());
+        }
     }
 
     #[tokio::test]

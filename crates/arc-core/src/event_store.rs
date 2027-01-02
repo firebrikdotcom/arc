@@ -171,6 +171,13 @@ pub enum EventStoreError {
     #[error("operation is not supported by this store")]
     Unsupported,
 
+    /// The server does not accept writes now, and nothing was stored: for a PostgreSQL write
+    /// guard (`PostgresEventStore::with_write_guard`) that has lost its right to write, and for
+    /// [`CommandBus::erase_subject`](crate::command_bus::CommandBus::erase_subject) while the bus
+    /// refuses writes. HTTP answers 503. Never transient.
+    #[error("writes are refused by this server at the moment; nothing was saved")]
+    WritesRefused,
+
     #[error("Event store error: {message}")]
     Other { message: String },
 }
@@ -268,6 +275,7 @@ impl EventStoreError {
                 Self::IoError(std::io::Error::new(error.kind(), error.to_string()))
             }
             Self::Unsupported => Self::Unsupported,
+            Self::WritesRefused => Self::WritesRefused,
             Self::Other { message } => Self::other(message),
         }
     }

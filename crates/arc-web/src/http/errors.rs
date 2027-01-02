@@ -13,6 +13,20 @@ pub enum AppError {
     },
 }
 
+/// For the event store that a handler uses by itself, above all
+/// [`CommandBus::erase_subject`](arc_core::command_bus::CommandBus::erase_subject).
+impl From<EventStoreError> for AppError {
+    fn from(source: EventStoreError) -> Self {
+        Self::CommandFailed(match source {
+            EventStoreError::WritesRefused => CommandBusError::WritesRefused,
+            source => CommandBusError::AppendFailed {
+                aggregate_id: String::new(),
+                source,
+            },
+        })
+    }
+}
+
 // AppError is already handled by derive(thiserror::Error) for Display
 impl ResponseError for AppError {
     fn error_response(&self) -> HttpResponse {
@@ -21,6 +35,12 @@ impl ResponseError for AppError {
                 HttpResponse::build(*status).json(serde_json::json!({
                     "error": "AuditFailed",
                     "message": message
+                }))
+            }
+            AppError::CommandFailed(err) if err.is_writes_refused() => {
+                HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                    "error": "WritesRefused",
+                    "message": "This server accepts no changes at the moment. Nothing was saved."
                 }))
             }
             AppError::CommandFailed(err) => match err {
@@ -87,6 +107,29 @@ mod tests {
     use super::*;
     use actix_web::http::StatusCode;
     use arc_core::audit::AuditError;
+
+    #[actix_web::test]
+    async fn refused_writes_map_to_service_unavailable() {
+        for error in [
+            AppError::from(CommandBusError::WritesRefused),
+            AppError::from(CommandBusError::AppendFailed {
+                aggregate_id: "u-1".to_string(),
+                source: EventStoreError::WritesRefused,
+            }),
+            AppError::from(EventStoreError::WritesRefused),
+        ] {
+            let resp = error.error_response();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+            let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "WritesRefused");
+        }
+        let other = AppError::from(EventStoreError::database("disk full"));
+        assert_eq!(
+            other.error_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 
     #[test]
     fn test_invalid_audit_maps_to_bad_request() {

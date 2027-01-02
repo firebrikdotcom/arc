@@ -28,7 +28,7 @@ struct Refuse(Arc<AtomicBool>);
 impl WriteGuard for Refuse {
     async fn check(&self, _: &mut PgConnection) -> EventStoreResult<()> {
         if self.0.load(Ordering::SeqCst) {
-            return Err(EventStoreError::other("the guard refuses"));
+            return Err(EventStoreError::WritesRefused);
         }
         Ok(())
     }
@@ -119,13 +119,13 @@ async fn a_refusing_write_guard_stores_nothing() {
         refuse.store(true, Ordering::SeqCst);
         // With a snapshot due.
         let error = bus.dispatch(Create("1".into()), ctx()).await.unwrap_err();
-        assert!(error.to_string().contains("the guard refuses"), "{error}");
-        assert_eq!(status(address, "POST", "/items/2").await, 500);
+        assert!(error.is_writes_refused(), "{error}");
+        assert_eq!(status(address, "POST", "/items/2").await, 503);
         let error = bus.erase_subject("somebody").await.unwrap_err();
-        assert!(error.to_string().contains("the guard refuses"), "{error}");
+        assert!(matches!(error, EventStoreError::WritesRefused), "{error}");
         store.acknowledge_publications(&[id]).await.unwrap();
         let error = store.flush_publications().await.unwrap_err();
-        assert!(error.to_string().contains("the guard refuses"), "{error}");
+        assert!(matches!(error, EventStoreError::WritesRefused), "{error}");
         assert_eq!(schema.contents().await, before);
         assert_eq!(schema.number(cursor).await, cursor_before);
         assert_eq!(status(address, "GET", "/items/1").await, 200);
@@ -181,6 +181,6 @@ async fn a_transaction_over_two_aggregates_shares_one_guard() {
     assert!(error.to_string().contains("write guard"), "{error}");
     refuse.store(true, Ordering::SeqCst);
     let error = both(first, second, ["e", "f"]).await.unwrap_err();
-    assert!(error.to_string().contains("the guard refuses"), "{error}");
+    assert!(error.is_writes_refused(), "{error}");
     assert_eq!(schema.count("events").await, 2);
 }
