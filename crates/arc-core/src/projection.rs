@@ -1535,7 +1535,7 @@ impl ForcedRebuild {
 }
 
 /// Outcome of [`ProjectionEngine::sync_all`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SyncReport {
     /// Projections fully rebuilt.
     pub rebuilt: Vec<String>,
@@ -1547,7 +1547,7 @@ pub struct SyncReport {
 }
 
 /// One projection, or one aggregate of a projection, that failed to sync.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SyncFailure {
     pub projection: String,
     /// `(aggregate_type, aggregate_id)`; `None` for the whole projection.

@@ -1,10 +1,12 @@
 //! The server's lifecycle as the application sees it: the handle that stops it, and what it reports.
 //! `commands::lifecycle` runs it. Guide: `docs/server-hooks.md`.
+use arc_core::projection::SyncFailure;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -82,19 +84,30 @@ pub(crate) enum StopKind {
 
 pub(crate) type HookFuture = BoxFuture<'static, io::Result<()>>;
 pub(crate) type StartupHook = Box<dyn FnOnce() -> HookFuture + Send>;
+pub(crate) type ReadyHook = Box<dyn FnOnce(Ready) -> HookFuture + Send>;
 pub(crate) type ShutdownHook = Box<dyn FnOnce(ShutdownReport) -> HookFuture + Send>;
 
 /// The hooks of the application, in registration order.
 #[derive(Default)]
 pub(crate) struct Hooks {
     pub(crate) startup: Vec<StartupHook>,
+    pub(crate) ready: Vec<ReadyHook>,
     pub(crate) shutdown: Vec<ShutdownHook>,
 }
 
 impl Hooks {
     pub(crate) fn is_empty(&self) -> bool {
-        self.startup.is_empty() && self.shutdown.is_empty()
+        self.startup.is_empty() && self.ready.is_empty() && self.shutdown.is_empty()
     }
+}
+
+/// Run the ready hooks one after another, up to the first error.
+pub(crate) async fn run_ready_hooks(hooks: Vec<ReadyHook>, ready: Ready) -> io::Result<()> {
+    for hook in hooks {
+        let ready = ready.clone();
+        run_hook("ready", || hook(ready)).await?;
+    }
+    Ok(())
 }
 
 /// Run one hook. A panic in it is an error: the other steps of the server's end still have to run.
@@ -217,6 +230,56 @@ impl SignalListener {
 impl Drop for SignalListener {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// A server that answers requests, for [`ArcAppBuilder::on_ready`].
+///
+/// [`ArcAppBuilder::on_ready`]: crate::ArcAppBuilder::on_ready
+#[derive(Clone, Debug)]
+pub struct Ready {
+    addresses: Vec<SocketAddr>,
+    handle: ServerHandle,
+    state: ServerState,
+    projection_failures: Vec<SyncFailure>,
+}
+
+impl Ready {
+    pub(crate) fn new(
+        addresses: Vec<SocketAddr>,
+        control: &Arc<Control>,
+        projection_failures: Vec<SyncFailure>,
+    ) -> Self {
+        let handle = ServerHandle {
+            control: control.clone(),
+        };
+        Self {
+            addresses,
+            state: handle.state(),
+            handle,
+            projection_failures,
+        }
+    }
+
+    /// The addresses that the server listens on, with the real port when it was started with 0.
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
+    /// The handle that stops this server.
+    pub fn handle(&self) -> ServerHandle {
+        self.handle.clone()
+    }
+
+    /// The state of the server when the hook was called.
+    pub fn state(&self) -> ServerState {
+        self.state
+    }
+
+    /// The projections, or aggregates of one, that the startup sync could not bring up to date.
+    /// Their read models keep their last state; the periodic catch-up tries again.
+    pub fn projection_failures(&self) -> &[SyncFailure] {
+        &self.projection_failures
     }
 }
 

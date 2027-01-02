@@ -52,7 +52,7 @@ pub mod ui;
 pub mod websocket;
 
 pub use commands::serve::ProjectionEngines;
-pub use server::{FlushFailure, ServerHandle, ServerState, ShutdownReport};
+pub use server::{FlushFailure, Ready, ServerHandle, ServerState, ShutdownReport};
 pub use ui::{UiContribution, UiHost, UiRegistry};
 
 /// Shared application state accessible by request handlers via `web::Data`.
@@ -427,6 +427,25 @@ impl ArcAppBuilder {
         Fut: Future<Output = std::io::Result<()>> + Send + 'static,
     {
         self.hooks.startup.push(Box::new(|| Box::pin(hook())));
+        self
+    }
+
+    /// Run `hook` once, when the server answers requests: for example to register this copy with a
+    /// load balancer. An HTTP request to this server made from the hook succeeds. Guide:
+    /// `docs/server-hooks.md`.
+    ///
+    /// It never runs when the start fails. An error stops the server the way
+    /// [`ServerHandle::stop`] does, and [`Self::serve`] returns it. Several hooks run one after
+    /// another, in registration order. A hook that is still running when the server stops is
+    /// dropped. Work that goes on for the life of the server belongs in a task of its own.
+    pub fn on_ready<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce(Ready) -> Fut + Send + 'static,
+        Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+    {
+        self.hooks
+            .ready
+            .push(Box::new(|ready| Box::pin(hook(ready))));
         self
     }
 

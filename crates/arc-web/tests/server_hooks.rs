@@ -1,6 +1,6 @@
 //! The server hooks of `ArcAppBuilder` (ADR 0010), on SQLite.
 use actix_web::web;
-use arc_web::{ArcAppBuilder, ArcPlugin, ServerState};
+use arc_web::{ArcAppBuilder, ArcPlugin, Ready, ServerState};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -469,4 +469,158 @@ async fn shutdown_hook_runs_when_the_start_panics() {
     let panic = actix_web::rt::spawn(serve).await.unwrap_err();
     assert!(panic.is_panic());
     assert_eq!(journal.entries(), CLEAN);
+}
+
+// ---- the ready hook (#59)
+
+#[actix_web::test]
+async fn ready_hook_can_call_the_server() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    database.append("before").await;
+    let _env = settings(database.url(), &[]);
+    let journal = Journal::default();
+    let hook = journal.clone();
+    let app = app(Items::default()).on_ready(move |ready| async move {
+        let address = ready.addresses()[0];
+        // The event that was not projected yet is.
+        hook.add(format!(
+            "read {}",
+            status(address, "GET", "/items/before").await
+        ));
+        hook.add(format!(
+            "write {}",
+            status(address, "POST", "/items/1").await
+        ));
+        assert_eq!(ready.state(), ServerState::Active);
+        assert!(ready.projection_failures().is_empty());
+        ready.handle().stop();
+        Ok(())
+    });
+    soon("serve", app.serve("127.0.0.1".into(), 0))
+        .await
+        .unwrap();
+    assert_eq!(journal.entries(), ["read 200", "write 201"]);
+}
+
+#[actix_web::test]
+async fn ready_reports_the_real_port() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let (serving, ready) = start(app(Items::default())).await;
+    let [address] = ready.addresses() else {
+        panic!("{ready:?}");
+    };
+    assert_ne!(address.port(), 0);
+    assert_eq!(status(*address, "GET", "/items/1").await, 404);
+    ready.handle().stop();
+    end(serving).await.unwrap();
+}
+
+fn must_not_be_ready(_: Ready) -> std::future::Ready<io::Result<()>> {
+    panic!("the server is not ready")
+}
+
+#[actix_web::test]
+async fn ready_hook_does_not_run_when_sync_fails() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    database.execute("DROP TABLE projection_checkpoints");
+    let _env = settings(database.url(), &[]);
+    let app = app(Items::default()).on_ready(must_not_be_ready);
+    let error = fails_after_the_startup_hook(app, 0).await;
+    assert!(
+        error.to_string().contains("projection sync failed"),
+        "{error}"
+    );
+}
+
+#[actix_web::test]
+async fn ready_hook_does_not_run_when_the_port_is_taken() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let app = app(Items::default()).on_ready(must_not_be_ready);
+    let error = fails_after_the_startup_hook(app, port).await;
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+}
+
+/// The first hook fails while a request is in progress: the request still gets its answer.
+#[actix_web::test]
+async fn ready_hook_error_stops_the_server_and_is_returned() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let gate = Gate::new();
+    let (slow, answered) = oneshot::channel();
+    let waiting = gate.clone();
+    let app = slow_route(app(Items::default()), &gate)
+        .on_ready(move |ready| async move {
+            let address = ready.addresses()[0];
+            tokio::spawn(async move { slow.send(request(address, "GET", "/slow").await) });
+            waiting.entered().await;
+            waiting.open();
+            Err(io::Error::new(
+                io::ErrorKind::HostUnreachable,
+                "no load balancer",
+            ))
+        })
+        .on_ready(must_not_be_ready);
+    let error = fails_after_the_startup_hook(app, 0).await;
+    assert_eq!(error.kind(), io::ErrorKind::HostUnreachable);
+    assert_eq!(error.to_string(), "no load balancer");
+    assert!(answered.await.unwrap().ends_with("finished"));
+}
+
+#[actix_web::test]
+async fn a_panicking_ready_hook_stops_the_server() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let app = app(Items::default()).on_ready(|_| async { panic!("a bug") });
+    let error = fails_after_the_startup_hook(app, 0).await;
+    assert_eq!(error.to_string(), "ready hook panicked: a bug");
+}
+
+/// A ready hook that never ends does not keep the server from stopping.
+#[actix_web::test]
+async fn stop_drops_a_waiting_ready_hook() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    let _env = settings(database.url(), &[]);
+    let app = app(Items::default()).on_ready(|ready| async move {
+        ready.handle().stop();
+        std::future::pending().await
+    });
+    soon("serve", app.serve("127.0.0.1".into(), 0))
+        .await
+        .unwrap();
+}
+
+#[actix_web::test]
+async fn ready_lists_projections_that_failed_to_sync() {
+    let _lock = ENV_LOCK.lock().await;
+    let database = Database::new();
+    database.append("good").await;
+    let _env = settings(database.url(), &[]);
+    // Built once, so that the next start catches up each aggregate by itself.
+    let (serving, ready) = start(app(Items::default())).await;
+    ready.handle().stop();
+    end(serving).await.unwrap();
+    database.append("bad").await;
+    let (serving, ready) = start(app(Items {
+        fail_for: Some("bad"),
+        ..Items::default()
+    }))
+    .await;
+    let [failure] = ready.projection_failures() else {
+        panic!("{ready:?}");
+    };
+    assert_eq!(failure.projection, "items");
+    assert_eq!(failure.aggregate, Some(("Item".into(), "bad".into())));
+    ready.handle().stop();
+    end(serving).await.unwrap();
 }

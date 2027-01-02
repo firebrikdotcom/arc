@@ -11,7 +11,7 @@ use arc_core::{
     projection::{ProjectionError, ProjectionResult, Projector},
     read_model_store::{ReadModelStore, Upsert},
 };
-use arc_web::{http::errors::AppError, ArcApp, ArcAppBuilder};
+use arc_web::{http::errors::AppError, ArcApp, ArcAppBuilder, Ready};
 use async_trait::async_trait;
 use diesel::{connection::SimpleConnection, Connection, SqliteConnection};
 use serde_json::json;
@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 
 use crate::env_guard::EnvGuard;
 
@@ -308,6 +308,20 @@ pub fn free_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
+}
+
+/// Start `serve` on a free port and wait for its ready hook.
+pub async fn start(app: ArcAppBuilder) -> (Serving, Ready) {
+    let (send, ready) = oneshot::channel();
+    let app = app.on_ready(|ready| async {
+        let _ = send.send(ready);
+        Ok(())
+    });
+    let serving = actix_web::rt::spawn(app.serve("127.0.0.1".into(), 0));
+    match soon("the server to be ready", ready).await {
+        Ok(ready) => (serving, ready),
+        Err(_) => panic!("serve ended: {:?}", serving.await),
+    }
 }
 
 /// Start `serve` without its ready hook, and wait until it answers.

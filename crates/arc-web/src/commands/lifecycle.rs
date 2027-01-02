@@ -12,7 +12,8 @@ use crate::http::middlewares::{
     rate_limit_middleware::GlobalRateLimit, security_headers::SecurityHeaders,
 };
 use crate::server::{
-    run_hook, Control, Hooks, ServerState, ShutdownHook, ShutdownReport, SignalListener, StopKind,
+    run_hook, run_ready_hooks, Control, Hooks, Ready, ServerState, ShutdownHook, ShutdownReport,
+    SignalListener, StopKind,
 };
 use crate::websocket::server::WsServer;
 use crate::{AppState, ArcAppBuilder, ArcPlugin, UiRegistry};
@@ -25,11 +26,14 @@ use actix_web::middleware::{Compress, DefaultHeaders, NormalizePath};
 use actix_web::{web, App, HttpServer};
 use arc_core::access_log::AccessLogger;
 use arc_core::delivery::Delivery;
+use arc_core::projection::SyncFailure;
 use arc_core::retry::RetryPolicy;
 use arc_core::session::SessionStore;
 use futures::FutureExt;
 use std::env;
+use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
@@ -192,6 +196,8 @@ struct Lifecycle {
     hooked: bool,
     runtimes: Vec<BuiltAggregateRuntime>,
     background: Vec<BackgroundTask>,
+    /// What the startup sync could not bring up to date.
+    sync_failures: Vec<SyncFailure>,
     /// Whether this copy has accepted commands.
     was_active: bool,
     shutdown_hooks: Vec<ShutdownHook>,
@@ -216,6 +222,7 @@ impl Lifecycle {
             control,
             runtimes: Vec::new(),
             background: Vec::new(),
+            sync_failures: Vec::new(),
             was_active: false,
             shutdown_hooks: Vec::new(),
             shutdown_due: hooks.startup.is_empty(),
@@ -258,24 +265,43 @@ impl Lifecycle {
             self.report.work_cut_off = true;
             return Ok(());
         };
-        let server = self.bind(&app, http, built?, address)?;
+        let (server, addresses) = self.bind(&app, http, built?, address)?;
         for runtime in &self.runtimes {
             self.background
                 .extend(runtime.start_background(catch_up_every));
         }
         self.was_active = true;
         control.enter(ServerState::Active);
-        self.serve(server).await
+        let failures = std::mem::take(&mut self.sync_failures);
+        let ready = Ready::new(addresses, &control, failures);
+        self.serve(server, run_ready_hooks(app.hooks.ready, ready))
+            .await
     }
 
-    /// Run the HTTP server until it ends or is asked to stop.
-    async fn serve(&mut self, mut server: Server) -> io::Result<()> {
-        let stop = tokio::select! {
-            biased;
-            stop = self.control.stopped() => stop,
-            // The first poll starts the workers.
-            ended = &mut server => return ended,
+    /// Run the HTTP server until it ends, is asked to stop, or the ready hook fails.
+    async fn serve(
+        &mut self,
+        mut server: Server,
+        ready: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let mut ready = Some(Box::pin(ready));
+        let mut outcome = Ok(());
+        let stop = loop {
+            tokio::select! {
+                biased;
+                stop = self.control.stopped() => break stop,
+                // The first poll starts the workers, before the ready hook runs.
+                ended = &mut server => return ended,
+                done = async { ready.as_mut().expect("checked").await }, if ready.is_some() => {
+                    ready = None;
+                    if done.is_err() {
+                        outcome = done;
+                        break StopKind::Handle;
+                    }
+                }
+            }
         };
+        drop(ready);
         self.control.enter(ServerState::Stopping);
         self.stopped_by_signal = stop != StopKind::Handle;
         let asked = std::time::Instant::now();
@@ -284,7 +310,7 @@ impl Lifecycle {
         let ended = server.await;
         // Actix does not say whether it cut a request off.
         self.report.work_cut_off |= !graceful || asked.elapsed() >= REQUEST_SHUTDOWN_TIMEOUT;
-        ended
+        outcome.and(ended)
     }
 
     /// Open the stores and sync the projections.
@@ -312,13 +338,14 @@ impl Lifecycle {
                 aggregate_type = aggregate.aggregate_type,
                 "Registering aggregate runtime"
             );
-            let (runtime, _) = (aggregate.build)(
+            let (runtime, sync_failures) = (aggregate.build)(
                 aggregate.projectors,
                 aggregate.snapshot_policy,
                 settings.aggregates.clone(),
             )
             .await?;
             self.runtimes.push(runtime);
+            self.sync_failures.extend(sync_failures);
         }
         let access_logger = settings.access_log.open().await?;
         // Server-side JWT session registry, kept in the application's one database.
@@ -370,7 +397,7 @@ impl Lifecycle {
         http: HttpSettings,
         (access_logger, session_store): (Arc<dyn AccessLogger>, Arc<dyn SessionStore>),
         (app_url, app_port): (String, u16),
-    ) -> io::Result<Server> {
+    ) -> io::Result<(Server, Vec<SocketAddr>)> {
         if !http.is_production && app_url == "0.0.0.0" {
             warn!(
                 "Running in development mode with 0.0.0.0 - sessions will work across network. \
@@ -445,7 +472,8 @@ impl Lifecycle {
         if self.hooked {
             server = server.disable_signals();
         }
-        Ok(server.run())
+        let addresses = server.addrs();
+        Ok((server.run(), addresses))
     }
 }
 
