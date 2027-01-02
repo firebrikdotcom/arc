@@ -9,11 +9,12 @@ use arc_core::event_store::{EventStoreError, EventStoreResult, VersionCheck};
 use arc_web::helpers::config::DatabaseDriver;
 use arc_web::http::errors::AppError;
 use arc_web::{build_stores_with, StoreOptions, WriteGuard};
-use arc_web::{ArcApp, ArcAppBuilder};
-use sqlx_core::{connection::Connection as _, query_scalar::query_scalar};
+use arc_web::{ArcApp, ArcAppBuilder, ServerHandle};
+use sqlx_core::{connection::Connection as _, query::query, query_scalar::query_scalar};
 use sqlx_postgres::PgConnection;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 #[path = "support/app.rs"]
@@ -428,12 +429,164 @@ impl WriteGuard for Epoch {
     }
 }
 
+// The code of `docs/server-hooks.md`, with one change: a lock for each test schema.
+
+const ANSWER: Duration = Duration::from_secs(5);
+
+async fn take_lock(url: &str) -> PgConnection {
+    loop {
+        match tokio::time::timeout(ANSWER, try_lock(url)).await {
+            Ok(Ok(Some(lock))) => return lock,
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "cannot ask for the writer lock"),
+            Err(_) => tracing::warn!("no answer about the writer lock"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn try_lock(url: &str) -> Result<Option<PgConnection>, sqlx_core::Error> {
+    let mut connection = PgConnection::connect(url).await?;
+    let taken: bool = query_scalar("SELECT pg_try_advisory_lock(hashtext(current_schema()))")
+        .fetch_one(&mut connection)
+        .await?;
+    if taken {
+        return Ok(Some(connection));
+    }
+    connection.close().await?;
+    Ok(None)
+}
+
+async fn hold(mut lock: PgConnection, server: ServerHandle, mut release: oneshot::Receiver<()>) {
+    loop {
+        tokio::select! {
+            _ = &mut release => break,
+            () = tokio::time::sleep(ANSWER) => {
+                let alive = query("SELECT 1").execute(&mut lock);
+                let answer = tokio::time::timeout(ANSWER, alive).await;
+                if !matches!(answer, Ok(Ok(_))) {
+                    server.stop();
+                    return;
+                }
+            }
+        }
+    }
+    let _ = lock.close().await;
+}
+
 /// Become the writer: writes of the one before are refused from here on.
-async fn next_epoch(pool: &sqlx_postgres::PgPool) -> i64 {
-    query_scalar("UPDATE writer SET epoch = epoch + 1 RETURNING epoch")
-        .fetch_one(pool)
+async fn next_epoch(lock: &mut PgConnection, epoch: &AtomicI64) -> std::io::Result<()> {
+    let next = query_scalar("UPDATE writer SET epoch = epoch + 1 RETURNING epoch").fetch_one(lock);
+    let mine: i64 = tokio::time::timeout(Duration::from_secs(30), next)
+        .await?
+        .map_err(std::io::Error::other)?;
+    epoch.store(mine, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The lock in the startup hook.
+fn locked(app: ArcAppBuilder, url: &str, epoch: Arc<AtomicI64>) -> ArcAppBuilder {
+    let server = app.server_handle();
+    let (release, released) = oneshot::channel();
+    let lock_url = url.to_owned();
+    app.on_startup(move || async move {
+        let mut lock = take_lock(&lock_url).await;
+        next_epoch(&mut lock, &epoch).await?;
+        tokio::spawn(hold(lock, server, released));
+        Ok(())
+    })
+    .on_shutdown(move |_| async move {
+        let _ = release.send(());
+        Ok(())
+    })
+}
+
+/// The lock in standby. `activated` gets what `activate` returned.
+fn locked_in_standby(
+    app: ArcAppBuilder,
+    url: &str,
+    epoch: Arc<AtomicI64>,
+    activated: oneshot::Sender<std::io::Result<()>>,
+) -> ArcAppBuilder {
+    let (release, mut released) = oneshot::channel();
+    let lock_url = url.to_owned();
+    app.start_in_standby()
+        .on_ready(move |ready| async move {
+            let server = ready.handle();
+            tokio::spawn(async move {
+                let mut lock = tokio::select! {
+                    lock = take_lock(&lock_url) => lock,
+                    _ = &mut released => return,
+                };
+                if let Err(error) = next_epoch(&mut lock, &epoch).await {
+                    tracing::error!(%error, "no epoch");
+                    return server.stop();
+                }
+                tokio::spawn(hold(lock, server.clone(), released));
+                let outcome = server.activate().await;
+                if let Err(error) = &outcome {
+                    tracing::error!(%error, "not activated");
+                    server.stop();
+                }
+                let _ = activated.send(outcome.map(drop));
+            });
+            Ok(())
+        })
+        .on_shutdown(move |_| async move {
+            let _ = release.send(());
+            Ok(())
+        })
+}
+
+const WRITER: &str = "CREATE TABLE writer (epoch BIGINT NOT NULL); INSERT INTO writer VALUES (0)";
+
+/// End the session that has the lock, as a failover or an administrator does.
+async fn end_lock_session(schema: &Schema) {
+    let ended = schema
+        .number(
+            "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype = 'advisory' \
+             AND objsubid = 1 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+             AND ((classid::bigint << 32) | objid::bigint) = hashtext(current_schema())",
+        )
+        .await;
+    assert_eq!(ended, 1);
+}
+
+/// A lock that is lost stops the server, also in the middle of an activation.
+#[actix_web::test]
+async fn a_lost_lock_stops_the_server() {
+    let _lock = ENV_LOCK.lock().await;
+    let Some(schema) = prepared().await else {
+        return;
+    };
+    schema.execute(WRITER).await;
+    let _env = settings(&schema.url, &[]);
+    let first = guarded(&schema, Arc::new(Refuse(Arc::default())));
+    let (serving, _ready) = start(locked(first, &schema.url, Arc::default())).await;
+    end_lock_session(&schema).await;
+    end(serving).await.unwrap();
+
+    append(
+        &arc_es_postgres::PostgresEventStore::with_pool(schema.pool.clone()),
+        "not synced",
+    )
+    .await;
+    let gate = Gate::new();
+    let waiting = Items {
+        gate: Some(gate.clone()),
+        ..Items::default()
+    };
+    let (sent, activated) = oneshot::channel();
+    let app = locked_in_standby(app(waiting), &schema.url, Arc::default(), sent);
+    let (serving, _ready) = start(app).await;
+    gate.entered().await;
+    end_lock_session(&schema).await;
+    end(serving).await.unwrap();
+    let error = soon("the activation", activated)
         .await
         .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
 }
 
 /// Two copies, an advisory lock on a connection of its own, and the fence.
@@ -443,35 +596,12 @@ async fn handover_keeps_reads_succeeding() {
     let Some(schema) = prepared().await else {
         return;
     };
-    schema
-        .execute("CREATE TABLE writer (epoch BIGINT NOT NULL); INSERT INTO writer VALUES (0)")
-        .await;
+    schema.execute(WRITER).await;
     let _env = settings(&schema.url, &[]);
-    async fn take_lock(url: &str) -> PgConnection {
-        let mut connection = PgConnection::connect(url).await.unwrap();
-        // One lock for each test schema.
-        sqlx_core::query::query("SELECT pg_advisory_lock(hashtext(current_schema()))")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        connection
-    }
 
     let old_epoch = Arc::new(AtomicI64::new(-1));
-    let held = Arc::new(Mutex::new(None));
-    let (url, pool, mine) = (schema.url.clone(), schema.pool.clone(), old_epoch.clone());
-    let (keep, release) = (held.clone(), held.clone());
-    let old = guarded(&schema, Arc::new(Epoch(old_epoch)))
-        .on_startup(move || async move {
-            let connection = take_lock(&url).await;
-            mine.store(next_epoch(&pool).await, Ordering::SeqCst);
-            *keep.lock().unwrap() = Some(connection);
-            Ok(())
-        })
-        .on_shutdown(move |_| async move {
-            let connection = release.lock().unwrap().take().unwrap();
-            connection.close().await.map_err(std::io::Error::other)
-        });
+    let old = guarded(&schema, Arc::new(Epoch(old_epoch.clone())));
+    let old = locked(old, &schema.url, old_epoch);
     let (old_serving, old) = start(old).await;
     let old_address = old.addresses()[0];
     assert_eq!(status(old_address, "POST", "/items/1").await, 201);
@@ -481,18 +611,9 @@ async fn handover_keeps_reads_succeeding() {
     let client = tokio::spawn(read_until(finished.clone(), copies.clone(), "/items/1"));
 
     let new_epoch = Arc::new(AtomicI64::new(-1));
-    let (url, pool, mine) = (schema.url.clone(), schema.pool.clone(), new_epoch.clone());
     let (active, activated) = oneshot::channel();
-    let new = guarded(&schema, Arc::new(Epoch(new_epoch)))
-        .start_in_standby()
-        .on_ready(move |ready| async move {
-            tokio::spawn(async move {
-                let connection = take_lock(&url).await;
-                mine.store(next_epoch(&pool).await, Ordering::SeqCst);
-                let _ = active.send((ready.handle().activate().await, connection));
-            });
-            Ok(())
-        });
+    let new = guarded(&schema, Arc::new(Epoch(new_epoch.clone())));
+    let new = locked_in_standby(new, &schema.url, new_epoch, active);
     let (new_serving, new) = start(new).await;
     let new_address = new.addresses()[0];
     copies.lock().unwrap().push(new_address);
@@ -501,8 +622,7 @@ async fn handover_keeps_reads_succeeding() {
 
     old.handle().stop();
     end(old_serving).await.unwrap();
-    let (outcome, _connection) = soon("the activation", activated).await.unwrap();
-    outcome.unwrap();
+    soon("the activation", activated).await.unwrap().unwrap();
     assert_eq!(status(new_address, "POST", "/items/3").await, 201);
     for id in ["unprojected", "1", "2", "3"] {
         let path = format!("/items/{id}");
@@ -511,7 +631,7 @@ async fn handover_keeps_reads_succeeding() {
     assert_eq!(schema.count("events").await, 4);
 
     // A copy that believes that it is the writer, and is not any more.
-    next_epoch(&schema.pool).await;
+    schema.execute("UPDATE writer SET epoch = epoch + 1").await;
     assert_eq!(status(new_address, "POST", "/items/4").await, 503);
     assert_eq!(schema.count("events").await, 4);
     finished.store(true, Ordering::SeqCst);
